@@ -6,6 +6,7 @@
 #ifdef COAX_BOOTSTRAP_IMPORTER
 #include "checker.h"
 #include "parser.h"
+#include "verify-pass.h"
 #else
 #include "proto_importer.h"
 #endif
@@ -158,31 +159,20 @@ struct CheckInput {
   // loaded unit is the one that claims the module.
   std::vector<coax_t_CK_Load> loads;
   std::unordered_set<int64_t> syscall_ids;
-#ifndef COAX_BOOTSTRAP_IMPORTER
   zvec<coax_t_AG_Node> ag_nodes;
   zvec<coax_t_AG_Type> ag_types;
-#endif
 };
 void *file_ag_object(const File *file, int64_t id) {
   if (!file || !file->check_input || id <= 0 || (size_t)id >= file->check_input->objects.size()) return nullptr;
   return file->check_input->objects[(size_t)id];
 }
 int64_t file_ag_node_count(const File *file) {
-#ifndef COAX_BOOTSTRAP_IMPORTER
   return (file && file->check_input) ? (int64_t)file->check_input->ag_nodes.size() : 0;
-#else
-  (void)file; return 0;
-#endif
 }
 int64_t file_ag_type_count(const File *file) {
-#ifndef COAX_BOOTSTRAP_IMPORTER
   return (file && file->check_input) ? (int64_t)file->check_input->ag_types.size() : 0;
-#else
-  (void)file; return 0;
-#endif
 }
 void file_ag_sync_expr(File *file, const Expr *e) {
-#ifndef COAX_BOOTSTRAP_IMPORTER
   if (!file || !file->check_input || !e || e->ck_id <= 0 || (size_t)e->ck_id >= file->check_input->ag_nodes.size()) return;
   auto &an = file->check_input->ag_nodes[(size_t)e->ck_id];
   an.kind = e->kind == ExprKind::hole ? 87u : (uint32_t)e->kind + 16u;
@@ -195,11 +185,7 @@ void file_ag_sync_expr(File *file, const Expr *e) {
   memcpy(&an.floating, &e->float_value, 8);
   if (e->kind == ExprKind::string_lit) an.name = {e->text.data, e->text.count};
   if (e->negative) an.flags |= 4ull; else an.flags &= ~4ull;
-#else
-  (void)file; (void)e;
-#endif
 }
-#ifndef COAX_BOOTSTRAP_IMPORTER
 static std::vector<const File *> g_ag_files;
 static inline void ag_push_file(const File *file) {
   g_ag_files.erase(std::remove(g_ag_files.begin(), g_ag_files.end(), file), g_ag_files.end());
@@ -213,17 +199,16 @@ static inline coax_rv_t_AG_Node file_ag_nodes(const File *file) {
   if (!file || !file->check_input) return {nullptr, 0};
   return {file->check_input->ag_nodes.data(), (int64_t)file->check_input->ag_nodes.size()};
 }
+#ifndef COAX_BOOTSTRAP_IMPORTER
 static inline coax_v_t_AG_Node file_ag_nodes_mut(File *file) {
   if (!file || !file->check_input) return {nullptr, 0};
   return {file->check_input->ag_nodes.data(), (int64_t)file->check_input->ag_nodes.size()};
 }
+#endif
 static inline coax_rv_t_AG_Type file_ag_types(const File *file) {
   if (!file || !file->check_input) return {nullptr, 0};
   return {file->check_input->ag_types.data(), (int64_t)file->check_input->ag_types.size()};
 }
-#else
-static inline void ag_pop_file(const File *) {}
-#endif
 static int64_t module_scope(CheckInput *input,const SourceUnit *unit){
   if(!unit || unit->module.empty())return 0;
   for(size_t i=1;i<input->modules.size();i++)if(input->modules[i]==unit->module)return (int64_t)i;
@@ -574,7 +559,6 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
     if(nodes[(size_t)id].kind==COAX_CK_Tag_struct_){auto *d=checked_ref<StructDecl>(objects,id);d->end=d->origin->end;if(d->linear)file->has_linear=true;if(d->invariants.count>0)file->has_contracts=true;if(!d->generic)structs.push_back(d);continue;}
     auto *p=checked_ref<ProcDecl>(objects,id);const auto *o=p->origin;p->end=o->end;p->inline_c=o->inline_c;p->authority=nodes[(size_t)id].origin==id?false:o->authority;p->root_source=nodes[(size_t)id].origin==id?false:o->root_source;p->check_unit=nodes[(size_t)id].origin==id?false:o->check_unit;if(!p->ref_of&&o->ref_of)p->ref_of=o->ref_of;const auto *so=o;while(so&&so->origin&&so->origin!=so)so=so->origin;if(nodes[(size_t)id].origin!=id&&!p->has_stack_bound&&so&&so->has_stack_bound){p->has_stack_bound=true;p->stack_bound=so->stack_bound;p->stack_bound_loc=so->stack_bound_loc;file->has_stack_bounds=true;}if(p->prove){file->has_prove=true;file->has_contracts=true;file->has_verification_contracts=true;}if(p->no_traps||p->total||p->decreases.count>0)file->has_verification_contracts=true;concrete.push_back(p);}
   file->procs=to_slice(arena,concrete);file->generics=to_slice(arena,generic);file->structs=to_slice(arena,structs);file->generic_structs=to_slice(arena,templates);
-#ifndef COAX_BOOTSTRAP_IMPORTER
   auto ag_cstr=[&](Str s)->coax_string{return {s.data,s.count};};
   auto ag_rebase=[&](coax_string s)->coax_string{
     if(!s.count)return {nullptr,0};
@@ -653,10 +637,9 @@ bool check(Arena *arena,File *file,bool mutation_lowering){
   if(input->ag_nodes.size()>1)input->ag_nodes[1].chain=state.instances;
   ag_push_file(file);
   std::vector<int64_t> ag_vis((size_t)state.type_count,0),ag_todo((size_t)state.type_count+8,0);
-  const int64_t ag_em=AG_mark_emitted_composites({input->ag_types.data(),state.type_count},
+  const int64_t ag_em=VRR_mark_emitted_composites({input->ag_types.data(),state.type_count},
       {input->ag_nodes.data(),state.used+1},{ag_vis.data(),(int64_t)ag_vis.size()},{ag_todo.data(),(int64_t)ag_todo.size()});
-  if(ag_em!=(int64_t)g_composite_list.size()){fprintf(stderr,"coax: AG_mark_emitted_composites lockstep mismatch (%lld vs %zu)\n",(long long)ag_em,g_composite_list.size());abort();}
-#endif
+  if(ag_em!=(int64_t)g_composite_list.size()){fprintf(stderr,"coax: VRR_mark_emitted_composites lockstep mismatch (%lld vs %zu)\n",(long long)ag_em,g_composite_list.size());abort();}
   zvec<coax_t_PS_Node>().swap(input->parsed);
   zvec<coax_t_CK_Node>().swap(input->nodes);
   laps.lap("check.transfer");return true;

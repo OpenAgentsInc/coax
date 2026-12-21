@@ -44,6 +44,9 @@
 #load "cache/records.coax";
 #load "eval.coax";
 #load "verify.coax";
+#load "verify/plan.coax";
+#load "verify/mutants.coax";
+#load "verify/runner.coax";
 #load "emit-c.coax";
 #load "driver.coax";
 #load "driver/errors.coax";

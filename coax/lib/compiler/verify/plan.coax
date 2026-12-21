@@ -1,0 +1,2453 @@
+// #authority native-check & check-binary planning kernel (R25, #34).
+// Migrates coax/src/native_checks.cpp and coax/src/native_run.cpp planning,
+// hazard closure, #forall domain admission, case_count overflow guards, and
+// N0101-N0104 fallback note generation over AG_Node[] / AG_Type[].
+#load "../ast-graph.coax";
+#load "../native-checks.coax";
+#authority;
+
+VRP_VOID_TID   :: 1;
+VRP_BOOL_TID   :: 2;
+VRP_FD_CAP     :: cast(u64)16777216;
+VRP_FD_SIGN    :: cast(u64)9223372036854775808;
+VRP_MAX_ARITY  :: 64;
+
+VRP_HAZ_HOST   :: cast(u32)1;
+VRP_HAZ_STR    :: cast(u32)2;
+VRP_HAZ_BORROW :: cast(u32)4;
+VRP_HAZ_FORM   :: cast(u32)8;
+
+VRP_BI_OVERLAP :: cast(u32)1;
+VRP_BI_IS_OK   :: cast(u32)20;
+VRP_BI_IS_ERR  :: cast(u32)21;
+
+VRP_DOM_OK       :: cast(u32)0;
+VRP_DOM_BAD_TYPE :: cast(u32)1;
+VRP_DOM_EMPTY_RG :: cast(u32)2;
+VRP_DOM_EMPTY_EN :: cast(u32)3;
+VRP_DOM_RANGE_OV :: cast(u32)4;
+VRP_DOM_CASES_OV :: cast(u32)5;
+VRP_DOM_SAMPLED  :: cast(u32)6;
+VRP_DOM_NEED_EV  :: cast(u32)7;
+
+VRP_WALK_OK       :: cast(u8)0;
+VRP_WALK_RUN      :: cast(u8)1;
+VRP_WALK_REF_RET  :: cast(u8)2;
+VRP_WALK_REF_VIEW :: cast(u8)3;
+
+VRP_Domain :: struct {
+  kind: u32;
+  type_id: int;
+  bits: u32;
+  is_signed: bool;
+  first: int;
+  count: u64;
+  member_start: int;
+  member_count: int;
+}
+
+VRP_DomainPlan :: struct {
+  reason: u32;
+  loc: AG_Loc;
+  domain_count: int;
+  member_count: int;
+  case_count: u64;
+  capacity_exceeded: bool;
+}
+
+VRP_ChecksCResult :: struct {
+  ok: bool;
+  reason: u32;
+  proc_count: int;
+  check_count: int;
+  diag_count: int;
+  summary: string;
+  capacity_exceeded: bool;
+}
+
+VRP_Note :: struct {
+  loc: AG_Loc;
+  code: string;
+  check_name: string;
+  reason: string;
+}
+
+VRP_BinaryPlanResult :: struct {
+  ok: bool;
+  why: string;
+  proc_count: int;
+  check_count: int;
+  note_count: int;
+  capacity_exceeded: bool;
+}
+
+VRP_TextBuf :: struct {
+  bytes: [] u8;
+  used: int;
+  overflow: bool;
+}
+
+VRP_put_str :: (tb: [] VRP_TextBuf, s: string) #effects(reads, writes, traps) {
+  if s.count > tb[0].bytes.count - tb[0].used {
+    tb[0].overflow = true;
+    return;
+  }
+  base := tb[0].used;
+  for i: 0..<s.count {
+    tb[0].bytes[base + i] = s[i];
+  }
+  tb[0].used = base + s.count;
+}
+
+VRP_join :: (tb: [] VRP_TextBuf, parts: [] const string) -> string #effects(reads, writes, traps) {
+  start := tb[0].used;
+  for p: parts {
+    VRP_put_str(tb, p);
+  }
+  if tb[0].overflow { return ""; }
+  return cast(string)tb[0].bytes[start..<tb[0].used];
+}
+
+VRP_uint_str :: (tb: [] VRP_TextBuf, v: int) -> string #effects(reads, writes, traps) {
+  digits := "0123456789";
+  if v == 0 {
+    z := [1]string.["0"];
+    return VRP_join(tb, z[..]);
+  }
+  tmp: [24]u8;
+  n := 0;
+  x := v;
+  while x > 0 {
+    tmp[n] = digits[x % 10];
+    n += 1;
+    x = x / 10;
+  }
+  rev: [24]u8;
+  for i: 0..<n {
+    rev[i] = tmp[n - 1 - i];
+  }
+  one := [1]string.[cast(string)rev[0..<n]];
+  return VRP_join(tb, one[..]);
+}
+
+VRP_is_sum_kind :: (k: u8) -> bool #pure {
+  return k == AG_KIND_UNION || k == AG_KIND_RESULT || k == AG_KIND_OPTIONAL;
+}
+
+VRP_is_scalar_elem :: (types: [] const AG_Type, tid: int) -> bool #effects(reads, traps) {
+  if tid == 0 { return false; }
+  k := types[tid].kind;
+  return k == AG_KIND_INTEGER || k == AG_KIND_FLOATING || k == AG_KIND_BOOL || k == AG_KIND_ENUM;
+}
+
+VRP_borrowed_rec :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  tid: int,
+  seen: [] int,
+  sn: [] int
+) -> bool #effects(reads, writes, traps) {
+  if tid == 0 { return false; }
+  t := types[tid];
+  if t.kind == AG_KIND_VIEW || t.kind == AG_KIND_STRING { return true; }
+  for i: 0..<sn[0] {
+    if seen[i] == tid { return false; }
+  }
+  if sn[0] >= seen.count { return true; }
+  seen[sn[0]] = tid;
+  sn[0] += 1;
+  if t.kind == AG_KIND_ARRAY {
+    return VRP_borrowed_rec(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_RESULT {
+    return VRP_borrowed_rec(nodes, types, t.elem, seen, sn) || VRP_borrowed_rec(nodes, types, t.sum_error, seen, sn);
+  }
+  if t.kind == AG_KIND_OPTIONAL {
+    return VRP_borrowed_rec(nodes, types, t.elem, seen, sn);
+  }
+  if t.kind == AG_KIND_UNION || t.kind == AG_KIND_STRUCT {
+    cur := nodes[t.decl].head;
+    while cur != 0 {
+      if VRP_borrowed_rec(nodes, types, nodes[cur].type, seen, sn) { return true; }
+      cur = nodes[cur].next;
+    }
+  }
+  return false;
+}
+
+VRP_borrowed_type :: (nodes: [] const AG_Node, types: [] const AG_Type, tid: int) -> bool #export_c #effects(reads, writes, traps) {
+  seen: [128]int;
+  sn: [1]int;
+  return VRP_borrowed_rec(nodes, types, tid, seen[..], sn[..]);
+}
+
+VRP_valid_enum_bits :: (b: int) -> bool #pure {
+  return b == 8 || b == 16 || b == 32 || b == 64;
+}
+
+VRP_admit_domains :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  cid: int,
+  eval_valid: [] const bool,
+  eval_lo: [] const int,
+  eval_hi: [] const int,
+  out_domains: [] VRP_Domain,
+  out_values: [] u64,
+  out_labels: [] string
+) -> VRP_DomainPlan #export_c #effects(reads, writes, traps) {
+  if cid == 0 {
+    return VRP_DomainPlan.{reason = VRP_DOM_BAD_TYPE};
+  }
+  c := nodes[cid];
+  if !AG_has_flag(c.flags, AG_F_FLAG) {
+    return VRP_DomainPlan.{reason = VRP_DOM_OK, loc = c.loc, case_count = 1};
+  }
+  if AG_has_flag(c.flags, AG_F_FLAG2) {
+    return VRP_DomainPlan.{reason = VRP_DOM_SAMPLED, loc = c.loc};
+  }
+  if c.a == 0 {
+    return VRP_DomainPlan.{reason = VRP_DOM_BAD_TYPE, loc = c.loc};
+  }
+  total: u64 = 1;
+  d_idx := 0;
+  m_idx := 0;
+  prm := nodes[c.a].head;
+  while prm != 0 {
+    if d_idx >= out_domains.count {
+      return VRP_DomainPlan.{capacity_exceeded = true};
+    }
+    pn := nodes[prm];
+    tid := pn.type;
+    dom: VRP_Domain;
+    if pn.b != 0 {
+      lo_id := pn.b;
+      hi_id := pn.c;
+      at_loc := nodes[lo_id].loc;
+      has_ev := d_idx < eval_valid.count && eval_valid[d_idx];
+      has_lit := !has_ev && nodes[lo_id].kind == AG_TAG_EXPR_INT && hi_id != 0 && nodes[hi_id].kind == AG_TAG_EXPR_INT;
+      if !has_ev && !has_lit {
+        return VRP_DomainPlan.{reason = VRP_DOM_NEED_EV, loc = at_loc};
+      }
+      lo_v := ifx has_ev then eval_lo[d_idx] else cast,trunc(int)nodes[lo_id].value;
+      hi_v := ifx has_ev then eval_hi[d_idx] else cast,trunc(int)nodes[hi_id].value;
+      if hi_v <= lo_v {
+        return VRP_DomainPlan.{reason = VRP_DOM_EMPTY_RG, loc = at_loc};
+      }
+      cnt := (cast,trunc(u64)hi_v ^ VRP_FD_SIGN) - (cast,trunc(u64)lo_v ^ VRP_FD_SIGN);
+      if cnt > VRP_FD_CAP {
+        return VRP_DomainPlan.{reason = VRP_DOM_RANGE_OV, loc = at_loc};
+      }
+      dom = VRP_Domain.{
+        kind = 5, type_id = tid, bits = 64, is_signed = true,
+        first = lo_v, count = cnt, member_start = m_idx
+      };
+    } else {
+      if tid == 0 {
+        return VRP_DomainPlan.{reason = VRP_DOM_BAD_TYPE, loc = pn.loc};
+      }
+      t := types[tid];
+      if t.kind == AG_KIND_BOOL {
+        dom = VRP_Domain.{
+          kind = 1, type_id = tid, bits = 8, count = 2, member_start = m_idx
+        };
+      } else if t.kind == AG_KIND_INTEGER {
+        if t.bits != 8 && t.bits != 16 {
+          return VRP_DomainPlan.{reason = VRP_DOM_BAD_TYPE, loc = pn.loc};
+        }
+        cnt := cast(u64)1 << t.bits;
+        first_v := ifx t.is_signed then -(1 << (t.bits - 1)) else 0;
+        dom = VRP_Domain.{
+          kind = ifx t.is_signed then cast(u32)2 else cast(u32)3,
+          type_id = tid, bits = cast(u32)t.bits, is_signed = t.is_signed,
+          first = first_v, count = cnt, member_start = m_idx
+        };
+      } else if t.kind == AG_KIND_ENUM {
+        base_tid := ifx t.elem != 0 then t.elem else tid;
+        base := types[base_tid];
+        mcnt := ifx t.decl != 0 then AG_list_count(nodes, nodes[t.decl].head, nodes.count) else 0;
+        if mcnt == 0 {
+          return VRP_DomainPlan.{reason = VRP_DOM_EMPTY_EN, loc = pn.loc};
+        }
+        if !VRP_valid_enum_bits(base.bits) {
+          return VRP_DomainPlan.{reason = VRP_DOM_BAD_TYPE, loc = pn.loc};
+        }
+        if mcnt > out_values.count - m_idx || mcnt > out_labels.count - m_idx {
+          return VRP_DomainPlan.{capacity_exceeded = true};
+        }
+        cur_m := nodes[t.decl].head;
+        for k: 0..<mcnt {
+          out_values[m_idx + k] = nodes[cur_m].value;
+          out_labels[m_idx + k] = nodes[cur_m].name;
+          cur_m = nodes[cur_m].next;
+        }
+        dom = VRP_Domain.{
+          kind = 4, type_id = tid, bits = cast(u32)base.bits, is_signed = base.is_signed,
+          count = cast(u64)mcnt, member_start = m_idx, member_count = mcnt
+        };
+        m_idx += mcnt;
+      } else {
+        return VRP_DomainPlan.{reason = VRP_DOM_BAD_TYPE, loc = pn.loc};
+      }
+    }
+    if dom.count > VRP_FD_CAP / total {
+      return VRP_DomainPlan.{reason = VRP_DOM_CASES_OV, loc = c.loc};
+    }
+    total = total * dom.count;
+    out_domains[d_idx] = dom;
+    d_idx += 1;
+    prm = pn.next;
+  }
+  return VRP_DomainPlan.{
+    reason = VRP_DOM_OK, loc = c.loc,
+    domain_count = d_idx, member_count = m_idx, case_count = total
+  };
+}
+
+VRP_HazardSite :: struct {
+  proc_idx: int;
+  bits: u32;
+  loc: AG_Loc;
+}
+
+VRP_SaidSite :: struct {
+  reason: u32;
+  offset: int;
+}
+
+VRP_FactsCtx :: struct {
+  proc_ids: [] int;
+  proc_count: int;
+  proc_facts: [] NC_Proc;
+  hazard_locs: [] AG_Loc;
+  edges: [] NC_Edge;
+  edge_count: int;
+  sites: [] VRP_HazardSite;
+  site_count: int;
+  seen_expr: [] bool;
+  seen_def: [] bool;
+  seen_inv: [] bool;
+  current: int;
+  overflow: bool;
+}
+
+VRP_find_proc :: (proc_ids: [] const int, count: int, pid: int) -> int #effects(reads, traps) {
+  for i: 0..<count {
+    if proc_ids[i] == pid { return i; }
+  }
+  return -1;
+}
+
+VRP_add_proc :: (ctx: [] VRP_FactsCtx, pid: int) -> int #effects(reads, writes, traps) {
+  found := VRP_find_proc(ctx[0].proc_ids, ctx[0].proc_count, pid);
+  if found >= 0 { return found; }
+  idx := ctx[0].proc_count;
+  if idx >= ctx[0].proc_ids.count {
+    ctx[0].overflow = true;
+    return -1;
+  }
+  ctx[0].proc_ids[idx] = pid;
+  ctx[0].proc_count = idx + 1;
+  return idx;
+}
+
+VRP_add_hazard :: (ctx: [] VRP_FactsCtx, bits: u32, loc: AG_Loc) #effects(reads, writes, traps) {
+  cur := ctx[0].current;
+  if ctx[0].proc_facts[cur].hazards == 0 {
+    ctx[0].hazard_locs[cur] = loc;
+  }
+  ctx[0].proc_facts[cur].hazards |= bits;
+  sc := ctx[0].site_count;
+  if sc >= ctx[0].sites.count {
+    ctx[0].overflow = true;
+    return;
+  }
+  ctx[0].sites[sc] = VRP_HazardSite.{proc_idx = cur, bits = bits, loc = loc};
+  ctx[0].site_count = sc + 1;
+}
+
+VRP_add_edge :: (ctx: [] VRP_FactsCtx, from_idx: int, to_idx: int) #effects(reads, writes, traps) {
+  ec := ctx[0].edge_count;
+  pos := ec;
+  for i: 0..<ec {
+    e := ctx[0].edges[i];
+    if e.from < from_idx || (e.from == from_idx && e.to < to_idx) { continue; }
+    if e.from == from_idx && e.to == to_idx { return; }
+    pos = i;
+    break;
+  }
+  if ec >= ctx[0].edges.count {
+    ctx[0].overflow = true;
+    return;
+  }
+  k := ec;
+  while k > pos {
+    ctx[0].edges[k] = ctx[0].edges[k - 1];
+    k -= 1;
+  }
+  ctx[0].edges[pos] = NC_Edge.{from = from_idx, to = to_idx};
+  ctx[0].edge_count = ec + 1;
+}
+
+VRP_is_lit_expr :: (k: u32) -> bool #pure {
+  return k == AG_TAG_EXPR_INT || k == AG_TAG_EXPR_FLOAT || k == AG_TAG_EXPR_BOOL || k == AG_TAG_EXPR_STRING || k == AG_TAG_EXPR_ENUM;
+}
+
+VRP_is_plain_expr :: (k: u32) -> bool #pure {
+  return k == AG_TAG_EXPR_FIELD || k == AG_TAG_EXPR_UNARY || k == AG_TAG_EXPR_BINARY || k == AG_TAG_EXPR_INDEX || k == AG_TAG_EXPR_SLICE || k == AG_TAG_EXPR_IFX;
+}
+
+VRP_facts_invariants :: (ctx: [] VRP_FactsCtx, nodes: [] const AG_Node, types: [] const AG_Type, tid: int) #effects(reads, writes, traps) {
+  if tid == 0 || ctx[0].seen_inv[tid] { return; }
+  ctx[0].seen_inv[tid] = true;
+  t := types[tid];
+  if t.carrier != 0 {
+    VRP_facts_invariants(ctx, nodes, types, t.carrier);
+    return;
+  }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_VIEW || t.kind == AG_KIND_OPTIONAL {
+    VRP_facts_invariants(ctx, nodes, types, t.elem);
+    return;
+  }
+  if t.kind == AG_KIND_RESULT {
+    VRP_facts_invariants(ctx, nodes, types, t.elem);
+    VRP_facts_invariants(ctx, nodes, types, t.sum_error);
+    return;
+  }
+  if t.kind == AG_KIND_UNION {
+    v := nodes[t.decl].head;
+    while v != 0 {
+      if nodes[v].type != VRP_VOID_TID {
+        VRP_facts_invariants(ctx, nodes, types, nodes[v].type);
+      }
+      v = nodes[v].next;
+    }
+    return;
+  }
+  if t.kind == AG_KIND_STRUCT {
+    f := nodes[t.decl].head;
+    while f != 0 {
+      VRP_facts_invariants(ctx, nodes, types, nodes[f].type);
+      f = nodes[f].next;
+    }
+    inv := nodes[t.decl].contract_head;
+    while inv != 0 {
+      VRP_facts_expr(ctx, nodes, types, nodes[inv].a);
+      inv = nodes[inv].next;
+    }
+  }
+}
+
+VRP_facts_defaults :: (ctx: [] VRP_FactsCtx, nodes: [] const AG_Node, types: [] const AG_Type, tid: int, proc_loc: AG_Loc) #effects(reads, writes, traps) {
+  if tid == 0 || ctx[0].seen_def[tid] { return; }
+  ctx[0].seen_def[tid] = true;
+  VRP_facts_invariants(ctx, nodes, types, tid);
+  t := types[tid];
+  if VRP_is_sum_kind(t.kind) {
+    VRP_add_hazard(ctx, VRP_HAZ_FORM, proc_loc);
+    return;
+  }
+  if t.kind == AG_KIND_ARRAY {
+    VRP_facts_defaults(ctx, nodes, types, t.elem, proc_loc);
+  }
+  if t.kind == AG_KIND_STRUCT {
+    f := nodes[t.decl].head;
+    while f != 0 {
+      VRP_facts_expr(ctx, nodes, types, nodes[f].b);
+      VRP_facts_defaults(ctx, nodes, types, nodes[f].type, proc_loc);
+      f = nodes[f].next;
+    }
+  }
+}
+
+VRP_facts_expr :: (ctx: [] VRP_FactsCtx, nodes: [] const AG_Node, types: [] const AG_Type, eid: int) #effects(reads, writes, traps) {
+  if eid == 0 || ctx[0].seen_expr[eid] { return; }
+  ctx[0].seen_expr[eid] = true;
+  e := nodes[eid];
+  if types[e.type].kind == AG_KIND_INVALID {
+    VRP_add_hazard(ctx, VRP_HAZ_FORM, e.loc);
+  }
+  k := e.kind;
+  if VRP_is_lit_expr(k) { return; }
+  if k == AG_TAG_EXPR_CT {
+    if e.ct_id < 0 { VRP_add_hazard(ctx, VRP_HAZ_FORM, e.loc); }
+    if VRP_borrowed_type(nodes, types, e.type) { VRP_add_hazard(ctx, VRP_HAZ_BORROW, e.loc); }
+    return;
+  }
+  if k == AG_TAG_EXPR_IDENT {
+    if e.constant != 0 { VRP_facts_expr(ctx, nodes, types, nodes[e.constant].a); }
+    return;
+  }
+  if k == AG_TAG_EXPR_RUN {
+    VRP_add_hazard(ctx, VRP_HAZ_FORM, e.loc);
+    return;
+  }
+  if k == AG_TAG_EXPR_CALL {
+    is_print := AG_has_flag(e.flags, AG_F_BUILTIN_PRINT);
+    if is_print || e.byte_intrinsic == VRP_BI_OVERLAP {
+      VRP_add_hazard(ctx, VRP_HAZ_HOST, e.loc);
+    }
+    if e.byte_intrinsic == VRP_BI_IS_OK || e.byte_intrinsic == VRP_BI_IS_ERR {
+      VRP_add_hazard(ctx, VRP_HAZ_FORM, e.loc);
+    }
+    if e.proc != 0 {
+      tgt := VRP_find_proc(ctx[0].proc_ids, ctx[0].proc_count, e.proc);
+      VRP_add_edge(ctx, ctx[0].current, tgt);
+    } else if e.intrinsic == 0 && e.byte_intrinsic == 0 && !is_print {
+      VRP_add_hazard(ctx, VRP_HAZ_HOST, e.loc);
+    }
+    arg := e.head;
+    while arg != 0 {
+      VRP_facts_expr(ctx, nodes, types, arg);
+      arg = nodes[arg].next;
+    }
+    return;
+  }
+  if k == AG_TAG_EXPR_CAST {
+    if types[e.type].kind == AG_KIND_STRING && types[nodes[e.a].type].kind == AG_KIND_VIEW {
+      VRP_add_hazard(ctx, VRP_HAZ_STR, e.loc);
+    }
+    VRP_facts_expr(ctx, nodes, types, e.a);
+    return;
+  }
+  if k == AG_TAG_EXPR_OLD {
+    proc_loc := nodes[ctx[0].proc_ids[ctx[0].current]].loc;
+    VRP_facts_defaults(ctx, nodes, types, e.type, proc_loc);
+    VRP_facts_expr(ctx, nodes, types, e.a);
+    return;
+  }
+  if VRP_is_plain_expr(k) {
+    VRP_facts_expr(ctx, nodes, types, e.a);
+    VRP_facts_expr(ctx, nodes, types, e.b);
+    VRP_facts_expr(ctx, nodes, types, e.c);
+    return;
+  }
+  if k == AG_TAG_EXPR_STRUCT {
+    proc_loc := nodes[ctx[0].proc_ids[ctx[0].current]].loc;
+    VRP_facts_defaults(ctx, nodes, types, e.type, proc_loc);
+    fi := e.head;
+    while fi != 0 {
+      VRP_facts_expr(ctx, nodes, types, nodes[fi].a);
+      fi = nodes[fi].next;
+    }
+    return;
+  }
+  if k == AG_TAG_EXPR_ARRAY {
+    el := e.head;
+    while el != 0 {
+      VRP_facts_expr(ctx, nodes, types, el);
+      el = nodes[el].next;
+    }
+    return;
+  }
+  VRP_add_hazard(ctx, VRP_HAZ_FORM, e.loc);
+  VRP_facts_expr(ctx, nodes, types, e.a);
+  VRP_facts_expr(ctx, nodes, types, e.b);
+}
+
+VRP_facts_stmt :: (ctx: [] VRP_FactsCtx, nodes: [] const AG_Node, types: [] const AG_Type, sid: int) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := nodes[sid];
+  k := s.kind;
+  if k == AG_TAG_STMT_SWITCH || k == AG_TAG_STMT_LEASE || k == AG_TAG_STMT_PARALLEL_FOR {
+    VRP_add_hazard(ctx, VRP_HAZ_FORM, s.loc);
+  }
+  if (k == AG_TAG_STMT_ASSIGN || k == AG_TAG_STMT_RETURN) && VRP_borrowed_type(nodes, types, nodes[s.a].type) {
+    VRP_add_hazard(ctx, VRP_HAZ_BORROW, s.loc);
+  }
+  if k == AG_TAG_STMT_VAR {
+    proc_loc := nodes[ctx[0].proc_ids[ctx[0].current]].loc;
+    VRP_facts_defaults(ctx, nodes, types, s.type, proc_loc);
+    if AG_has_flag(s.flags, AG_F_FLAG) {
+      VRP_add_hazard(ctx, VRP_HAZ_FORM, s.loc);
+    }
+    VRP_facts_expr(ctx, nodes, types, s.a);
+    return;
+  }
+  VRP_facts_expr(ctx, nodes, types, s.a);
+  VRP_facts_expr(ctx, nodes, types, s.b);
+  if k == AG_TAG_STMT_ASSIGN {
+    VRP_facts_expr(ctx, nodes, types, s.c);
+    return;
+  }
+  if k == AG_TAG_STMT_PARALLEL_FOR {
+    VRP_facts_expr(ctx, nodes, types, s.d);
+  }
+  dec := s.decreases_head;
+  while dec != 0 {
+    VRP_facts_expr(ctx, nodes, types, dec);
+    dec = nodes[dec].next;
+  }
+  inv := s.contract_head;
+  while inv != 0 {
+    VRP_facts_expr(ctx, nodes, types, nodes[inv].a);
+    inv = nodes[inv].next;
+  }
+  if k == AG_TAG_STMT_BLOCK || k == AG_TAG_STMT_PARALLEL_FOR {
+    ch := s.head;
+    while ch != 0 {
+      VRP_facts_stmt(ctx, nodes, types, ch);
+      ch = nodes[ch].next;
+    }
+  }
+  if k == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      VRP_facts_expr(ctx, nodes, types, nodes[arm].d);
+      VRP_facts_stmt(ctx, nodes, types, nodes[arm].b);
+      arm = nodes[arm].next;
+    }
+    return;
+  }
+  VRP_facts_stmt(ctx, nodes, types, s.c);
+  if k != AG_TAG_STMT_PARALLEL_FOR {
+    VRP_facts_stmt(ctx, nodes, types, s.d);
+  }
+}
+
+VRP_refusal_loc :: (
+  nodes: [] const AG_Node,
+  check_ids: [] const int,
+  proc_ids: [] const int,
+  proc_count: int,
+  hazard_locs: [] const AG_Loc,
+  edges: [] const NC_Edge,
+  edge_count: int,
+  reason: u32,
+  index: int
+) -> AG_Loc #effects(reads, traps) {
+  if (reason == 4 || reason == 7 || reason == 8) && index >= 0 && index < check_ids.count {
+    cid := check_ids[index];
+    if cid != 0 { return nodes[cid].loc; }
+  }
+  if (reason == 3 || (reason >= 9 && reason <= 15)) && index >= 0 && index < proc_count {
+    if reason >= 12 { return hazard_locs[index]; }
+    return nodes[proc_ids[index]].loc;
+  }
+  if reason == 5 && index >= 0 && index < edge_count {
+    fr := edges[index].from;
+    if fr >= 0 && fr < proc_count { return nodes[proc_ids[fr]].loc; }
+  }
+  return AG_Loc.{line = 1, column = 1, offset = 0};
+}
+
+VRP_site_reason :: (bits: u32) -> u32 #pure {
+  if (bits & VRP_HAZ_HOST) != 0 { return 12; }
+  if (bits & VRP_HAZ_STR) != 0 { return 13; }
+  if (bits & VRP_HAZ_BORROW) != 0 { return 14; }
+  return 15;
+}
+
+VRP_push_diag :: (diags: [] AG_Diag, dc: [] int, tb: [] VRP_TextBuf, loc: AG_Loc, code: string, msg: string) #effects(reads, writes, traps) {
+  if dc[0] >= diags.count {
+    tb[0].overflow = true;
+    return;
+  }
+  diags[dc[0]] = AG_Diag.{loc = loc, code = code, message = msg, fix = ""};
+  dc[0] += 1;
+}
+
+VRP_plan_checks_c :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  file_procs: [] const int,
+  check_ids: [] const int,
+  only: string,
+  only_set: bool,
+  profile: u32,
+  verification_abi: u32,
+  overlap: bool,
+  proc_ids: [] int,
+  proc_facts: [] NC_Proc,
+  open_facts: [] NC_Proc,
+  check_facts: [] NC_Check,
+  edges: [] NC_Edge,
+  hazard_locs: [] AG_Loc,
+  sites: [] VRP_HazardSite,
+  seen_expr: [] bool,
+  seen_def: [] bool,
+  seen_inv: [] bool,
+  proc_mask: [] u8,
+  check_mask: [] u8,
+  out_procs: [] int,
+  out_checks: [] int,
+  diags: [] AG_Diag,
+  bytes: [] u8
+) -> VRP_ChecksCResult #export_c #effects(reads, writes, traps) {
+  if seen_expr.count < nodes.count || seen_def.count < types.count || seen_inv.count < types.count || check_facts.count < check_ids.count || check_mask.count < check_ids.count {
+    return VRP_ChecksCResult.{capacity_exceeded = true};
+  }
+  ctx: [1]VRP_FactsCtx;
+  ctx[0] = VRP_FactsCtx.{
+    proc_ids = proc_ids, proc_facts = proc_facts, hazard_locs = hazard_locs,
+    edges = edges, sites = sites,
+    seen_expr = seen_expr, seen_def = seen_def, seen_inv = seen_inv
+  };
+  for pid: file_procs {
+    if pid != 0 { _ = VRP_add_proc(ctx[..], pid); }
+  }
+  file_proc_n := ctx[0].proc_count;
+  for cid: check_ids {
+    if nodes[cid].a != 0 {
+      _ = VRP_add_proc(ctx[..], nodes[cid].a);
+    }
+  }
+  pc := ctx[0].proc_count;
+  if ctx[0].overflow || proc_facts.count < pc || open_facts.count < pc || hazard_locs.count < pc || proc_mask.count < pc {
+    return VRP_ChecksCResult.{capacity_exceeded = true};
+  }
+  for i: 0..<pc {
+    pid := proc_ids[i];
+    p := nodes[pid];
+    proc_facts[i] = NC_Proc.{
+      name = p.name,
+      parameter_count = AG_list_count(nodes, p.head, nodes.count),
+      returns_void = p.type == VRP_VOID_TID,
+      has_body = p.b != 0,
+      foreign = AG_has_flag(p.flags, AG_F_FLAG2),
+      product_main = i < file_proc_n && p.name == "main",
+      hazards = 0
+    };
+    ctx[0].current = i;
+    for k: 1..<nodes.count { seen_expr[k] = false; }
+    for k: 1..<types.count { seen_def[k] = false; seen_inv[k] = false; }
+    VRP_facts_invariants(ctx[..], nodes, types, p.type);
+    prm := p.head;
+    while prm != 0 {
+      VRP_facts_invariants(ctx[..], nodes, types, nodes[prm].type);
+      prm = nodes[prm].next;
+    }
+    if VRP_borrowed_type(nodes, types, p.type) {
+      VRP_add_hazard(ctx[..], VRP_HAZ_BORROW, p.loc);
+    }
+    if types[p.type].kind == AG_KIND_INVALID {
+      VRP_add_hazard(ctx[..], VRP_HAZ_FORM, p.loc);
+    }
+    if nodes[p.ref_of].proc != 0 {
+      tgt := VRP_find_proc(proc_ids, pc, nodes[p.ref_of].proc);
+      VRP_add_edge(ctx[..], i, tgt);
+      if p.type != VRP_VOID_TID && !VRP_is_scalar_elem(types, p.type) {
+        VRP_add_hazard(ctx[..], VRP_HAZ_FORM, p.loc);
+      }
+      rp := p.head;
+      while rp != 0 {
+        pt := nodes[rp].type;
+        if types[pt].kind == AG_KIND_VIEW && !VRP_is_scalar_elem(types, types[pt].elem) {
+          VRP_add_hazard(ctx[..], VRP_HAZ_FORM, p.loc);
+        }
+        rp = nodes[rp].next;
+      }
+    }
+    cl := p.contract_head;
+    while cl != 0 {
+      VRP_facts_expr(ctx[..], nodes, types, nodes[cl].a);
+      cl = nodes[cl].next;
+    }
+    dec := p.decreases_head;
+    while dec != 0 {
+      VRP_facts_expr(ctx[..], nodes, types, dec);
+      dec = nodes[dec].next;
+    }
+    VRP_facts_stmt(ctx[..], nodes, types, p.b);
+  }
+  if ctx[0].overflow {
+    return VRP_ChecksCResult.{capacity_exceeded = true};
+  }
+  cc := check_ids.count;
+  for i: 0..<cc {
+    cid := check_ids[i];
+    cn := nodes[cid];
+    check_facts[i] = NC_Check.{
+      name = cn.name,
+      kind = ifx AG_has_flag(cn.flags, AG_F_FLAG) then cast(u32)2 else cast(u32)1,
+      procedure = VRP_find_proc(proc_ids, pc, cn.a)
+    };
+  }
+  ec := ctx[0].edge_count;
+  res := NC_plan_abi(
+    proc_facts[0..<pc], check_facts[0..<cc], edges[0..<ec],
+    only, only_set, profile, verification_abi, overlap,
+    proc_mask[0..<pc], check_mask[0..<cc]
+  );
+  tb: [1]VRP_TextBuf;
+  tb[0] = VRP_TextBuf.{bytes = bytes};
+  dc: [1]int;
+  if res.reason != 0 {
+    floc := VRP_refusal_loc(nodes, check_ids, proc_ids, pc, hazard_locs, edges, ec, res.reason, res.index);
+    summary := "";
+    if res.reason >= 9 {
+      summary = VRP_list_refusals(
+        nodes, proc_ids, pc, proc_facts, open_facts, check_facts, cc, edges, ec,
+        sites[0..<ctx[0].site_count],
+        only, only_set, profile, verification_abi, res, floc,
+        proc_mask[0..<pc], check_mask[0..<cc], diags, dc[..], tb[..]
+      );
+    }
+    if dc[0] == 0 {
+      rtxt := ifx verification_abi == 1 then NC_reason_text(res.reason) else NC_abi_reason_text(res.reason);
+      msg0 := [2]string.[rtxt, " is outside checked native-check emission"];
+      VRP_push_diag(diags, dc[..], tb[..], floc, "E0413", VRP_join(tb[..], msg0[..]));
+    }
+    if tb[0].overflow { return VRP_ChecksCResult.{capacity_exceeded = true}; }
+    return VRP_ChecksCResult.{ok = false, reason = res.reason, diag_count = dc[0], summary = summary};
+  }
+  out_pn := 0;
+  for i: 0..<pc {
+    if proc_mask[i] != 0 {
+      if out_pn >= out_procs.count { return VRP_ChecksCResult.{capacity_exceeded = true}; }
+      out_procs[out_pn] = proc_ids[i];
+      out_pn += 1;
+    }
+  }
+  out_cn := 0;
+  for i: 0..<cc {
+    if check_mask[i] != 0 {
+      if out_cn >= out_checks.count { return VRP_ChecksCResult.{capacity_exceeded = true}; }
+      out_checks[out_cn] = i;
+      out_cn += 1;
+    }
+  }
+  return VRP_ChecksCResult.{ok = true, proc_count = out_pn, check_count = out_cn};
+}
+
+VRP_say_refusal :: (
+  said: [] VRP_SaidSite,
+  said_n: [] int,
+  counts: [] int,
+  reason: u32,
+  loc: AG_Loc,
+  diags: [] AG_Diag,
+  dc: [] int,
+  tb: [] VRP_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  for k: 0..<said_n[0] {
+    if said[k].reason == reason && said[k].offset == loc.offset {
+      return false;
+    }
+  }
+  if said_n[0] >= said.count {
+    tb[0].overflow = true;
+    return false;
+  }
+  idx := said_n[0];
+  said[idx] = VRP_SaidSite.{reason = reason, offset = loc.offset};
+  said_n[0] = idx + 1;
+  counts[cast(int)reason] += 1;
+  parts := [2]string.[NC_reason_text(reason), " is outside checked native-check emission"];
+  VRP_push_diag(diags, dc, tb, loc, "E0413", VRP_join(tb, parts[..]));
+  return true;
+}
+
+VRP_list_refusals :: (
+  nodes: [] const AG_Node,
+  proc_ids: [] const int,
+  pc: int,
+  proc_facts: [] const NC_Proc,
+  open_facts: [] NC_Proc,
+  check_facts: [] NC_Check,
+  cc: int,
+  edges: [] NC_Edge,
+  ec: int,
+  sites: [] const VRP_HazardSite,
+  only: string,
+  only_set: bool,
+  profile: u32,
+  verification_abi: u32,
+  first: NC_Result,
+  first_loc: AG_Loc,
+  proc_mask: [] u8,
+  check_mask: [] u8,
+  diags: [] AG_Diag,
+  dc: [] int,
+  tb: [] VRP_TextBuf
+) -> string #effects(reads, writes, traps) {
+  for i: 0..<pc {
+    f := proc_facts[i];
+    f.hazards = 0;
+    f.foreign = false;
+    f.product_main = false;
+    f.has_body = true;
+    open_facts[i] = f;
+  }
+  closure := NC_plan_abi(
+    open_facts[0..<pc], check_facts[0..<cc], edges[0..<ec],
+    only, only_set, profile, verification_abi, false,
+    proc_mask, check_mask
+  );
+  if closure.reason != 0 { return ""; }
+  counts: [16]int;
+  said: [512]VRP_SaidSite;
+  said_n: [1]int;
+  _ = VRP_say_refusal(said[..], said_n[..], counts[..], first.reason, first_loc, diags, dc, tb);
+  reached := 0;
+  refusing := 0;
+  for i: 0..<pc {
+    if proc_mask[i] == 0 { continue; }
+    reached += 1;
+    fact := proc_facts[i];
+    ploc := nodes[proc_ids[i]].loc;
+    any := i == first.index;
+    if fact.product_main {
+      if VRP_say_refusal(said[..], said_n[..], counts[..], 9, ploc, diags, dc, tb) { any = true; }
+    }
+    if fact.foreign {
+      if VRP_say_refusal(said[..], said_n[..], counts[..], 10, ploc, diags, dc, tb) { any = true; }
+    } else if !fact.has_body {
+      if VRP_say_refusal(said[..], said_n[..], counts[..], 11, ploc, diags, dc, tb) { any = true; }
+    }
+    for site: sites {
+      if site.proc_idx == i {
+        sr := VRP_site_reason(site.bits);
+        if VRP_say_refusal(said[..], said_n[..], counts[..], sr, site.loc, diags, dc, tb) { any = true; }
+      }
+    }
+    if any { refusing += 1; }
+  }
+  total := 0;
+  for r: 9..<16 { total += counts[r]; }
+  s_tot := VRP_uint_str(tb, total);
+  s_ref := VRP_uint_str(tb, refusing);
+  s_rch := VRP_uint_str(tb, reached);
+  by_start := tb[0].used;
+  first_item := true;
+  for r: 9..<16 {
+    if counts[r] == 0 { continue; }
+    if !first_item { VRP_put_str(tb, ", "); }
+    first_item = false;
+    cnt_s := VRP_uint_str(tb, counts[r]);
+    _ = cnt_s;
+    VRP_put_str(tb, " ");
+    VRP_put_str(tb, NC_reason_text(cast(u32)r));
+  }
+  by_end := tb[0].used;
+  by_str := ifx tb[0].overflow then "" else cast(string)tb[0].bytes[by_start..<by_end];
+  plural := ifx total == 1 then "" else "s";
+  parts := [9]string.[
+    "coax: checks-c: ", s_tot, " refusal", plural, " in ", s_ref,
+    " of the ", s_rch, " procedures the selected checks reach: "
+  ];
+  head_s := VRP_join(tb, parts[..]);
+  tail := [3]string.[head_s, by_str, "\n"];
+  return VRP_join(tb, tail[..]);
+}
+
+VRP_WalkCtx :: struct {
+  have: [] bool;
+  seen: [] bool;
+  added: [] int;
+  added_count: int;
+  err: u8;
+  overflow: bool;
+}
+
+VRP_walk_reason :: (err: u8) -> string #pure {
+  if err == VRP_WALK_RUN { return "reaches unevaluated #run expression"; }
+  if err == VRP_WALK_REF_RET { return "reaches #ref_of procedure with non-scalar return"; }
+  if err == VRP_WALK_REF_VIEW { return "reaches #ref_of procedure with non-scalar view element"; }
+  return "unsupported construct";
+}
+
+VRP_walk_proc :: (w: [] VRP_WalkCtx, nodes: [] const AG_Node, types: [] const AG_Type, pid: int) #effects(reads, writes, traps) {
+  if pid == 0 || w[0].err != VRP_WALK_OK { return; }
+  if w[0].have[pid] || w[0].seen[pid] { return; }
+  w[0].seen[pid] = true;
+  if w[0].added_count >= w[0].added.count {
+    w[0].overflow = true;
+    return;
+  }
+  w[0].added[w[0].added_count] = pid;
+  w[0].added_count += 1;
+  p := nodes[pid];
+  if nodes[p.ref_of].proc != 0 {
+    if p.type != VRP_VOID_TID && !VRP_is_scalar_elem(types, p.type) {
+      w[0].err = VRP_WALK_REF_RET;
+      return;
+    }
+    prm := p.head;
+    while prm != 0 {
+      pt := nodes[prm].type;
+      if types[pt].kind == AG_KIND_VIEW && !VRP_is_scalar_elem(types, types[pt].elem) {
+        w[0].err = VRP_WALK_REF_VIEW;
+        return;
+      }
+      prm = nodes[prm].next;
+    }
+    VRP_walk_proc(w, nodes, types, nodes[p.ref_of].proc);
+  }
+  cl := p.contract_head;
+  while cl != 0 {
+    VRP_walk_expr(w, nodes, types, nodes[cl].a);
+    cl = nodes[cl].next;
+  }
+  VRP_walk_stmt(w, nodes, types, p.b);
+}
+
+VRP_walk_expr :: (w: [] VRP_WalkCtx, nodes: [] const AG_Node, types: [] const AG_Type, eid: int) #effects(reads, writes, traps) {
+  if eid == 0 || w[0].err != VRP_WALK_OK || w[0].seen[eid] { return; }
+  w[0].seen[eid] = true;
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_RUN {
+    w[0].err = VRP_WALK_RUN;
+    return;
+  }
+  VRP_walk_proc(w, nodes, types, e.proc);
+  VRP_walk_proc(w, nodes, types, e.mutation_proc);
+  if e.kind == AG_TAG_EXPR_IDENT && e.constant != 0 {
+    VRP_walk_expr(w, nodes, types, nodes[e.constant].a);
+  }
+  VRP_walk_expr(w, nodes, types, e.a);
+  VRP_walk_expr(w, nodes, types, e.b);
+  VRP_walk_expr(w, nodes, types, e.c);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    arg := e.head;
+    while arg != 0 {
+      VRP_walk_expr(w, nodes, types, arg);
+      arg = nodes[arg].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      VRP_walk_expr(w, nodes, types, nodes[fi].a);
+      fi = nodes[fi].next;
+    }
+  }
+}
+
+VRP_walk_stmt :: (w: [] VRP_WalkCtx, nodes: [] const AG_Node, types: [] const AG_Type, sid: int) #effects(reads, writes, traps) {
+  if sid == 0 || w[0].err != VRP_WALK_OK { return; }
+  s := nodes[sid];
+  k := s.kind;
+  VRP_walk_expr(w, nodes, types, s.a);
+  if k == AG_TAG_STMT_VAR { return; }
+  VRP_walk_expr(w, nodes, types, s.b);
+  if k == AG_TAG_STMT_ASSIGN {
+    VRP_walk_expr(w, nodes, types, s.c);
+    return;
+  }
+  if k == AG_TAG_STMT_PARALLEL_FOR {
+    VRP_walk_expr(w, nodes, types, s.d);
+  }
+  if k == AG_TAG_STMT_BLOCK || k == AG_TAG_STMT_PARALLEL_FOR {
+    ch := s.head;
+    while ch != 0 {
+      VRP_walk_stmt(w, nodes, types, ch);
+      ch = nodes[ch].next;
+    }
+  }
+  if k == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      VRP_walk_expr(w, nodes, types, nodes[arm].d);
+      VRP_walk_stmt(w, nodes, types, nodes[arm].b);
+      arm = nodes[arm].next;
+    }
+    return;
+  }
+  VRP_walk_stmt(w, nodes, types, s.c);
+  if k != AG_TAG_STMT_PARALLEL_FOR {
+    VRP_walk_stmt(w, nodes, types, s.d);
+  }
+}
+
+VRP_push_note :: (notes: [] VRP_Note, nc: [] int, tb: [] VRP_TextBuf, loc: AG_Loc, code: string, cname: string, reason: string) #effects(reads, writes, traps) {
+  if nc[0] >= notes.count {
+    tb[0].overflow = true;
+    return;
+  }
+  notes[nc[0]] = VRP_Note.{loc = loc, code = code, check_name = cname, reason = reason};
+  nc[0] += 1;
+}
+
+VRP_plan_native_binary :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  struct_ids: [] const int,
+  check_ids: [] const int,
+  want: [] const bool,
+  forall_domain_ok: [] const bool,
+  emit_notes: bool,
+  ignore_least: bool,
+  least: int,
+  have_buf: [] bool,
+  seen_buf: [] bool,
+  added_buf: [] int,
+  out_procs: [] int,
+  out_checks: [] int,
+  notes: [] VRP_Note,
+  bytes: [] u8
+) -> VRP_BinaryPlanResult #export_c #effects(reads, writes, traps) {
+  if have_buf.count < nodes.count || seen_buf.count < nodes.count {
+    return VRP_BinaryPlanResult.{capacity_exceeded = true};
+  }
+  for i: 1..<nodes.count {
+    have_buf[i] = false;
+    seen_buf[i] = false;
+  }
+  tb: [1]VRP_TextBuf;
+  tb[0] = VRP_TextBuf.{bytes = bytes};
+  nc: [1]int;
+  out_pn := 0;
+  out_cn := 0;
+  w: [1]VRP_WalkCtx;
+  w[0] = VRP_WalkCtx.{have = have_buf, seen = seen_buf, added = added_buf};
+  for sd: struct_ids {
+    stid := nodes[sd].type;
+    if stid != 0 && types[stid].carrier == 0 {
+      f := nodes[sd].head;
+      while f != 0 {
+        VRP_walk_expr(w[..], nodes, types, nodes[f].b);
+        f = nodes[f].next;
+      }
+    }
+  }
+  if w[0].overflow { return VRP_BinaryPlanResult.{capacity_exceeded = true}; }
+  struct_bad := w[0].err != VRP_WALK_OK;
+  if struct_bad && !emit_notes {
+    return VRP_BinaryPlanResult.{ok = false, why = "a struct default holds #run"};
+  }
+  if !struct_bad {
+    for k: 0..<w[0].added_count {
+      pid := added_buf[k];
+      have_buf[pid] = true;
+      if out_pn >= out_procs.count { return VRP_BinaryPlanResult.{capacity_exceeded = true}; }
+      out_procs[out_pn] = pid;
+      out_pn += 1;
+    }
+  }
+  selected_count := 0;
+  heavy := false;
+  for i: 0..<check_ids.count {
+    if !want[i] { continue; }
+    cn := nodes[check_ids[i]];
+    if nodes[cn.a].b == 0 { continue; }
+    selected_count += 1;
+    if cn.value != 0 || cn.rel_tol_bits != 0 { heavy = true; }
+    cname := cn.name;
+    if struct_bad {
+      p1 := [3]string.["check '", cname, "' falls back to evaluator: struct field default holds unevaluated #run"];
+      VRP_push_note(notes, nc[..], tb[..], cn.loc, "N0101", cname, VRP_join(tb[..], p1[..]));
+      continue;
+    }
+    nparams := AG_list_count(nodes, nodes[cn.a].head, nodes.count);
+    if nparams > VRP_MAX_ARITY {
+      if emit_notes {
+        np_s := VRP_uint_str(tb[..], nparams);
+        p2 := [5]string.["check '", cname, "' falls back to evaluator: #forall has ", np_s, " bindings (> 64 native limit)"];
+        VRP_push_note(notes, nc[..], tb[..], cn.loc, "N0102", cname, VRP_join(tb[..], p2[..]));
+      }
+      continue;
+    }
+    w[0].added_count = 0;
+    w[0].err = VRP_WALK_OK;
+    for k: 1..<nodes.count { seen_buf[k] = false; }
+    VRP_walk_proc(w[..], nodes, types, cn.a);
+    if w[0].overflow { return VRP_BinaryPlanResult.{capacity_exceeded = true}; }
+    if w[0].err != VRP_WALK_OK {
+      if emit_notes {
+        p3 := [4]string.["check '", cname, "' falls back to evaluator: ", VRP_walk_reason(w[0].err)];
+        VRP_push_note(notes, nc[..], tb[..], cn.loc, "N0101", cname, VRP_join(tb[..], p3[..]));
+      }
+      continue;
+    }
+    if AG_has_flag(cn.flags, AG_F_FLAG) && !forall_domain_ok[i] {
+      if emit_notes {
+        p4 := [3]string.["check '", cname, "' falls back to evaluator: #forall domain bounds are not natively evaluable"];
+        VRP_push_note(notes, nc[..], tb[..], cn.loc, "N0103", cname, VRP_join(tb[..], p4[..]));
+      }
+      continue;
+    }
+    for k: 0..<w[0].added_count {
+      pid := added_buf[k];
+      have_buf[pid] = true;
+      if out_pn >= out_procs.count { return VRP_BinaryPlanResult.{capacity_exceeded = true}; }
+      out_procs[out_pn] = pid;
+      out_pn += 1;
+    }
+    if out_cn >= out_checks.count { return VRP_BinaryPlanResult.{capacity_exceeded = true}; }
+    out_checks[out_cn] = i;
+    out_cn += 1;
+  }
+  if emit_notes && !ignore_least && selected_count < least && !heavy {
+    for k: 0..<out_cn {
+      sc_s := VRP_uint_str(tb[..], selected_count);
+      lt_s := VRP_uint_str(tb[..], least);
+      idx := out_checks[k];
+      cn := nodes[check_ids[idx]];
+      p5 := [7]string.[
+        "check '", cn.name, "' runs in evaluator: active check count (", sc_s,
+        ") is below native threshold (", lt_s, ") without #steps or #traversal"
+      ];
+      VRP_push_note(notes, nc[..], tb[..], cn.loc, "N0104", cn.name, VRP_join(tb[..], p5[..]));
+    }
+  }
+  if tb[0].overflow { return VRP_BinaryPlanResult.{capacity_exceeded = true}; }
+  return VRP_BinaryPlanResult.{
+    ok = true, proc_count = out_pn, check_count = out_cn, note_count = nc[0]
+  };
+}
+
+#test "VRP_borrowed_type, VRP_is_scalar_elem, VRP_is_sum_kind, and text helpers cover exact boundaries" {
+  buf: [32]u8;
+  tb: [1]VRP_TextBuf;
+  tb[0] = VRP_TextBuf.{bytes = buf[0..<6]};
+  #assert VRP_uint_str(tb[..], 0) == "0";
+  #assert VRP_uint_str(tb[..], 1) == "1";
+  #assert VRP_uint_str(tb[..], 109) == "109";
+  #assert !tb[0].overflow && tb[0].used == 5;
+  #assert VRP_uint_str(tb[..], 7) == "7" && !tb[0].overflow && tb[0].used == 6;
+  _ = VRP_uint_str(tb[..], 4);
+  #assert tb[0].overflow;
+  tb2: [1]VRP_TextBuf;
+  tb2[0] = VRP_TextBuf.{bytes = buf[0..<3]};
+  ps := [2]string.["ab", "cd"];
+  #assert VRP_join(tb2[..], ps[..]) == "" && tb2[0].overflow;
+
+  #assert !VRP_is_sum_kind(AG_KIND_STRUCT) && VRP_is_sum_kind(AG_KIND_UNION);
+  #assert VRP_is_sum_kind(AG_KIND_RESULT) && VRP_is_sum_kind(AG_KIND_OPTIONAL) && !VRP_is_sum_kind(AG_KIND_HOLE);
+
+  ts: [18]AG_Type;
+  ns: [18]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[4] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[5] = AG_Type.{kind = AG_KIND_FLOATING, bits = 64};
+  ts[6] = AG_Type.{kind = AG_KIND_ENUM, bits = 8};
+  ts[7] = AG_Type.{kind = AG_KIND_VIEW, elem = 4};
+  ts[8] = AG_Type.{kind = AG_KIND_ARRAY, elem = 4, length = 4};
+  ts[9] = AG_Type.{kind = AG_KIND_ARRAY, elem = 7, length = 2};
+  ts[10] = AG_Type.{kind = AG_KIND_RESULT, elem = 4, sum_error = 3};
+  ts[11] = AG_Type.{kind = AG_KIND_RESULT, elem = 7, sum_error = 4};
+  ts[12] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 3};
+  ts[13] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 4};
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, type = 14, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, type = 7, next = 0};
+  ts[14] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_UNION, head = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_VARIANT, type = 4, next = 0};
+  ts[15] = AG_Type.{kind = AG_KIND_UNION, decl = 4};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 0};
+  ts[17] = AG_Type.{kind = AG_KIND_RESULT, elem = 4, sum_error = 4};
+
+  #assert !VRP_is_scalar_elem(ts[..], 0) && !VRP_is_scalar_elem(ts[..], 1);
+  #assert VRP_is_scalar_elem(ts[..], 2) && !VRP_is_scalar_elem(ts[..], 3);
+  #assert VRP_is_scalar_elem(ts[..], 4) && VRP_is_scalar_elem(ts[..], 5) && VRP_is_scalar_elem(ts[..], 6);
+
+  #assert !VRP_borrowed_type(ns[..], ts[..], 0);
+  #assert !VRP_borrowed_type(ns[..], ts[..], 4) && VRP_borrowed_type(ns[..], ts[..], 3) && VRP_borrowed_type(ns[..], ts[..], 7);
+  #assert !VRP_borrowed_type(ns[..], ts[..], 8) && VRP_borrowed_type(ns[..], ts[..], 9);
+  #assert VRP_borrowed_type(ns[..], ts[..], 10) && VRP_borrowed_type(ns[..], ts[..], 11) && !VRP_borrowed_type(ns[..], ts[..], 17);
+  #assert VRP_borrowed_type(ns[..], ts[..], 12) && !VRP_borrowed_type(ns[..], ts[..], 13);
+  #assert VRP_borrowed_type(ns[..], ts[..], 14) && !VRP_borrowed_type(ns[..], ts[..], 15);
+  #assert !VRP_borrowed_type(ns[..], ts[..], 16);
+  ns[5].type = 3;
+  #assert VRP_borrowed_type(ns[..], ts[..], 15);
+  ns[3].type = 4;
+  #assert !VRP_borrowed_type(ns[..], ts[..], 14);
+  seen_cap: [2]int;
+  sn_cap: [1]int;
+  #assert !VRP_borrowed_rec(ns[..], ts[..], 14, seen_cap[..], sn_cap[..]);
+  sn_cap[0] = 0;
+  #assert VRP_borrowed_rec(ns[..], ts[..], 14, seen_cap[0..<1], sn_cap[..]);
+}
+
+#test "VRP_admit_domains validates ordinary, sampled, bool, signed/unsigned, enum, int-range, and product overflow" {
+  ts: [16]AG_Type;
+  ns: [30]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  ts[3] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  ts[4] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false};
+  ts[5] = AG_Type.{kind = AG_KIND_INTEGER, bits = 16, is_signed = false};
+  ts[6] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ns[20] = AG_Node.{kind = AG_TAG_ENUM, head = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_MEMBER, name = "A", value = 10, next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_MEMBER, name = "B", value = 20, next = 0};
+  ts[7] = AG_Type.{kind = AG_KIND_ENUM, elem = 3, decl = 20};
+  ts[8] = AG_Type.{kind = AG_KIND_ENUM, elem = 0, decl = 0};
+  ts[9] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, bits = 16, is_signed = true};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, bits = 32, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_ENUM, elem = 13, decl = 20};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, bits = 24};
+
+  doms: [8]VRP_Domain;
+  vals: [8]u64;
+  lbls: [8]string;
+  ev_ok: [6]bool;
+  ev_lo: [6]int;
+  ev_hi: [6]int;
+
+  #assert VRP_valid_enum_bits(8) && VRP_valid_enum_bits(16) && VRP_valid_enum_bits(32) && VRP_valid_enum_bits(64) && !VRP_valid_enum_bits(7);
+  #assert VRP_admit_domains(ns[..], ts[..], 0, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_BAD_TYPE;
+
+  ns[1] = AG_Node.{kind = AG_TAG_CHECK, loc = AG_Loc.{line = 5}};
+  p0 := VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]);
+  #assert p0.reason == VRP_DOM_OK && p0.case_count == 1 && p0.domain_count == 0 && p0.loc.line == 5;
+
+  ns[1].flags = AG_F_FLAG | AG_F_FLAG2;
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_SAMPLED;
+
+  ns[1].flags = AG_F_FLAG;
+  ns[1].a = 0;
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_BAD_TYPE;
+
+  ns[1].a = 2;
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, head = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, type = 2, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_PARAM, type = 3, next = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_PARAM, type = 4, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_PARAM, type = 7, next = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_PARAM, type = 6, b = 8, c = 9, next = 0};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INT, value = cast,trunc(u64)(-1), loc = AG_Loc.{line = 9}};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2};
+
+  p_ok := VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]);
+  #assert p_ok.reason == VRP_DOM_OK && p_ok.domain_count == 5 && p_ok.member_count == 2;
+  #assert p_ok.case_count == 786432;
+  #assert doms[0].kind == 1 && doms[0].count == 2 && !doms[0].is_signed && doms[0].bits == 8;
+  #assert doms[1].kind == 2 && doms[1].first == -128 && doms[1].count == 256 && doms[1].is_signed && doms[1].bits == 8;
+  #assert doms[2].kind == 3 && doms[2].first == 0 && doms[2].count == 256 && !doms[2].is_signed && doms[2].bits == 8;
+  #assert doms[3].kind == 4 && doms[3].member_start == 0 && doms[3].member_count == 2 && vals[0] == 10 && lbls[1] == "B";
+  #assert doms[4].kind == 5 && doms[4].first == -1 && doms[4].count == 3 && doms[4].bits == 64 && doms[4].is_signed;
+
+  // Capacity checks, s16/u16 exact 16777216 product, overflow, and range errors
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[0..<4], vals[..], lbls[..]).capacity_exceeded;
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[0..<1], lbls[..]).capacity_exceeded;
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[0..<1]).capacity_exceeded;
+
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, type = 10, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_PARAM, type = 4, next = 0};
+  p16 := VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]);
+  #assert p16.reason == VRP_DOM_OK && p16.case_count == 16777216 && doms[0].first == -32768 && doms[0].count == 65536;
+  ns[4] = AG_Node.{kind = AG_TAG_PARAM, type = 5, next = 0};
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_CASES_OV;
+
+  // Non-literal range needing eval vs supplied eval, empty range, >16M range, bad types
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, type = 6, b = 10, c = 9, next = 0};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, loc = AG_Loc.{line = 12}};
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_NEED_EV;
+  ev_ok[0] = true; ev_lo[0] = 0; ev_hi[0] = 16777216;
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[..], ev_lo[..], ev_hi[..], doms[..], vals[..], lbls[..]).case_count == 16777216;
+  ev_hi[0] = 16777217;
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[..], ev_lo[..], ev_hi[..], doms[..], vals[..], lbls[..]).reason == VRP_DOM_RANGE_OV;
+  ev_hi[0] = 0;
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[..], ev_lo[..], ev_hi[..], doms[..], vals[..], lbls[..]).reason == VRP_DOM_EMPTY_RG;
+
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, type = 8, next = 0};
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_EMPTY_EN;
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, type = 12, next = 0};
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_BAD_TYPE;
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, type = 11, next = 0};
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_BAD_TYPE;
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, type = 9, next = 0};
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_BAD_TYPE;
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, type = 0, next = 0};
+  #assert VRP_admit_domains(ns[..], ts[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_BAD_TYPE;
+}
+
+#test "VRP_plan_checks_c admits clean closure and reports refusals, locations, hazards, and multi-site summaries" {
+  #assert VRP_site_reason(VRP_HAZ_HOST) == 12;
+  #assert VRP_site_reason(VRP_HAZ_STR) == 13;
+  #assert VRP_site_reason(VRP_HAZ_BORROW) == 14;
+  #assert VRP_site_reason(VRP_HAZ_FORM) == 15;
+  #assert VRP_site_reason(0) == 15;
+
+  ts: [20]AG_Type;
+  ns: [60]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[4] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[5] = AG_Type.{kind = AG_KIND_VIEW, elem = 4};
+  ts[6] = AG_Type.{kind = AG_KIND_VIEW, elem = 3};
+  ts[7] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 4};
+  ts[8] = AG_Type.{kind = AG_KIND_INVALID};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, carrier = 4};
+  ts[10] = AG_Type.{kind = AG_KIND_ARRAY, elem = 4, length = 2};
+  ts[11] = AG_Type.{kind = AG_KIND_RESULT, elem = 4, sum_error = 4};
+  ns[50] = AG_Node.{kind = AG_TAG_UNION, head = 51};
+  ns[51] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, next = 52};
+  ns[52] = AG_Node.{kind = AG_TAG_VARIANT, type = 4, next = 0};
+  ts[12] = AG_Type.{kind = AG_KIND_UNION, decl = 50};
+  ns[53] = AG_Node.{kind = AG_TAG_STRUCT, head = 54, contract_head = 55};
+  ns[54] = AG_Node.{kind = AG_TAG_FIELD, type = 4, b = 56, next = 0};
+  ns[55] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 56, next = 0};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2};
+  ts[13] = AG_Type.{kind = AG_KIND_STRUCT, decl = 53};
+
+  // Clean helper + check proc
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "helper", type = 4, head = 2, b = 3, loc = AG_Loc.{line = 10, offset = 100}};
+  ns[2] = AG_Node.{kind = AG_TAG_PARAM, type = 9, next = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 13, a = 5, next = 6};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 13, head = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 8, next = 0};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 4, value = 7};
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 8, next = 0};
+
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "__check_ok", type = 1, b = 11, ref_of = 14, loc = AG_Loc.{line = 20, offset = 200}};
+  ns[14] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 1};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, proc = 1, head = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 9, value = 1, next = 0};
+  ns[15] = AG_Node.{kind = AG_TAG_CHECK, name = "c_ok", a = 10, loc = AG_Loc.{line = 21, offset = 210}};
+
+  fprocs := [1]int.[1];
+  cids := [1]int.[15];
+  pids: [8]int;
+  pf: [8]NC_Proc;
+  of: [8]NC_Proc;
+  cf: [4]NC_Check;
+  ed: [16]NC_Edge;
+  hl: [8]AG_Loc;
+  sts: [32]VRP_HazardSite;
+  se: [60]bool;
+  sd: [20]bool;
+  si: [20]bool;
+  pm: [8]u8;
+  cm: [4]u8;
+  op: [8]int;
+  oc: [4]int;
+  dg: [16]AG_Diag;
+  by: [2048]u8;
+
+  r_ok := VRP_plan_checks_c(
+    ns[..], ts[..], fprocs[..], cids[..], "", false, 0, 1, false,
+    pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..],
+    se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]
+  );
+  #assert r_ok.ok && !r_ok.capacity_exceeded && r_ok.proc_count == 2 && r_ok.check_count == 1;
+  #assert op[0] == 1 && op[1] == 10 && oc[0] == 0;
+
+  // Capacity guard checks
+  #assert VRP_plan_checks_c(ns[..], ts[..], fprocs[..], cids[..], "", false, 0, 1, false, pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..], se[0..<1], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fprocs[..], cids[..], "", false, 0, 1, false, pids[0..<1], pf[..], of[..], cf[..], ed[..], hl[..], sts[..], se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fprocs[..], cids[..], "", false, 0, 1, false, pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..], se[..], sd[..], si[..], pm[..], cm[..], op[0..<1], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fprocs[..], cids[..], "", false, 0, 1, false, pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..], se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[0..<0], dg[..], by[..]).capacity_exceeded;
+
+  // Refusal locations for reasons 4, 7, 8, 3, 9, 12, 5, and fallback
+  #assert VRP_refusal_loc(ns[..], cids[..], pids[..], 2, hl[..], ed[..], 1, 4, 0).line == 21;
+  #assert VRP_refusal_loc(ns[..], cids[..], pids[..], 2, hl[..], ed[..], 1, 7, 0).line == 21;
+  #assert VRP_refusal_loc(ns[..], cids[..], pids[..], 2, hl[..], ed[..], 1, 8, 0).line == 21;
+  #assert VRP_refusal_loc(ns[..], cids[..], pids[..], 2, hl[..], ed[..], 1, 3, 0).line == 10;
+  #assert VRP_refusal_loc(ns[..], cids[..], pids[..], 2, hl[..], ed[..], 1, 9, 0).line == 10;
+  hl[0] = AG_Loc.{line = 77};
+  #assert VRP_refusal_loc(ns[..], cids[..], pids[..], 2, hl[..], ed[..], 1, 12, 0).line == 77;
+  ed[0] = NC_Edge.{from = 1, to = -1};
+  #assert VRP_refusal_loc(ns[..], cids[..], pids[..], 2, hl[..], ed[..], 1, 5, 0).line == 20;
+  #assert VRP_refusal_loc(ns[..], cids[..], pids[..], 2, hl[..], ed[..], 1, 1, 0).line == 1;
+
+  // Multi-hazard refusal summary across main + host + string + borrow + form
+  ns[1].name = "main";
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 30, offset = 300}};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 3, a = 22, loc = AG_Loc.{line = 31, offset = 310}};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 5, ct_id = 1, loc = AG_Loc.{line = 32, offset = 320}};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 4, loc = AG_Loc.{line = 33, offset = 330}};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 20, b = 21, next = 25};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, a = 22, c = 23, next = 6, loc = AG_Loc.{line = 34, offset = 340}};
+  ns[3].head = 24;
+
+  r_ref := VRP_plan_checks_c(
+    ns[..], ts[..], fprocs[..], cids[..], "", false, 0, 2, false,
+    pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..],
+    se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]
+  );
+  #assert !r_ref.ok && r_ref.reason == 9 && r_ref.diag_count >= 5;
+  #assert r_ref.summary.count > 0;
+}
+
+#test "VRP_facts_expr, VRP_facts_stmt, and VRP_plan_native_binary cover AST tags and N0101-N0104 notes" {
+  #assert VRP_walk_reason(VRP_WALK_RUN) == "reaches unevaluated #run expression";
+  #assert VRP_walk_reason(VRP_WALK_REF_RET) == "reaches #ref_of procedure with non-scalar return";
+  #assert VRP_walk_reason(VRP_WALK_REF_VIEW) == "reaches #ref_of procedure with non-scalar view element";
+  #assert VRP_walk_reason(VRP_WALK_OK) == "unsupported construct";
+
+  ts: [16]AG_Type;
+  ns: [90]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[4] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[5] = AG_Type.{kind = AG_KIND_VIEW, elem = 4};
+  ts[6] = AG_Type.{kind = AG_KIND_VIEW, elem = 3};
+  ts[7] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 4};
+  ts[8] = AG_Type.{kind = AG_KIND_ARRAY, elem = 7, length = 2};
+
+  // Helper 1 called from struct default
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "s_init", type = 4, b = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 4, value = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, type = 9, head = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, type = 4, b = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, proc = 1, head = 3};
+  ts[9] = AG_Type.{kind = AG_KIND_STRUCT, decl = 4};
+  ts[10] = AG_Type.{kind = AG_KIND_STRUCT, decl = 4, carrier = 4};
+
+  // Constant 7 -> helper 8
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, name = "c_help", type = 4, b = 2};
+  ns[7] = AG_Node.{kind = AG_TAG_CONSTANT, a = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, proc = 8};
+
+  // Check 0: clean check walking constant, array, struct_lit, switch, parallel_for, mutation_proc, #ref_of
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, name = "mut_p", type = 4, b = 2};
+  ns[11] = AG_Node.{kind = AG_TAG_PROC, name = "ref_t", type = 4, b = 2};
+  ns[12] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, name = "chk0_p", type = 1, head = 14, b = 15, ref_of = 12, contract_head = 16};
+  ns[14] = AG_Node.{kind = AG_TAG_PARAM, type = 5, next = 0};
+  ns[16] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 17};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 4, constant = 7, mutation_proc = 10};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 18};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 3, head = 19, next = 21};
+  ns[19] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 3, b = 20};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, a = 22, c = 23};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 4, head = 3};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 9, head = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 3};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 3, c = 2, head = 2};
+  ns[25] = AG_Node.{kind = AG_TAG_CHECK, name = "chk0", a = 13, loc = AG_Loc.{line = 40}};
+
+  // Check 1: #forall with bad domain -> N0103
+  ns[26] = AG_Node.{kind = AG_TAG_CHECK, name = "chk_dom", a = 13, flags = AG_F_FLAG, loc = AG_Loc.{line = 41}};
+  // Check 2: reaches #run -> N0101
+  ns[27] = AG_Node.{kind = AG_TAG_PROC, name = "chk_run_p", type = 1, b = 28};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_IF, a = 29, c = 2, d = 2};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 2};
+  ns[30] = AG_Node.{kind = AG_TAG_CHECK, name = "chk_run", a = 27, loc = AG_Loc.{line = 42}};
+  // Check 3: #ref_of non-scalar return -> N0101
+  ns[31] = AG_Node.{kind = AG_TAG_PROC, name = "chk_rr_p", type = 3, b = 2, ref_of = 12};
+  ns[32] = AG_Node.{kind = AG_TAG_CHECK, name = "chk_rr", a = 31, loc = AG_Loc.{line = 43}};
+  // Check 4: #ref_of non-scalar view -> N0101
+  ns[33] = AG_Node.{kind = AG_TAG_PARAM, type = 6, next = 0};
+  ns[34] = AG_Node.{kind = AG_TAG_PROC, name = "chk_rv_p", type = 1, head = 33, b = 2, ref_of = 12};
+  ns[35] = AG_Node.{kind = AG_TAG_CHECK, name = "chk_rv", a = 34, loc = AG_Loc.{line = 44}};
+
+  sids := [1]int.[4];
+  cids := [5]int.[25, 26, 30, 32, 35];
+  want := [5]bool.[true, true, true, true, true];
+  fdom := [5]bool.[true, false, true, true, true];
+  hv: [90]bool;
+  sn: [90]bool;
+  ad: [32]int;
+  op: [32]int;
+  oc: [16]int;
+  nt: [16]VRP_Note;
+  by: [2048]u8;
+
+  bp := VRP_plan_native_binary(
+    ns[..], ts[..], sids[..], cids[..], want[..], fdom[..],
+    true, false, 10, hv[..], sn[..], ad[..], op[..], oc[..], nt[..], by[..]
+  );
+  #assert bp.ok && !bp.capacity_exceeded && bp.check_count == 1 && oc[0] == 0;
+  #assert bp.proc_count == 5 && bp.note_count == 5;
+  #assert nt[0].code == "N0103" && nt[1].code == "N0101" && nt[2].code == "N0101" && nt[3].code == "N0101" && nt[4].code == "N0104";
+
+  // Heavy #steps suppresses N0104
+  ns[25].value = 100;
+  bp_h := VRP_plan_native_binary(
+    ns[..], ts[..], sids[..], cids[..], want[..], fdom[..],
+    true, false, 10, hv[..], sn[..], ad[..], op[..], oc[..], nt[..], by[..]
+  );
+  #assert bp_h.note_count == 4;
+
+  // > 64 params -> N0102
+  for k: 0..<65 {
+    nid := 40 + k;
+    nxt := ifx k == 64 then 0 else nid + 1;
+    if nid < 90 {
+      ns[nid] = AG_Node.{kind = AG_TAG_PARAM, type = 4, next = ifx nxt < 90 then nxt else 0};
+    }
+  }
+  // Build 65 params in a dedicated node table
+  ns65: [80]AG_Node;
+  ns65[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns65[2] = AG_Node.{kind = AG_TAG_PROC, name = "p65", type = 1, head = 10, b = 1};
+  ns65[3] = AG_Node.{kind = AG_TAG_CHECK, name = "c65", a = 2, flags = AG_F_FLAG};
+  for k: 0..<65 {
+    ns65[10 + k] = AG_Node.{kind = AG_TAG_PARAM, type = 4, next = ifx k == 64 then 0 else 11 + k};
+  }
+  c65 := [1]int.[3];
+  w65 := [1]bool.[true];
+  bp65 := VRP_plan_native_binary(
+    ns65[..], ts[..], sids[0..<0], c65[..], w65[..], w65[..],
+    true, true, 0, hv[..], sn[..], ad[..], op[..], oc[..], nt[..], by[..]
+  );
+  #assert bp65.ok && bp65.check_count == 0 && bp65.note_count == 1 && nt[0].code == "N0102";
+
+  // Struct default #run refusal with emit_notes=false and emit_notes=true
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 4};
+  bp_sr0 := VRP_plan_native_binary(
+    ns[..], ts[..], sids[..], cids[0..<1], want[0..<1], fdom[0..<1],
+    false, true, 0, hv[..], sn[..], ad[..], op[..], oc[..], nt[..], by[..]
+  );
+  #assert !bp_sr0.ok && bp_sr0.why == "a struct default holds #run";
+  bp_sr1 := VRP_plan_native_binary(
+    ns[..], ts[..], sids[..], cids[0..<1], want[0..<1], fdom[0..<1],
+    true, true, 0, hv[..], sn[..], ad[..], op[..], oc[..], nt[..], by[..]
+  );
+  #assert bp_sr1.ok && bp_sr1.check_count == 0 && bp_sr1.note_count == 1 && nt[0].code == "N0101";
+}
+
+#test "VRP_facts_*, VRP_add_*, and domain/type helpers kill every boundary mutant" {
+  #assert VRP_is_lit_expr(AG_TAG_EXPR_INT) && VRP_is_lit_expr(AG_TAG_EXPR_FLOAT) && VRP_is_lit_expr(AG_TAG_EXPR_BOOL);
+  #assert VRP_is_lit_expr(AG_TAG_EXPR_STRING) && VRP_is_lit_expr(AG_TAG_EXPR_ENUM) && !VRP_is_lit_expr(AG_TAG_EXPR_IDENT);
+  #assert VRP_is_plain_expr(AG_TAG_EXPR_FIELD) && VRP_is_plain_expr(AG_TAG_EXPR_UNARY) && VRP_is_plain_expr(AG_TAG_EXPR_BINARY);
+  #assert VRP_is_plain_expr(AG_TAG_EXPR_INDEX) && VRP_is_plain_expr(AG_TAG_EXPR_SLICE) && VRP_is_plain_expr(AG_TAG_EXPR_IFX);
+  #assert !VRP_is_plain_expr(AG_TAG_EXPR_CALL);
+
+  // tid == 1 active checks for VRP_is_scalar_elem and VRP_borrowed_type
+  ts1: [4]AG_Type;
+  ns1: [4]AG_Node;
+  ts1[1] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  #assert !VRP_is_scalar_elem(ts1[..], 0) && VRP_is_scalar_elem(ts1[..], 1);
+  ts1[1] = AG_Type.{kind = AG_KIND_STRING};
+  #assert !VRP_borrowed_type(ns1[..], ts1[..], 0) && VRP_borrowed_type(ns1[..], ts1[..], 1);
+  // 2-step cycle seen[0]=2, seen[1]=3 -> back to 2 and 3
+  ns1[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 2};
+  ns1[2] = AG_Node.{kind = AG_TAG_FIELD, type = 3, next = 0};
+  ns1[3] = AG_Node.{kind = AG_TAG_STRUCT, head = 2};
+  ts1[2] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ts1[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3};
+  #assert !VRP_borrowed_type(ns1[..], ts1[..], 2);
+
+  // Domain node-1 & exact capacity boundaries
+  tsd: [4]AG_Type;
+  nsd: [8]AG_Node;
+  tsd[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  tsd[2] = AG_Type.{kind = AG_KIND_ENUM, elem = 1, decl = 1};
+  tsd[3] = AG_Type.{kind = AG_KIND_ENUM, elem = 0, decl = 1, bits = 16, is_signed = false};
+  nsd[1] = AG_Node.{kind = AG_TAG_ENUM, head = 2};
+  nsd[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "E0", value = 3, next = 0};
+  nsd[3] = AG_Node.{kind = AG_TAG_PROC, head = 4};
+  nsd[4] = AG_Node.{kind = AG_TAG_PARAM, type = 2, next = 5};
+  nsd[5] = AG_Node.{kind = AG_TAG_PARAM, type = 3, next = 6};
+  nsd[6] = AG_Node.{kind = AG_TAG_PARAM, type = 1, b = 7, c = 0, next = 0};
+  nsd[7] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5};
+  nsd[0] = AG_Node.{};
+  doms: [3]VRP_Domain;
+  vals: [2]u64;
+  lbls: [2]string;
+  ev_ok := [3]bool.[false, false, true];
+  ev_lo := [3]int.[0, 0, 5];
+  ev_hi := [3]int.[0, 0, 9];
+  // Put check at node 1 in a small copy to kill cid==0 -> cid==1 and c.a==0 -> c.a==1
+  nsc: [6]AG_Node;
+  tsc: [2]AG_Type;
+  tsc[1] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  nsc[1] = AG_Node.{kind = AG_TAG_CHECK, flags = AG_F_FLAG, a = 2};
+  nsc[2] = AG_Node.{kind = AG_TAG_PROC, head = 3};
+  nsc[3] = AG_Node.{kind = AG_TAG_PARAM, type = 1, next = 0};
+  pc1 := VRP_admit_domains(nsc[..], tsc[..], 1, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]);
+  #assert pc1.reason == VRP_DOM_OK && pc1.domain_count == 1 && doms[0].type_id == 1;
+  nsc[1] = AG_Node.{kind = AG_TAG_PROC, head = 3};
+  nsc[2] = AG_Node.{kind = AG_TAG_CHECK, flags = AG_F_FLAG, a = 1};
+  #assert VRP_admit_domains(nsc[..], tsc[..], 2, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_OK;
+  nsc[3] = AG_Node.{kind = AG_TAG_PARAM, type = 1, b = 4, c = 0};
+  nsc[4] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1};
+  #assert VRP_admit_domains(nsc[..], tsc[..], 2, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_NEED_EV;
+  nsc[5] = AG_Node.{kind = AG_TAG_CHECK, flags = AG_F_FLAG, a = 3};
+  nsd[6].c = 0;
+  nsd2: [9]AG_Node;
+  for i: 0..<8 { nsd2[i] = nsd[i]; }
+  nsd2[8] = AG_Node.{kind = AG_TAG_CHECK, flags = AG_F_FLAG, a = 3};
+  pd2 := VRP_admit_domains(nsd2[..], tsd[..], 8, ev_ok[..], ev_lo[..], ev_hi[..], doms[..], vals[..], lbls[..]);
+  #assert pd2.reason == VRP_DOM_OK && pd2.domain_count == 3 && pd2.member_count == 2 && !pd2.capacity_exceeded;
+  #assert doms[0].bits == 8 && doms[0].is_signed && doms[1].bits == 16 && !doms[1].is_signed && doms[1].member_start == 1;
+  #assert doms[2].first == 5 && doms[2].count == 4 && doms[2].member_start == 2;
+  nsd2[6] = AG_Node.{kind = AG_TAG_PARAM, type = 1, b = 1, c = 7};
+  nsd2[1] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2};
+  nsd2[4] = AG_Node.{kind = AG_TAG_PARAM, type = 1, b = 7, c = 1, next = 0};
+  nsd2[3].head = 4;
+  #assert VRP_admit_domains(nsd2[..], tsd[..], 8, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).reason == VRP_DOM_EMPTY_RG;
+  nsd2[1].value = 9;
+  #assert VRP_admit_domains(nsd2[..], tsd[..], 8, ev_ok[0..<0], ev_lo[0..<0], ev_hi[0..<0], doms[..], vals[..], lbls[..]).case_count == 4;
+
+  // VRP_add_proc, VRP_add_hazard, VRP_add_edge unit checks
+  pids: [2]int;
+  pf: [2]NC_Proc;
+  hl: [2]AG_Loc;
+  ed: [6]NC_Edge;
+  sts: [2]VRP_HazardSite;
+  se: [32]bool;
+  sd: [16]bool;
+  si: [16]bool;
+  ctx: [1]VRP_FactsCtx;
+  ctx[0] = VRP_FactsCtx.{
+    proc_ids = pids[..], proc_facts = pf[..], hazard_locs = hl[..], edges = ed[..],
+    sites = sts[..],
+    seen_expr = se[..], seen_def = sd[..], seen_inv = si[..]
+  };
+  #assert VRP_add_proc(ctx[..], 10) == 0 && VRP_add_proc(ctx[..], 20) == 1;
+  #assert VRP_add_proc(ctx[..], 10) == 0 && VRP_add_proc(ctx[..], 20) == 1;
+  #assert VRP_add_proc(ctx[..], 30) == -1 && ctx[0].overflow;
+  ctx[0].overflow = false;
+  ctx[0].current = 1;
+  VRP_add_hazard(ctx[..], VRP_HAZ_HOST, AG_Loc.{line = 11});
+  VRP_add_hazard(ctx[..], VRP_HAZ_STR, AG_Loc.{line = 22});
+  #assert pf[1].hazards == (VRP_HAZ_HOST | VRP_HAZ_STR) && hl[1].line == 11 && ctx[0].site_count == 2;
+  #assert sts[0].proc_idx == 1 && sts[0].bits == VRP_HAZ_HOST && sts[0].loc.line == 11 && sts[1].bits == VRP_HAZ_STR && sts[1].loc.line == 22;
+  VRP_add_hazard(ctx[..], VRP_HAZ_FORM, AG_Loc.{line = 33});
+  #assert ctx[0].overflow && ctx[0].site_count == 2;
+
+  ctx[0].overflow = false;
+  VRP_add_edge(ctx[..], 2, 0);
+  VRP_add_edge(ctx[..], 1, 2);
+  VRP_add_edge(ctx[..], 1, 1);
+  VRP_add_edge(ctx[..], 1, 3);
+  VRP_add_edge(ctx[..], 0, 2);
+  VRP_add_edge(ctx[..], 0, 1);
+  VRP_add_edge(ctx[..], 0, 1);
+  VRP_add_edge(ctx[..], 2, 0);
+  #assert !ctx[0].overflow && ctx[0].edge_count == 6;
+  #assert ed[0].from == 0 && ed[0].to == 1 && ed[1].from == 0 && ed[1].to == 2;
+  #assert ed[2].from == 1 && ed[2].to == 1 && ed[3].from == 1 && ed[3].to == 2 && ed[4].from == 1 && ed[4].to == 3 && ed[5].from == 2 && ed[5].to == 0;
+  VRP_add_edge(ctx[..], 3, 0);
+  #assert ctx[0].overflow && ctx[0].edge_count == 6;
+}
+
+#test "VRP_facts_invariants/defaults/expr/stmt, VRP_list_refusals, and VRP_walk_* cover every branch" {
+  ts: [20]AG_Type;
+  ns: [64]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[4] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[5] = AG_Type.{kind = AG_KIND_VIEW, elem = 4};
+  ts[6] = AG_Type.{kind = AG_KIND_INVALID};
+  // Carrier -> optional -> view -> array -> result(elem, sum_error) -> union(void, struct_inv)
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 4, loc = AG_Loc.{line = 101}};
+  ns[2] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 1, next = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, type = 15, b = 1, next = 0};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, head = 3, contract_head = 2};
+  ts[7] = AG_Type.{kind = AG_KIND_STRUCT, decl = 4};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 4, loc = AG_Loc.{line = 102}};
+  ns[6] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 5, next = 0};
+  ns[7] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 6};
+  ts[8] = AG_Type.{kind = AG_KIND_STRUCT, decl = 7};
+  ns[8] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, next = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_VARIANT, type = 7, next = 0};
+  ns[10] = AG_Node.{kind = AG_TAG_UNION, head = 8};
+  ts[9] = AG_Type.{kind = AG_KIND_UNION, decl = 10};
+  ts[10] = AG_Type.{kind = AG_KIND_RESULT, elem = 9, sum_error = 8};
+  ts[11] = AG_Type.{kind = AG_KIND_ARRAY, elem = 10, length = 1};
+  ts[12] = AG_Type.{kind = AG_KIND_VIEW, elem = 11};
+  ts[13] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 12};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, carrier = 13};
+  ts[15] = AG_Type.{kind = AG_KIND_ARRAY, elem = 8, length = 1};
+
+  pids := [2]int.[20, 21];
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, loc = AG_Loc.{line = 50}};
+  pf: [2]NC_Proc;
+  hl: [2]AG_Loc;
+  ed: [8]NC_Edge;
+  sts: [32]VRP_HazardSite;
+  se: [64]bool;
+  sd: [20]bool;
+  si: [20]bool;
+  ctx: [1]VRP_FactsCtx;
+  ctx[0] = VRP_FactsCtx.{
+    proc_ids = pids[..], proc_count = 2, proc_facts = pf[..], hazard_locs = hl[..],
+    edges = ed[..], sites = sts[..],
+    seen_expr = se[..], seen_def = sd[..], seen_inv = si[..], current = 0
+  };
+  VRP_facts_invariants(ctx[..], ns[..], ts[..], 0);
+  #assert ctx[0].site_count == 0;
+  VRP_facts_invariants(ctx[..], ns[..], ts[..], 14);
+  #assert ctx[0].site_count == 2 && sts[0].loc.line == 102 && sts[1].loc.line == 101;
+  VRP_facts_invariants(ctx[..], ns[..], ts[..], 14);
+  #assert ctx[0].site_count == 2;
+
+  for k: 0..<64 { se[k] = false; }
+  for k: 0..<20 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0;
+  VRP_facts_defaults(ctx[..], ns[..], ts[..], 0, AG_Loc.{line = 55});
+  #assert ctx[0].site_count == 0;
+  VRP_facts_defaults(ctx[..], ns[..], ts[..], 7, AG_Loc.{line = 55});
+  #assert ctx[0].site_count == 2 && sts[0].loc.line == 102 && sts[1].loc.line == 101;
+  VRP_facts_defaults(ctx[..], ns[..], ts[..], 7, AG_Loc.{line = 55});
+  #assert ctx[0].site_count == 2;
+  VRP_facts_defaults(ctx[..], ns[..], ts[..], 13, AG_Loc.{line = 55});
+  #assert ctx[0].site_count == 3 && sts[2].loc.line == 55;
+
+  // Test VRP_facts_expr across remaining tags: ct, ident+const, null, call variants, cast, old, plain(a,b,c), array, or_else
+  for k: 0..<64 { se[k] = false; }
+  for k: 0..<20 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0;
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 4, ct_id = -1, loc = AG_Loc.{line = 1}};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_NULL, type = 4, loc = AG_Loc.{line = 2}};
+  ns[24] = AG_Node.{kind = AG_TAG_CONSTANT, a = 23};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 4, constant = 24};
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, byte_intrinsic = VRP_BI_OVERLAP, loc = AG_Loc.{line = 3}};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, byte_intrinsic = VRP_BI_IS_OK, loc = AG_Loc.{line = 4}};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, byte_intrinsic = VRP_BI_IS_ERR, loc = AG_Loc.{line = 5}};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, loc = AG_Loc.{line = 6}};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, intrinsic = 1, loc = AG_Loc.{line = 7}};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_OLD, type = 13, a = 22, loc = AG_Loc.{line = 8}};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 4, a = 25, b = 26, c = 27};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_OR_ELSE, type = 4, a = 28, b = 29, loc = AG_Loc.{line = 9}};
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 4, next = 30, loc = AG_Loc.{line = 15}};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 4, head = 45};
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 31);
+  #assert ctx[0].site_count == 4;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 32);
+  #assert ctx[0].site_count == 7;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 33);
+  #assert ctx[0].site_count == 10;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 34);
+  #assert ctx[0].site_count == 11;
+
+  // Test VRP_facts_stmt across lease, uninit var, return borrowed, decreases, contract_head, switch, parallel_for, if
+  for k: 0..<64 { se[k] = false; }
+  for k: 0..<20 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0;
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_LEASE, loc = AG_Loc.{line = 10}, next = 36};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 4, flags = AG_F_FLAG, loc = AG_Loc.{line = 11}, next = 37};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 38, loc = AG_Loc.{line = 12}, next = 0};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 3};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 4, next = 0, loc = AG_Loc.{line = 13}};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 4, loc = AG_Loc.{line = 14}};
+  ns[41] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 40, next = 0};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 35, decreases_head = 39, contract_head = 41};
+  VRP_facts_stmt(ctx[..], ns[..], ts[..], 42);
+  #assert ctx[0].site_count == 5;
+
+  // VRP_say_refusal & VRP_list_refusals singular ("1 refusal") + foreign (10) + !has_body (11)
+  dg: [8]AG_Diag;
+  by: [1024]u8;
+  tb: [1]VRP_TextBuf;
+  tb[0] = VRP_TextBuf.{bytes = by[..]};
+  dc: [1]int;
+  said: [2]VRP_SaidSite;
+  sn := [1]int.[0];
+  cnts: [16]int;
+  #assert VRP_say_refusal(said[..], sn[..], cnts[..], 10, AG_Loc.{offset = 5}, dg[..], dc[..], tb[..]);
+  #assert !VRP_say_refusal(said[..], sn[..], cnts[..], 10, AG_Loc.{offset = 5}, dg[..], dc[..], tb[..]);
+  #assert VRP_say_refusal(said[..], sn[..], cnts[..], 11, AG_Loc.{offset = 6}, dg[..], dc[..], tb[..]);
+  #assert !VRP_say_refusal(said[..], sn[..], cnts[..], 11, AG_Loc.{offset = 6}, dg[..], dc[..], tb[..]);
+  #assert !VRP_say_refusal(said[..], sn[..], cnts[..], 12, AG_Loc.{offset = 7}, dg[..], dc[..], tb[..]) && tb[0].overflow;
+
+  // Singular refusal summary check via VRP_list_refusals (1 foreign proc)
+  tb[0] = VRP_TextBuf.{bytes = by[..]};
+  dc[0] = 0;
+  pf[0] = NC_Proc.{name = "f_p", returns_void = true, has_body = true, foreign = true};
+  pf[1] = NC_Proc.{name = "c_p", returns_void = true, has_body = true};
+  of: [2]NC_Proc;
+  cf := [1]NC_Check.[NC_Check.{name = "chk", kind = 1, procedure = 1}];
+  ed1 := [1]NC_Edge.[NC_Edge.{from = 1, to = 0}];
+  pm: [2]u8;
+  cm: [1]u8;
+  ns[20].loc = AG_Loc.{line = 7, offset = 70};
+  ns[21].loc = AG_Loc.{line = 8, offset = 80};
+  sum1 := VRP_list_refusals(
+    ns[..], pids[..], 2, pf[..], of[..], cf[..], 1, ed1[..], 1,
+    sts[0..<0], "", false, 0, 1,
+    NC_Result.{reason = 10, index = 0}, AG_Loc.{line = 7, offset = 70},
+    pm[..], cm[..], dg[..], dc[..], tb[..]
+  );
+  #assert sum1 == "coax: checks-c: 1 refusal in 1 of the 2 procedures the selected checks reach: 1 a reachable foreign procedure\n";
+}
+
+#test "VRP_plan_checks_c, VRP_refusal_loc, and VRP_plan_native_binary exact capacity and boundary sweep" {
+  // Exact VRP_refusal_loc boundaries
+  nsr: [4]AG_Node;
+  nsr[1] = AG_Node.{loc = AG_Loc.{line = 11, column = 2, offset = 3}};
+  nsr[2] = AG_Node.{loc = AG_Loc.{line = 22, column = 3, offset = 4}};
+  cids_r := [2]int.[0, 1];
+  pids_r := [2]int.[2, 1];
+  hl_r := [2]AG_Loc.[AG_Loc.{line = 88}, AG_Loc.{line = 99}];
+  ed_r := [3]NC_Edge.[NC_Edge.{from = -1, to = 0}, NC_Edge.{from = 0, to = 0}, NC_Edge.{from = 2, to = 0}];
+  fb := VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 4, 0);
+  #assert fb.line == 1 && fb.column == 1 && fb.offset == 0;
+  #assert VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 4, 1).line == 11;
+  #assert VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 4, 2).line == 1;
+  #assert VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 15, 1).line == 99;
+  #assert VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 16, 1).line == 1;
+  #assert VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 15, 2).line == 1;
+  #assert VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 5, 0).line == 1;
+  #assert VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 5, 1).line == 22;
+  #assert VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 5, 2).line == 1;
+  #assert VRP_refusal_loc(nsr[..], cids_r[..], pids_r[..], 2, hl_r[..], ed_r[..], 3, 5, 3).line == 1;
+
+  // VRP_plan_checks_c exact slice boundaries, check named "main" (not product_main!), ABI1 vs ABI2, !has_body (11)
+  ts: [8]AG_Type;
+  ns: [20]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[4] = AG_Type.{kind = AG_KIND_VIEW, elem = 3};
+  ns[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "p_ok", type = 1, b = 1, loc = AG_Loc.{line = 2, offset = 20}};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "main", type = 1, b = 1, loc = AG_Loc.{line = 3, offset = 30}};
+  ns[4] = AG_Node.{kind = AG_TAG_CHECK, name = "c0", a = 2, loc = AG_Loc.{line = 4, offset = 40}};
+  ns[5] = AG_Node.{kind = AG_TAG_CHECK, name = "c1", a = 3, loc = AG_Loc.{line = 5, offset = 50}};
+
+  fp := [1]int.[2];
+  cs := [2]int.[4, 5];
+  pids: [2]int;
+  pf: [2]NC_Proc;
+  of: [2]NC_Proc;
+  cf: [2]NC_Check;
+  ed: [4]NC_Edge;
+  hl: [2]AG_Loc;
+  sts: [8]VRP_HazardSite;
+  se: [20]bool;
+  sd: [8]bool;
+  si: [8]bool;
+  pm: [2]u8;
+  cm: [2]u8;
+  op: [2]int;
+  oc: [2]int;
+  dg: [8]AG_Diag;
+  by: [1024]u8;
+
+  // Check proc named "main" NOT in file_procs is NOT product_main; exact-fit buffers succeed!
+  rc_exact := VRP_plan_checks_c(
+    ns[..], ts[..], fp[..], cs[..], "", false, 0, 1, false,
+    pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..],
+    se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]
+  );
+  #assert rc_exact.ok && rc_exact.proc_count == 2 && rc_exact.check_count == 2 && oc[0] == 0 && oc[1] == 1;
+
+  // Individual capacity checks at count - 1
+  #assert VRP_plan_checks_c(ns[..], ts[..], fp[..], cs[..], "", false, 0, 1, false, pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..], se[..], sd[0..<7], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fp[..], cs[..], "", false, 0, 1, false, pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..], se[..], sd[..], si[0..<7], pm[..], cm[..], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fp[..], cs[..], "", false, 0, 1, false, pids[..], pf[..], of[..], cf[0..<1], ed[..], hl[..], sts[..], se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fp[..], cs[..], "", false, 0, 1, false, pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..], se[..], sd[..], si[..], pm[..], cm[0..<1], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fp[..], cs[..], "", false, 0, 1, false, pids[..], pf[0..<1], of[..], cf[..], ed[..], hl[..], sts[..], se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fp[..], cs[..], "", false, 0, 1, false, pids[..], pf[..], of[0..<1], cf[..], ed[..], hl[..], sts[..], se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fp[..], cs[..], "", false, 0, 1, false, pids[..], pf[..], of[..], cf[..], ed[..], hl[0..<1], sts[..], se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns[..], ts[..], fp[..], cs[..], "", false, 0, 1, false, pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..], se[..], sd[..], si[..], pm[0..<1], cm[..], op[..], oc[..], dg[..], by[..]).capacity_exceeded;
+
+  // ABI1 vs ABI2 refusal message on reason 8 (non-void check body), and reason 16 (>15 -> no summary)
+  ns[4].flags = AG_F_FLAG;
+  r_abi16 := VRP_plan_checks_c(
+    ns[..], ts[..], fp[..], cs[0..<1], "x", false, 0, 2, false,
+    pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..],
+    se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]
+  );
+  #assert !r_abi16.ok && r_abi16.reason == 16 && r_abi16.summary == "";
+  ns[4].flags = 0;
+  ns[2].type = 2;
+  r_abi1 := VRP_plan_checks_c(
+    ns[..], ts[..], fp[..], cs[0..<1], "", false, 0, 1, false,
+    pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..],
+    se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]
+  );
+  #assert !r_abi1.ok && r_abi1.reason == 8 && r_abi1.summary == "" && dg[0].message == "a selected check without a zero-argument void body is outside checked native-check emission";
+  r_abi2 := VRP_plan_checks_c(
+    ns[..], ts[..], fp[..], cs[0..<1], "", false, 0, 2, false,
+    pids[..], pf[..], of[..], cf[..], ed[..], hl[..], sts[..],
+    se[..], sd[..], si[..], pm[..], cm[..], op[..], oc[..], dg[..], by[..]
+  );
+  #assert !r_abi2.ok && r_abi2.reason == 8 && dg[0].message == "a selected check without a void body or with unsupported native arity is outside checked native-check emission";
+
+  // VRP_plan_native_binary exact capacities, 64-arity, have_buf dedup, valid check after failed #run, and least boundaries
+  nsb: [80]AG_Node;
+  nsb[1] = AG_Node.{kind = AG_TAG_PROC, name = "s_def", type = 1, b = 2};
+  nsb[2] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  nsb[3] = AG_Node.{kind = AG_TAG_STRUCT, type = 5, head = 4};
+  nsb[4] = AG_Node.{kind = AG_TAG_FIELD, type = 2, b = 5};
+  nsb[5] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, proc = 1};
+  tsb: [6]AG_Type;
+  tsb[1] = AG_Type.{kind = AG_KIND_VOID};
+  tsb[2] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  tsb[5] = AG_Type.{kind = AG_KIND_STRUCT, decl = 3};
+  for k: 0..<64 {
+    nsb[10 + k] = AG_Node.{kind = AG_TAG_PARAM, type = 2, next = ifx k == 63 then 0 else 11 + k};
+  }
+  // Check 0 fails (#run), Check 1 has 64 params and calls s_def (already in have_buf!) + recursive self-call
+  nsb[6] = AG_Node.{kind = AG_TAG_PROC, name = "bad_p", type = 1, b = 7};
+  nsb[7] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 8};
+  nsb[8] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 2};
+  nsb[9] = AG_Node.{kind = AG_TAG_CHECK, name = "c_bad", a = 6};
+  nsb[75] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, proc = 1};
+  nsb[76] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, proc = 78};
+  nsb[77] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 75, b = 76};
+  nsb[78] = AG_Node.{kind = AG_TAG_PROC, name = "p64", type = 1, head = 10, b = 77};
+  nsb[79] = AG_Node.{kind = AG_TAG_CHECK, name = "c64", a = 78, flags = AG_F_FLAG};
+  sb_ids := [1]int.[3];
+  cb_ids := [2]int.[9, 79];
+  wb := [2]bool.[true, true];
+  fb2 := [2]bool.[true, true];
+  hvb: [80]bool;
+  snb: [80]bool;
+  adb: [4]int;
+  opb: [2]int;
+  ocb: [1]int;
+  ntb: [4]VRP_Note;
+  byb: [512]u8;
+
+  // selected_count=2, least=2 -> no N0104; out_procs has [1, 78] (not [1, 1, 78]!)
+  b_eq := VRP_plan_native_binary(
+    nsb[..], tsb[..], sb_ids[..], cb_ids[..], wb[..], fb2[..],
+    true, false, 2, hvb[..], snb[..], adb[..], opb[..], ocb[..], ntb[..], byb[..]
+  );
+  #assert b_eq.ok && b_eq.proc_count == 2 && opb[0] == 1 && opb[1] == 78 && b_eq.check_count == 1 && ocb[0] == 1 && b_eq.note_count == 1;
+
+  // Capacity checks on VRP_plan_native_binary
+  #assert VRP_plan_native_binary(nsb[..], tsb[..], sb_ids[..], cb_ids[..], wb[..], fb2[..], true, false, 2, hvb[0..<79], snb[..], adb[..], opb[..], ocb[..], ntb[..], byb[..]).capacity_exceeded;
+  #assert VRP_plan_native_binary(nsb[..], tsb[..], sb_ids[..], cb_ids[..], wb[..], fb2[..], true, false, 2, hvb[..], snb[0..<79], adb[..], opb[..], ocb[..], ntb[..], byb[..]).capacity_exceeded;
+  #assert VRP_plan_native_binary(nsb[..], tsb[..], sb_ids[..], cb_ids[..], wb[..], fb2[..], true, false, 2, hvb[..], snb[..], adb[0..<0], opb[..], ocb[..], ntb[..], byb[..]).capacity_exceeded;
+  #assert VRP_plan_native_binary(nsb[..], tsb[..], sb_ids[..], cb_ids[..], wb[..], fb2[..], true, false, 2, hvb[..], snb[..], adb[..], opb[0..<0], ocb[..], ntb[..], byb[..]).capacity_exceeded;
+  #assert VRP_plan_native_binary(nsb[..], tsb[..], sb_ids[..], cb_ids[..], wb[..], fb2[..], true, false, 2, hvb[..], snb[..], adb[..], opb[0..<1], ocb[..], ntb[..], byb[..]).capacity_exceeded;
+  #assert VRP_plan_native_binary(nsb[..], tsb[..], sb_ids[..], cb_ids[..], wb[..], fb2[..], true, false, 2, hvb[..], snb[..], adb[..], opb[..], ocb[0..<0], ntb[..], byb[..]).capacity_exceeded;
+  #assert VRP_plan_native_binary(nsb[..], tsb[..], sb_ids[..], cb_ids[..], wb[..], fb2[..], true, false, 3, hvb[..], snb[..], adb[..], opb[..], ocb[..], ntb[0..<1], byb[..]).capacity_exceeded;
+  #assert VRP_plan_native_binary(nsb[..], tsb[..], sb_ids[..], cb_ids[..], wb[..], fb2[..], true, false, 3, hvb[..], snb[..], adb[..], opb[..], ocb[..], ntb[..], byb[0..<10]).capacity_exceeded;
+}
+
+#test "VRP_facts_*, VRP_admit_domains, and VRP_list_refusals exhaustive branch and cycle sweep" {
+  // Enum m_idx > 0 subtraction overflow check (m_idx=1, mcnt=2, out.count=2 -> 2 > 2-1 true, 2 > 2+1 false)
+  ts_m: [3]AG_Type;
+  ns_m: [9]AG_Node;
+  ts_m[1] = AG_Type.{kind = AG_KIND_ENUM, bits = 8, decl = 1};
+  ts_m[2] = AG_Type.{kind = AG_KIND_ENUM, bits = 8, decl = 3};
+  ns_m[1] = AG_Node.{kind = AG_TAG_ENUM, head = 2};
+  ns_m[2] = AG_Node.{kind = AG_TAG_MEMBER, name = "A"};
+  ns_m[3] = AG_Node.{kind = AG_TAG_ENUM, head = 4};
+  ns_m[4] = AG_Node.{kind = AG_TAG_MEMBER, name = "B", next = 5};
+  ns_m[5] = AG_Node.{kind = AG_TAG_MEMBER, name = "C"};
+  ns_m[6] = AG_Node.{kind = AG_TAG_PARAM, type = 1, next = 7};
+  ns_m[7] = AG_Node.{kind = AG_TAG_PARAM, type = 2};
+  ns_m[8] = AG_Node.{kind = AG_TAG_PROC, head = 6};
+  ns_m[9 - 1] = AG_Node.{kind = AG_TAG_PROC, head = 6};
+  ns_m2: [10]AG_Node;
+  for i: 0..<9 { ns_m2[i] = ns_m[i]; }
+  ns_m2[9] = AG_Node.{kind = AG_TAG_CHECK, flags = AG_F_FLAG, a = 8};
+  dm: [4]VRP_Domain;
+  vm: [4]u64;
+  lm: [4]string;
+  eb: [1]bool;
+  ei: [1]int;
+  #assert VRP_admit_domains(ns_m2[..], ts_m[..], 9, eb[0..<0], ei[0..<0], ei[0..<0], dm[..], vm[0..<2], lm[..]).capacity_exceeded;
+  #assert VRP_admit_domains(ns_m2[..], ts_m[..], 9, eb[0..<0], ei[0..<0], ei[0..<0], dm[..], vm[..], lm[0..<2]).capacity_exceeded;
+
+  // Cyclic invariants & defaults at tid=1, union variant type=2, result sum_error, array defaults
+  ts: [10]AG_Type;
+  ns: [60]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 2, contract_head = 3};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, type = 3, b = 4};
+  ns[3] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 5};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 4, loc = AG_Loc.{line = 4}};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 4, loc = AG_Loc.{line = 5}};
+  ns[6] = AG_Node.{kind = AG_TAG_VARIANT, type = 2};
+  ns[7] = AG_Node.{kind = AG_TAG_UNION, head = 6};
+  ts[1] = AG_Type.{kind = AG_KIND_STRUCT, decl = 1};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, carrier = 1};
+  ts[3] = AG_Type.{kind = AG_KIND_VIEW, elem = 1};
+  ts[4] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64};
+  ts[5] = AG_Type.{kind = AG_KIND_UNION, decl = 7};
+  ts[6] = AG_Type.{kind = AG_KIND_RESULT, elem = 4, sum_error = 1};
+  ts[7] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1, length = 2};
+  // Diamond struct ts[8] with two fields of OPTIONAL (sum kind!) to test seen_def[tid]
+  ts[9] = AG_Type.{kind = AG_KIND_STRING};
+  ns[8] = AG_Node.{kind = AG_TAG_FIELD, type = 6, next = 9};
+  ns[9] = AG_Node.{kind = AG_TAG_FIELD, type = 6};
+  ns[10] = AG_Node.{kind = AG_TAG_STRUCT, head = 8};
+  ts[8] = AG_Type.{kind = AG_KIND_STRUCT, decl = 10};
+
+  pids := [2]int.[50, 51];
+  ns[50] = AG_Node.{kind = AG_TAG_PROC, loc = AG_Loc.{line = 50}};
+  ns[51] = AG_Node.{kind = AG_TAG_PROC, loc = AG_Loc.{line = 51}};
+  pf: [2]NC_Proc;
+  hl: [2]AG_Loc;
+  ed: [8]NC_Edge;
+  sts: [64]VRP_HazardSite;
+  se: [60]bool;
+  sd: [10]bool;
+  si: [10]bool;
+  ctx: [1]VRP_FactsCtx;
+  ctx[0] = VRP_FactsCtx.{
+    proc_ids = pids[..], proc_count = 2, proc_facts = pf[..], hazard_locs = hl[..],
+    edges = ed[..], sites = sts[..], seen_expr = se[..], seen_def = sd[..], seen_inv = si[..]
+  };
+  VRP_facts_invariants(ctx[..], ns[..], ts[..], 1);
+  #assert ctx[0].site_count == 1 && sts[0].loc.line == 5;
+  for k: 0..<60 { se[k] = false; }
+  for k: 0..<10 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0;
+  VRP_facts_invariants(ctx[..], ns[..], ts[..], 5);
+  #assert ctx[0].site_count == 1;
+  for k: 0..<60 { se[k] = false; }
+  for k: 0..<10 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0;
+  VRP_facts_invariants(ctx[..], ns[..], ts[..], 6);
+  #assert ctx[0].site_count == 1;
+  for k: 0..<60 { se[k] = false; }
+  for k: 0..<10 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0;
+  VRP_facts_defaults(ctx[..], ns[..], ts[..], 7, AG_Loc.{line = 99});
+  #assert ctx[0].site_count == 2;
+  for k: 0..<60 { se[k] = false; }
+  for k: 0..<10 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0;
+  VRP_facts_defaults(ctx[..], ns[..], ts[..], 8, AG_Loc.{line = 99});
+  #assert ctx[0].site_count == 2;
+
+  // Individual VRP_facts_expr checks: #run with inner host call (must NOT walk e.a!)
+  for k: 0..<60 { se[k] = false; }
+  for k: 0..<10 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0; ctx[0].edge_count = 0;
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 0, loc = AG_Loc.{line = 11}};
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 11);
+  #assert ctx[0].site_count == 1 && sts[0].bits == VRP_HAZ_FORM;
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 4, ct_id = 0};
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 12);
+  #assert ctx[0].site_count == 1;
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 9, ct_id = 0};
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 13);
+  #assert ctx[0].site_count == 2 && sts[1].bits == VRP_HAZ_BORROW;
+  ns[1] = AG_Node.{kind = AG_TAG_CONSTANT, a = 4};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 4, constant = 1};
+  for k: 0..<60 { se[k] = false; }
+  ctx[0].site_count = 0;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 14);
+  #assert ctx[0].site_count == 1;
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, flags = AG_F_BUILTIN_PRINT};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 4, a = 49};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 4};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_NULL, type = 4};
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 15);
+  #assert ctx[0].site_count == 2 && sts[1].bits == VRP_HAZ_FORM;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 16);
+  #assert ctx[0].site_count == 3;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 17);
+  #assert ctx[0].site_count == 4;
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 4, proc = 51, head = 11};
+  for k: 0..<60 { se[k] = false; }
+  ctx[0].site_count = 0;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 18);
+  #assert ctx[0].edge_count == 1 && ed[0].to == 1 && ctx[0].site_count == 1;
+  // Cast: view->string (1), int->string (0), view->int (0), inner expr walked
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 3};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 9, a = 19};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 9, a = 15};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 4, a = 19};
+  for k: 0..<60 { se[k] = false; }
+  ctx[0].site_count = 0;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 20);
+  #assert ctx[0].site_count == 1 && sts[0].bits == VRP_HAZ_STR;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 21);
+  #assert ctx[0].site_count == 2 && sts[1].bits == VRP_HAZ_FORM;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 22);
+  #assert ctx[0].site_count == 2;
+  // Struct_lit defaults + field init
+  ns[1] = AG_Node.{kind = AG_TAG_STRUCT, head = 2, contract_head = 3};
+  ns[23] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 16};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 1, head = 23};
+  for k: 0..<60 { se[k] = false; }
+  for k: 0..<10 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0;
+  VRP_facts_expr(ctx[..], ns[..], ts[..], 24);
+  #assert ctx[0].site_count == 3;
+
+  // VRP_facts_stmt: var with d=16 (type_expr NOT walked as stmt!), assign, parallel_for, switch, if
+  for k: 0..<60 { se[k] = false; }
+  ctx[0].site_count = 0;
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 9};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 25, b = 15};
+  VRP_facts_stmt(ctx[..], ns[..], ts[..], 26);
+  #assert ctx[0].site_count == 1;
+  for k: 0..<60 { se[k] = false; }
+  ctx[0].site_count = 0;
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, a = 25, c = 16, d = 30};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 17};
+  VRP_facts_stmt(ctx[..], ns[..], ts[..], 27);
+  #assert ctx[0].site_count == 2;
+  for k: 0..<60 { se[k] = false; }
+  for k: 0..<10 { sd[k] = false; si[k] = false; }
+  ctx[0].site_count = 0;
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 1, a = 17, d = 30};
+  VRP_facts_stmt(ctx[..], ns[..], ts[..], 28);
+  #assert ctx[0].site_count == 3;
+  for k: 0..<60 { se[k] = false; }
+  ctx[0].site_count = 0;
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 15};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 16};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 17, head = 29, c = 30};
+  VRP_facts_stmt(ctx[..], ns[..], ts[..], 31);
+  #assert ctx[0].site_count == 4;
+  for k: 0..<60 { se[k] = false; }
+  ctx[0].site_count = 0;
+  ns[1] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 15, b = 30, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 17, b = 0, next = 0};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 1, c = 29};
+  VRP_facts_stmt(ctx[..], ns[..], ts[..], 33);
+  #assert ctx[0].site_count == 4;
+  for k: 0..<60 { se[k] = false; }
+  ctx[0].site_count = 0;
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_IF, c = 29, d = 30};
+  VRP_facts_stmt(ctx[..], ns[..], ts[..], 34);
+  #assert ctx[0].site_count == 2;
+}
+
+#test "VRP_push_diag, VRP_list_refusals 6-proc summary, VRP_plan_checks_c, and VRP_walk_* final sweep" {
+  dg: [8]AG_Diag;
+  by: [2048]u8;
+  tb: [1]VRP_TextBuf;
+  tb[0] = VRP_TextBuf.{bytes = by[..]};
+  dc: [1]int;
+  VRP_push_diag(dg[0..<1], dc[..], tb[..], AG_Loc.{line = 1}, "E0413", "m1");
+  #assert dc[0] == 1 && !tb[0].overflow && dg[0].message == "m1";
+  VRP_push_diag(dg[0..<1], dc[..], tb[..], AG_Loc.{line = 2}, "E0413", "m2");
+  #assert dc[0] == 1 && tb[0].overflow;
+
+  tb[0] = VRP_TextBuf.{bytes = by[..]};
+  dc[0] = 0;
+  said: [8]VRP_SaidSite;
+  sn := [1]int.[0];
+  cnts: [16]int;
+  #assert VRP_say_refusal(said[..], sn[..], cnts[..], 12, AG_Loc.{offset = 10}, dg[..], dc[..], tb[..]);
+  #assert VRP_say_refusal(said[..], sn[..], cnts[..], 12, AG_Loc.{offset = 20}, dg[..], dc[..], tb[..]);
+  #assert VRP_say_refusal(said[..], sn[..], cnts[..], 13, AG_Loc.{offset = 10}, dg[..], dc[..], tb[..]);
+  #assert cnts[12] == 2 && cnts[13] == 1 && dc[0] == 3;
+
+  // 6-procedure VRP_list_refusals: 0 main (first), 1 foreign, 2 !has_body, 3 single site 12, 4 & 5 clean
+  ns: [40]AG_Node;
+  for i: 0..<6 { ns[10 + i] = AG_Node.{loc = AG_Loc.{line = 10 + i, offset = (10 + i) * 10}}; }
+  pids6 := [6]int.[10, 11, 12, 13, 14, 15];
+  pf6 := [6]NC_Proc.[
+    NC_Proc.{name = "main", returns_void = true, has_body = true, product_main = true},
+    NC_Proc.{name = "for_p", returns_void = true, has_body = true, foreign = true},
+    NC_Proc.{name = "decl_p", returns_void = true, has_body = false},
+    NC_Proc.{name = "host_p", returns_void = true, has_body = true, hazards = 1},
+    NC_Proc.{name = "clean_a", returns_void = true, has_body = true},
+    NC_Proc.{name = "clean_b", returns_void = true, has_body = true}
+  ];
+  of6: [6]NC_Proc;
+  cf6 := [1]NC_Check.[NC_Check.{name = "chk6", kind = 1, procedure = 4}];
+  ed6 := [5]NC_Edge.[
+    NC_Edge.{from = 4, to = 0}, NC_Edge.{from = 4, to = 1}, NC_Edge.{from = 4, to = 2},
+    NC_Edge.{from = 4, to = 3}, NC_Edge.{from = 4, to = 5}
+  ];
+  sts6 := [1]VRP_HazardSite.[VRP_HazardSite.{proc_idx = 3, bits = 1, loc = AG_Loc.{line = 30, offset = 300}}];
+  pm6: [6]u8;
+  cm6: [1]u8;
+  tb[0] = VRP_TextBuf.{bytes = by[..]};
+  dc[0] = 0;
+  sum6 := VRP_list_refusals(
+    ns[..], pids6[..], 6, pf6[..], of6[..], cf6[..], 1, ed6[..], 5,
+    sts6[..], "", false, 0, 1,
+    NC_Result.{reason = 9, index = 0}, AG_Loc.{line = 10, offset = 100},
+    pm6[..], cm6[..], dg[..], dc[..], tb[..]
+  );
+  #assert sum6 == "coax: checks-c: 4 refusals in 4 of the 6 procedures the selected checks reach: 1 reachable product main, 1 a reachable foreign procedure, 1 a reachable declaration without a body, 1 a reachable host effect\n";
+  #assert dc[0] == 4;
+  by2: [2048]u8;
+  tb[0] = VRP_TextBuf.{bytes = by2[..]};
+  dc[0] = 0;
+  sum6b := VRP_list_refusals(
+    ns[..], pids6[..], 6, pf6[..], of6[..], cf6[..], 1, ed6[..], 5,
+    sts6[..], "", false, 0, 1,
+    NC_Result.{reason = 12, index = 3}, AG_Loc.{line = 30, offset = 300},
+    pm6[..], cm6[..], dg[..], dc[..], tb[..]
+  );
+  #assert sum6b == sum6 && dc[0] == 4;
+
+  // VRP_plan_checks_c: stale buffers at idx 1, check proc at node 1, #forall ABI2, and isolated proc-level hazard checks
+  ts: [9]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[4] = AG_Type.{kind = AG_KIND_VIEW, elem = 3};
+  ts[5] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  ts[6] = AG_Type.{kind = AG_KIND_STRUCT, decl = 15};
+  ts[7] = AG_Type.{kind = AG_KIND_INVALID};
+  ts[8] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 2};
+
+  ns2: [24]AG_Node;
+  ns2[1] = AG_Node.{kind = AG_TAG_PROC, name = "c_p", type = 1, head = 2, b = 3};
+  ns2[2] = AG_Node.{kind = AG_TAG_PARAM, type = 5};
+  ns2[3] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns2[4] = AG_Node.{kind = AG_TAG_CHECK, name = "fa", a = 1, flags = AG_F_FLAG};
+  fp0: [1]int;
+  cs2 := [1]int.[4];
+  pids2: [4]int; pf2: [4]NC_Proc; of2: [4]NC_Proc; cf2: [2]NC_Check; ed2: [8]NC_Edge; hl2: [4]AG_Loc;
+  sts2: [16]VRP_HazardSite; se2: [24]bool; sd2: [9]bool; si2: [9]bool; pm2: [4]u8; cm2: [2]u8; op2: [4]int; oc2: [2]int;
+  se2[1] = true; sd2[1] = true; si2[2] = true;
+  r_fa := VRP_plan_checks_c(
+    ns2[..], ts[..], fp0[0..<0], cs2[..], "", false, 0, 2, false,
+    pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..],
+    se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]
+  );
+  #assert r_fa.ok && r_fa.proc_count == 1 && cf2[0].kind == 2 && !se2[1] && !sd2[1] && !si2[2];
+
+  // Helper 5 called by check proc 1: test each proc-level check in isolation!
+  ns2[15] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 16};
+  ns2[16] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 17};
+  ns2[17] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 5, loc = AG_Loc.{line = 17, offset = 170}};
+  ns2[18] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns2[13] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 2, proc = 5};
+  ns2[3] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 13};
+  fp1 := [1]int.[5];
+  // 1) return invariant hazard
+  ns2[5] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 6, b = 18};
+  #assert !VRP_plan_checks_c(ns2[..], ts[..], fp1[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).ok;
+  // 2) param invariant hazard
+  ns2[6] = AG_Node.{kind = AG_TAG_PARAM, type = 6};
+  ns2[5] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 2, head = 6, b = 18};
+  #assert !VRP_plan_checks_c(ns2[..], ts[..], fp1[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).ok;
+  // 3) borrowed return hazard
+  ns2[5] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 3, b = 18};
+  #assert VRP_plan_checks_c(ns2[..], ts[..], fp1[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).reason == 14;
+  // 4) invalid return hazard
+  ns2[5] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 7, b = 18};
+  #assert VRP_plan_checks_c(ns2[..], ts[..], fp1[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).reason == 15;
+  // 5) #ref_of edge to foreign proc 12
+  ns2[12] = AG_Node.{kind = AG_TAG_PROC, name = "ft", type = 2, b = 18, flags = AG_F_FLAG2};
+  ns2[8] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 12};
+  ns2[5] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 2, b = 18, ref_of = 8};
+  fp2 := [2]int.[5, 12];
+  #assert VRP_plan_checks_c(ns2[..], ts[..], fp2[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).reason == 10;
+  // 6) #ref_of non-scalar return (optional int -> not borrowed, not invalid, not scalar!)
+  ns2[12].flags = 0;
+  ns2[5] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 8, b = 18, ref_of = 8};
+  #assert VRP_plan_checks_c(ns2[..], ts[..], fp2[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).reason == 15;
+  // 7) #ref_of scalar view + scalar param (succeeds!) vs non-scalar view param (fails!)
+  ts_v: [10]AG_Type;
+  for k: 0..<9 { ts_v[k] = ts[k]; }
+  ts_v[9] = AG_Type.{kind = AG_KIND_VIEW, elem = 2};
+  sd_v: [10]bool; si_v: [10]bool;
+  ns2[7] = AG_Node.{kind = AG_TAG_PARAM, type = 9, next = 19};
+  ns2[19] = AG_Node.{kind = AG_TAG_PARAM, type = 2};
+  ns2[5] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 2, head = 7, b = 18, ref_of = 8};
+  #assert VRP_plan_checks_c(ns2[..], ts_v[..], fp2[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd_v[..], si_v[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).ok;
+  ns2[19] = AG_Node.{kind = AG_TAG_PARAM, type = 4};
+  #assert VRP_plan_checks_c(ns2[..], ts_v[..], fp2[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd_v[..], si_v[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).reason == 15;
+  // 8) contract_head hazard
+  ns2[9] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+  ns2[10] = AG_Node.{kind = AG_TAG_EXPR_HOLE, type = 5};
+  ns2[5] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 2, b = 18, contract_head = 9};
+  #assert VRP_plan_checks_c(ns2[..], ts[..], fp1[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).reason == 15;
+  // 9) decreases_head hazard + overflow checks
+  ns2[11] = AG_Node.{kind = AG_TAG_EXPR_NULL, type = 5};
+  ns2[5] = AG_Node.{kind = AG_TAG_PROC, name = "h", type = 2, b = 18, decreases_head = 11};
+  #assert VRP_plan_checks_c(ns2[..], ts[..], fp1[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).reason == 15;
+  #assert VRP_plan_checks_c(ns2[..], ts[..], fp1[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[0..<0], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_checks_c(ns2[..], ts[..], fp1[..], cs2[..], "", false, 0, 2, false, pids2[..], pf2[..], of2[..], cf2[..], ed2[..], hl2[..], sts2[..], se2[..], sd2[..], si2[..], pm2[..], cm2[..], op2[..], oc2[..], dg[..], by[0..<5]).capacity_exceeded;
+
+  // Direct VRP_walk_* & VRP_plan_native_binary sweep: eid=1, constant=1 cycle, ref_of proc=1, block/var/assign/parallel_for/switch/if, stid=1
+  nsw: [45]AG_Node;
+  tsw: [4]AG_Type;
+  tsw[1] = AG_Type.{kind = AG_KIND_STRUCT, decl = 30, carrier = 0};
+  tsw[2] = AG_Type.{kind = AG_KIND_BOOL, bits = 8};
+  tsw[3] = AG_Type.{kind = AG_KIND_STRUCT, decl = 30, carrier = 2};
+  hvw: [45]bool;
+  snw: [45]bool;
+  adw: [20]int;
+  w: [1]VRP_WalkCtx;
+  w[0] = VRP_WalkCtx.{have = hvw[..], seen = snw[..], added = adw[..]};
+
+  nsw[1] = AG_Node.{kind = AG_TAG_CONSTANT, a = 6};
+  nsw[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 1};
+  nsw[3] = AG_Node.{kind = AG_TAG_PROC, name = "h_a", type = 2};
+  nsw[4] = AG_Node.{kind = AG_TAG_PROC, name = "h_b", type = 2};
+  nsw[5] = AG_Node.{kind = AG_TAG_PROC, name = "h_c", type = 2};
+  nsw[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3};
+  nsw[7] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 4};
+  nsw[8] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5};
+  nsw[9] = AG_Node.{kind = AG_TAG_EXPR_INT, constant = 1, head = 7};
+  VRP_walk_expr(w[..], nsw[..], tsw[..], 9);
+  #assert w[0].added_count == 0;
+  VRP_walk_expr(w[..], nsw[..], tsw[..], 2);
+  #assert w[0].added_count == 1;
+  // Cyclic constant (1 -> 2 -> 1) tests seen[eid] termination
+  nsw[1] = AG_Node.{kind = AG_TAG_CONSTANT, a = 2};
+  for k: 0..<45 { snw[k] = false; }
+  w[0].added_count = 0;
+  VRP_walk_expr(w[..], nsw[..], tsw[..], 2);
+  #assert w[0].added_count == 0;
+  for k: 0..<45 { snw[k] = false; }
+  nsw[9] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 6, b = 7, c = 8};
+  VRP_walk_expr(w[..], nsw[..], tsw[..], 9);
+  #assert w[0].added_count == 3;
+  // Walk CALL head, ARRAY head, STRUCT fi.a
+  for k: 0..<45 { snw[k] = false; }
+  w[0].added_count = 0;
+  nsw[42] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 6};
+  nsw[43] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 7};
+  nsw[44] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 8};
+  nsw[40] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 44};
+  VRP_walk_expr(w[..], nsw[..], tsw[..], 42);
+  #assert w[0].added_count == 1;
+  VRP_walk_expr(w[..], nsw[..], tsw[..], 43);
+  #assert w[0].added_count == 2;
+  VRP_walk_expr(w[..], nsw[..], tsw[..], 40);
+  #assert w[0].added_count == 3;
+  // Test eid=1 when err != VRP_WALK_OK returns immediately, and eid=1 when err == OK walks!
+  nsw[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3};
+  for k: 0..<45 { snw[k] = false; }
+  w[0].added_count = 0; w[0].err = VRP_WALK_RUN;
+  VRP_walk_expr(w[..], nsw[..], tsw[..], 1);
+  #assert w[0].added_count == 0;
+  w[0].err = VRP_WALK_OK;
+  VRP_walk_expr(w[..], nsw[..], tsw[..], 1);
+  #assert w[0].added_count == 1;
+  // Walk #ref_of target at proc=1!
+  nsw[1] = AG_Node.{kind = AG_TAG_PROC, name = "rt1", type = 2};
+  nsw[40] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 1};
+  nsw[41] = AG_Node.{kind = AG_TAG_PROC, name = "ro_p", type = 2, ref_of = 40};
+  for k: 0..<45 { snw[k] = false; }
+  w[0].added_count = 0;
+  VRP_walk_proc(w[..], nsw[..], tsw[..], 41);
+  #assert w[0].added_count == 2;
+
+  for k: 0..<12 { nsw[10 + k] = AG_Node.{kind = AG_TAG_PROC, type = 2}; }
+  for k: 0..<12 { nsw[22 + k] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 10 + k}; }
+  // Walk block, var (ignores d!), assign, parallel_for, switch, if (s.c and s.d)
+  for k: 0..<45 { snw[k] = false; }
+  w[0].added_count = 0;
+  nsw[34] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 22};
+  nsw[35] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 34};
+  VRP_walk_stmt(w[..], nsw[..], tsw[..], 35);
+  #assert w[0].added_count == 1;
+  nsw[36] = AG_Node.{kind = AG_TAG_STMT_VAR, a = 23, b = 24, d = 34};
+  VRP_walk_stmt(w[..], nsw[..], tsw[..], 36);
+  #assert w[0].added_count == 2;
+  nsw[37] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, b = 24, c = 25, d = 34};
+  VRP_walk_stmt(w[..], nsw[..], tsw[..], 37);
+  #assert w[0].added_count == 4;
+  nsw[38] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 26};
+  nsw[39] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 27};
+  nsw[40] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 28, head = 38, c = 39};
+  VRP_walk_stmt(w[..], nsw[..], tsw[..], 40);
+  #assert w[0].added_count == 7;
+  nsw[41] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 29};
+  nsw[42] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 30, b = 41};
+  nsw[43] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 42, c = 44};
+  nsw[44] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 31};
+  VRP_walk_stmt(w[..], nsw[..], tsw[..], 43);
+  #assert w[0].added_count == 9;
+  nsw[42] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 32};
+  nsw[43] = AG_Node.{kind = AG_TAG_STMT_IF, c = 44, d = 42};
+  VRP_walk_stmt(w[..], nsw[..], tsw[..], 43);
+  #assert w[0].added_count == 11;
+
+  // VRP_plan_native_binary: stid=1 walked vs carrier!=0 skipped, stale hvw[1]/snw[1], 2 checks sharing helper 3, least toggles
+  nsw[30] = AG_Node.{kind = AG_TAG_STRUCT, type = 3, head = 35};
+  nsw[35] = AG_Node.{kind = AG_TAG_FIELD, b = 36};
+  nsw[36] = AG_Node.{kind = AG_TAG_EXPR_RUN};
+  nsw[1] = AG_Node.{kind = AG_TAG_PROC, name = "c1_p", type = 2, b = 37};
+  nsw[37] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 6};
+  nsw[3] = AG_Node.{kind = AG_TAG_PROC, name = "h_a", type = 2, b = 38};
+  nsw[38] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  nsw[39] = AG_Node.{kind = AG_TAG_CHECK, name = "k1", a = 1};
+  hvw[1] = true; snw[1] = true;
+  s_c := [1]int.[30];
+  c_2 := [2]int.[39, 39];
+  w_2 := [2]bool.[true, true];
+  opw: [8]int; ocw: [4]int; ntw: [8]VRP_Note;
+  #assert VRP_plan_native_binary(nsw[..], tsw[..], s_c[..], c_2[..], w_2[..], w_2[..], false, false, 5, hvw[..], snw[..], adw[0..<1], opw[..], ocw[..], ntw[..], by[..]).capacity_exceeded;
+  #assert VRP_plan_native_binary(nsw[..], tsw[..], s_c[..], c_2[..], w_2[..], w_2[..], false, false, 5, hvw[..], snw[..], adw[..], opw[..], ocw[..], ntw[..], by[..]).note_count == 0;
+  #assert VRP_plan_native_binary(nsw[..], tsw[..], s_c[..], c_2[..], w_2[..], w_2[..], true, true, 5, hvw[..], snw[..], adw[..], opw[..], ocw[..], ntw[..], by[..]).note_count == 0;
+  #assert VRP_plan_native_binary(nsw[..], tsw[..], s_c[..], c_2[..], w_2[..], w_2[..], true, false, 0, hvw[..], snw[..], adw[..], opw[..], ocw[..], ntw[..], by[..]).note_count == 0;
+  b_sh := VRP_plan_native_binary(nsw[..], tsw[..], s_c[..], c_2[..], w_2[..], w_2[..], true, false, 3, hvw[..], snw[..], adw[..], opw[..], ocw[..], ntw[..], by[..]);
+  #assert b_sh.proc_count == 2 && b_sh.check_count == 2 && b_sh.note_count == 2;
+  // Check 0 fails N0103 after walking proc 1 (seen_buf[1]=true, have_buf[1]=false); Check 1 must clear seen_buf[1] and emit proc 1!
+  nsw[39] = AG_Node.{kind = AG_TAG_CHECK, name = "k1", a = 1, flags = AG_F_FLAG};
+  fdom_01 := [2]bool.[false, true];
+  b_01 := VRP_plan_native_binary(nsw[..], tsw[..], s_c[..], c_2[..], w_2[..], fdom_01[..], false, true, 0, hvw[..], snw[..], adw[..], opw[..], ocw[..], ntw[..], by[..]);
+  #assert b_01.ok && b_01.proc_count == 2 && b_01.check_count == 1 && ocw[0] == 1;
+  nsw[30].type = 1;
+  #assert !VRP_plan_native_binary(nsw[..], tsw[..], s_c[..], c_2[..], w_2[..], w_2[..], false, false, 3, hvw[..], snw[..], adw[..], opw[..], ocw[..], ntw[..], by[..]).ok;
+}

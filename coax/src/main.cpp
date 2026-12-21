@@ -40,6 +40,9 @@
 #include "profiles.h"
 #include "check-domains.h"
 #include "errors-pass.h"
+#include "mutation-schedule.h"
+#include "sources.h"
+#include "verify-pass.h"
 #else
 #include "proto_importer.h"
 #endif
@@ -170,7 +173,87 @@ bool idiom_repair(const std::string &text, size_t offset, const char *code, cons
 }  // namespace coax
 #include "eval.cpp"
 #include "emit_c.cpp"
-#include "native_checks.cpp"
+namespace coax {
+static std::vector<coax_t_AG_Node> vr_sync_nodes(const File *file) {
+  if (!file || !file->check_input) return {};
+  const auto &base = file->check_input->ag_nodes;
+  std::vector<coax_t_AG_Node> out(base.begin(), base.end());
+  for (const ProcDecl *p : file->procs)
+    if (p && p->check_unit && p->ck_id > 0 && (size_t)p->ck_id < out.size()) out[(size_t)p->ck_id].flags |= 512ull;
+  for (size_t id = 1; id < out.size(); id++) {
+    coax_t_AG_Node &an = out[id];
+    if ((an.kind >= 16u && an.kind <= 39u) || an.kind == 87u) {
+      const auto *e = static_cast<const Expr *>(file_ag_object(file, (int64_t)id));
+      if (!e) continue;
+      const uint32_t ek = e->kind == ExprKind::hole ? 87u : (uint32_t)e->kind + 16u;
+      if (ek != an.kind) {
+        an.kind = ek;
+        an.type = e->type ? e->type->ck_id : 0;
+        an.a = e->lhs ? e->lhs->ck_id : 0;
+        an.b = e->rhs ? e->rhs->ck_id : 0;
+        an.c = e->third ? e->third->ck_id : 0;
+        an.head = an.tail = 0;
+        an.value = e->int_value;
+      }
+      an.ct_id = e->ct ? 1 : -1;
+    }
+  }
+  return out;
+}
+bool plan_native_checks_c(const File *file, const EmitOptions &opts, const char *only,
+                          uint32_t verification_abi, NativeCheckCPlan *plan) {
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)opts; (void)only; (void)verification_abi; (void)plan;
+  error_at(file->src, {1, 1, 0}, "E0413", "the bootstrap compiler has no native-check emission policy");
+  return false;
+#else
+  const auto nodes = vr_sync_nodes(file);
+  const auto types = file_ag_types(file);
+  std::vector<int64_t> fprocs, cids;
+  for (const ProcDecl *p : file->procs) fprocs.push_back(p->ck_id);
+  for (const CheckDecl *c : file->checks) cids.push_back(c->ck_id);
+  const uint32_t profile = (opts.wrapping ? 1u : 0u) | (opts.metal ? 2u : 0u) | (opts.cuda ? 4u : 0u) | (opts.metal_compute ? 8u : 0u);
+  const coax_string sel{only ? only : "", only ? (int64_t)strlen(only) : 0};
+  const size_t pc = std::max<size_t>(fprocs.size() + cids.size() + 8, 32), cc = std::max<size_t>(cids.size(), 1), nn = nodes.size() + 1, tn = (size_t)types.count + 1;
+  for (size_t ec = pc * 4 + 32, sc = pc * 4 + 32, dc = 64, bc = 16384;; ec *= 2, sc *= 2, dc *= 2, bc *= 2) {
+    zvec<int64_t> pids(pc), oprocs(pc), ochecks(cc);
+    zvec<coax_t_NC_Proc> pfacts(pc), ofacts(pc); zvec<coax_t_NC_Check> cfacts(cc); zvec<coax_t_NC_Edge> edges(ec);
+    zvec<coax_t_AG_Loc> hlocs(pc); zvec<coax_t_VRP_HazardSite> sites(sc);
+    std::vector<uint8_t> sex(nn), sdf(tn), sinv(tn), pmask(pc), cmask(cc);
+    zvec<coax_t_AG_Diag> diags(dc); zvec<uint8_t> bytes(bc);
+    const auto r = VRP_plan_checks_c({nodes.data(), (int64_t)nodes.size()}, types, {fprocs.data(), (int64_t)fprocs.size()}, {cids.data(), (int64_t)cids.size()},
+        sel, only != nullptr, profile, verification_abi, false, {pids.data(), (int64_t)pc}, {pfacts.data(), (int64_t)pc}, {ofacts.data(), (int64_t)pc},
+        {cfacts.data(), (int64_t)cc}, {edges.data(), (int64_t)ec}, {hlocs.data(), (int64_t)pc}, {sites.data(), (int64_t)sc},
+        {(bool *)sex.data(), (int64_t)nn}, {(bool *)sdf.data(), (int64_t)tn}, {(bool *)sinv.data(), (int64_t)tn},
+        {pmask.data(), (int64_t)pc}, {cmask.data(), (int64_t)cc}, {oprocs.data(), (int64_t)pc}, {ochecks.data(), (int64_t)cc},
+        {diags.data(), (int64_t)dc}, {bytes.data(), (int64_t)bc});
+    if (r.capacity_exceeded) continue;
+    if (!r.ok) {
+      for (int64_t i = 0; i < r.diag_count; i++) {
+        const auto &d = diags[(size_t)i];
+        error_at(file->src, {(int32_t)d.loc.line, (int32_t)d.loc.column, (int32_t)d.loc.offset},
+                 std::string(d.code.data, (size_t)d.code.count).c_str(),
+                 std::string(d.message.data, (size_t)d.message.count), std::string(d.fix.data, (size_t)d.fix.count));
+      }
+      if (!g_json_errors && r.summary.count > 0) fwrite(r.summary.data, 1, (size_t)r.summary.count, stderr);
+      return false;
+    }
+    NativeCheckCPlan out;
+    out.verification_abi = verification_abi;
+    for (int64_t i = 0; i < r.proc_count; i++) out.procedures.push_back((const ProcDecl *)file_ag_object(file, oprocs[(size_t)i]));
+    for (int64_t i = 0; i < r.check_count; i++) { int64_t idx = ochecks[(size_t)i]; out.checks.push_back({idx, file->checks[(int32_t)idx]}); }
+    *plan = std::move(out);
+    return true;
+  }
+#endif
+}
+bool emit_native_checks_c(const File *file, const EmitOptions &opts, const char *only, std::string *text) {
+  NativeCheckCPlan plan;
+  if (!plan_native_checks_c(file, opts, only, 1, &plan)) return false;
+  *text = emit_native_checks_c_plan(file, opts, plan);
+  return true;
+}
+}  // namespace coax
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -1466,8 +1549,6 @@ bool emit_wgsl(const File *file, const std::string &functions, bool tree_text, s
 #include "lex.cpp"
 #include "parse.cpp"
 #include "jobs.cpp"
-#include "native_run.cpp"
-#include "verify.cpp"
 namespace coax::proto {
 using View = std::string_view;
 #include "proto_runtime.inc"
@@ -1543,6 +1624,2530 @@ static Result import_file(const std::string &path, const std::string &prefix, co
 #endif
 }
 }  // namespace coax::proto
+#include <csignal>
+#include <deque>
+#include <poll.h>
+#include <sys/stat.h>
+
+namespace coax {
+static constexpr uint64_t TEST_STEPS = 20000000;
+static inline coax_string vr_cstr(const std::string &s) { return {s.data(), (int64_t)s.size()}; }
+static inline std::string vr_str(coax_string s) { return s.count > 0 ? std::string(s.data, (size_t)s.count) : std::string(); }
+
+static std::string json_escape_basic(const std::string &s) {
+  if (s.empty()) return {};
+  std::vector<uint8_t> buf(s.size() * 6 + 8);
+  return vr_str(VRR_json_escape(vr_cstr(s), {buf.data(), (int64_t)buf.size()}));
+}
+static bool read_record(const std::string &path, std::string *out) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  char buf[65536];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof buf, f)) > 0) out->append(buf, n);
+  const bool ok = !ferror(f);
+  fclose(f);
+  return ok;
+}
+static void cache_touch(const std::string &path) { utimensat(AT_FDCWD, path.c_str(), nullptr, 0); }
+static bool check_cache_put(const std::string &dir, const std::string &temp, const std::string &path, uint64_t size);
+static bool check_cache_disabled();
+
+struct EvidenceClaim {
+  std::string kind, name, code, message, counterexample;
+  uint32_t outcome = 4;
+  uint64_t cases = 0, steps = 0;
+  Loc loc;
+};
+struct Evidence {
+  std::string path;
+  std::vector<EvidenceClaim> claims;
+  bool mutation = false;
+  uint32_t mutation_outcome = 4;
+  std::string mutation_detail;
+  bool infrastructure = false;
+} g_evidence;
+static void evidence_claim(EvidenceClaim c) {
+  if (!g_evidence.path.empty()) g_evidence.claims.push_back(std::move(c));
+}
+
+struct PassedCheck {
+  bool passed = false;
+  uint64_t steps = 0, cases = 0, budget = 0;
+  double seconds = 0;
+  bool reused = false, native = false;
+  std::vector<const ProcDecl *> executed, committed;
+  std::vector<std::pair<std::string, CapacityRefusal>> near;
+};
+struct CheckReuse {
+  bool on = false;
+  std::string dir, prefix;
+  const Source *src = nullptr;
+  const std::vector<Token> *tokens = nullptr;
+  size_t reused = 0, ran = 0;
+} g_check_reuse;
+
+static int64_t defaults_pending(const File *file) {
+  int64_t pending = 0;
+  for (const StructDecl *d : file->structs) pending += d->defaults != 2;
+  return pending;
+}
+static void cutoff_prefill_checks(File *file, uint64_t max_steps, const std::vector<bool> &selected,
+                                  std::vector<PassedCheck> *passed_out, std::vector<std::string> *keys_out);
+static void cutoff_parallel_lookup(File *file, uint64_t max_steps, uint64_t start_slots, uint64_t start_containers,
+                                   uint64_t start_strings, uint64_t report_magic, size_t report_fields,
+                                   std::vector<bool> *prefilled, std::vector<std::vector<uint64_t>> *reports,
+                                   std::vector<std::string> *keys_out);
+static void cutoff_save_check_verdict(const File *file, const std::string &key, uint64_t cases, uint64_t steps,
+                                      uint64_t budget, bool was_native, uint64_t delta_slots, uint64_t delta_containers,
+                                      uint64_t delta_strings, const std::vector<const ProcDecl *> &executed,
+                                      const std::vector<const ProcDecl *> &committed);
+
+enum class NativeMode : uint8_t { off = 0, on = 1, compare = 2 };
+static bool g_native_blocked = false;
+static NativeMode native_mode() {
+  const char *v = getenv("COAX_NATIVE_CHECKS");
+  return (NativeMode)VRR_native_mode(g_native_blocked, v != nullptr, {v ? v : "", v ? (int64_t)strlen(v) : 0});
+}
+static size_t native_least() {
+  const char *v = getenv("COAX_NATIVE_CHECKS"), *m = getenv("COAX_NATIVE_CHECKS_MIN");
+  return (size_t)VRR_native_least(v && *v, m && *m, m && *m ? strtoull(m, nullptr, 10) : 0);
+}
+static std::string native_key() {
+  uint8_t buf[64];
+  return vr_str(VRR_native_cache_key((uint8_t)native_mode(), native_least(), {buf, sizeof buf}));
+}
+struct NativeResult {
+  enum State : uint8_t { not_run = 0, passed = 1, trapped = 2, refused = 3, timed_out = 4, crashed = 5 } state = not_run;
+  uint64_t cases = 0, fail_case = 0;
+  double seconds = 0;
+  int64_t line = 0;
+  std::string what, path;
+  std::vector<const ProcDecl *> executed, committed;
+};
+static std::string native_state_str(NativeResult::State s) { return vr_str(VRR_native_state_name((uint8_t)s)); }
+
+struct NativeRun {
+  const File *file = nullptr;
+  std::vector<NativeResult> results;
+  std::vector<bool> near_wall;
+  size_t eligible = 0, passed = 0;
+  double emit = 0, compile = 0, run = 0, limit = 120;
+  std::string why, small;
+  bool said = false;
+} g_native;
+static int g_native_say_fd = 2;
+static EmitOptions g_native_opts;
+
+static bool native_write(const std::string &path, const std::string &text) {
+  FILE *f = fopen(path.c_str(), "wb");
+  if (!f) return false;
+  const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+  return fclose(f) == 0 && ok;
+}
+static int native_spawn(const std::vector<std::string> &args, int out_fd, pid_t *pid_out, bool quiet_err = false) {
+  std::vector<char *> argv;
+  for (const std::string &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+  argv.push_back(nullptr);
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
+  if (out_fd >= 0) {
+    posix_spawn_file_actions_adddup2(&actions, out_fd, 3);
+    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+  } else if (quiet_err) {
+    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+  }
+  pid_t pid = 0;
+  const int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if (rc != 0) return -1;
+  *pid_out = pid;
+  return 0;
+}
+static int native_wait(pid_t pid) {
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
+  return status;
+}
+
+static bool vr_plan_binary(File *file, const std::vector<bool> &want, uint64_t steps, bool emit_notes, bool ignore_least,
+                           NativeCheckCPlan *out_plan, std::string *why) {
+  const size_t n = (size_t)file->checks.count;
+  std::vector<Type> ctypes;
+  collect_types(file, &ctypes);
+  std::vector<int64_t> sids, cids;
+  for (Type t : ctypes) if (t->kind == TypeKind::struct_ && t->struct_decl) sids.push_back(t->struct_decl->ck_id);
+  for (const CheckDecl *c : file->checks) cids.push_back(c->ck_id);
+  std::vector<uint8_t> wbuf(n, 0), dom_ok(n, 1);
+  for (size_t i = 0; i < n && i < want.size(); i++) wbuf[i] = want[i] ? 1 : 0;
+  std::vector<NativeCheckCEntry> dom_entries(n);
+  bool dom_evaluated = false;
+  for (;;) {
+    const auto nodes = vr_sync_nodes(file);
+    const auto types = file_ag_types(file);
+    const size_t nn = nodes.size() + 1;
+    for (size_t pc = std::max<size_t>(nn, 64), nc = std::max<size_t>(n * 2 + 8, 16), bc = 8192;; pc *= 2, nc *= 2, bc *= 2) {
+      std::vector<uint8_t> have(nn), seen(nn);
+      zvec<int64_t> added(pc), oprocs(pc), ochecks(n + 1);
+      zvec<coax_t_VRP_Note> notes(nc); zvec<uint8_t> bytes(bc);
+      const auto r = VRP_plan_native_binary({nodes.data(), (int64_t)nodes.size()}, types, {sids.data(), (int64_t)sids.size()},
+          {cids.data(), (int64_t)cids.size()}, {(const bool *)wbuf.data(), (int64_t)n}, {(const bool *)dom_ok.data(), (int64_t)n},
+          emit_notes, ignore_least, (int64_t)native_least(), {(bool *)have.data(), (int64_t)nn}, {(bool *)seen.data(), (int64_t)nn},
+          {added.data(), (int64_t)pc}, {oprocs.data(), (int64_t)pc}, {ochecks.data(), (int64_t)(n + 1)},
+          {notes.data(), (int64_t)nc}, {bytes.data(), (int64_t)bc});
+      if (r.capacity_exceeded) continue;
+      if (!r.ok) { if (why) *why = vr_str(r.why); return false; }
+      if (!dom_evaluated) {
+        dom_evaluated = true;
+        bool need_rerun = false;
+        for (int64_t k = 0; k < r.check_count; k++) {
+          const size_t idx = (size_t)ochecks[(size_t)k];
+          CheckDecl *c = file->checks[(int32_t)idx];
+          dom_entries[idx].declaration_index = (int64_t)idx;
+          dom_entries[idx].check = c;
+          if (c->forall && !native_check_domains_quiet(file, &dom_entries[idx], steps)) { dom_ok[idx] = 0; need_rerun = true; }
+        }
+        if (need_rerun) break;
+      }
+      if (emit_notes) {
+        for (int64_t k = 0; k < r.note_count; k++) {
+          const auto &nt = notes[(size_t)k];
+          emit_opt_note(file->src, {(int32_t)nt.loc.line, (int32_t)nt.loc.column, (int32_t)nt.loc.offset},
+                        vr_str(nt.code).c_str(), "native-checks", vr_str(nt.check_name), vr_str(nt.reason));
+        }
+      }
+      if (out_plan) {
+        NativeCheckCPlan plan;
+        plan.verification_abi = 2;
+        for (int64_t k = 0; k < r.proc_count; k++) plan.procedures.push_back((const ProcDecl *)file_ag_object(file, oprocs[(size_t)k]));
+        for (int64_t k = 0; k < r.check_count; k++) plan.checks.push_back(std::move(dom_entries[(size_t)ochecks[(size_t)k]]));
+        *out_plan = std::move(plan);
+      }
+      return true;
+    }
+  }
+}
+static bool native_plan(File *file, const std::vector<bool> &want, uint64_t steps, NativeCheckCPlan *out, std::string *why) {
+  return vr_plan_binary(file, want, steps, false, true, out, why);
+}
+static void emit_native_check_notes(File *file, const std::vector<bool> &selected, uint64_t steps, bool ignore_least = false) {
+  if (!g_opt_notes || !file || !file->src || native_mode() == NativeMode::off) return;
+  vr_plan_binary(file, selected, steps, true, ignore_least, nullptr, nullptr);
+}
+static bool native_compile(const std::vector<std::string> &units, const std::string &dir, std::string *exe, std::string *why) {
+  *exe = dir + "/checks";
+  const char *cc = getenv("COAX_CC"), *opt = getenv("COAX_NATIVE_CHECKS_OPT");
+  const std::string compiler = cc && *cc ? cc : "cc";
+  const bool has_prelude = !units.empty() && units[0].rfind("/* COAX_PRELUDE_H */\n", 0) == 0;
+  size_t start_u = 0;
+  const std::string inc_dir = dir + "/inc", pch_dir = dir + "/pch";
+  const std::string prelude_h = inc_dir + "/prelude.h", prelude_pch = pch_dir + "/prelude.h.gch";
+  if (has_prelude) {
+    std::error_code ec;
+    std::filesystem::create_directories(inc_dir, ec);
+    if (ec || !native_write(prelude_h, units[0])) { *why = "can't write the C"; return false; }
+    start_u = 1;
+  }
+  struct TuJob { std::string source, object; bool hot; };
+  std::vector<TuJob> jobs;
+  jobs.reserve(units.size() - start_u);
+  size_t cold_count = 0;
+  for (size_t u = start_u; u < units.size(); u++) {
+    const size_t idx = u - start_u;
+    const std::string source = dir + "/checks" + std::to_string(idx) + ".c", object = dir + "/checks" + std::to_string(idx) + ".o";
+    if (!native_write(source, units[u])) { *why = "can't write the C"; return false; }
+    const bool hot = (!opt || !*opt) && units[u].rfind("/* COAX_OPT_O2 */\n", 0) == 0;
+    if (!hot) cold_count++;
+    jobs.push_back({source, object, hot});
+  }
+  enum class PchKind { none, clang, gcc };
+  std::vector<pid_t> compiling;
+  std::vector<std::string> objects;
+  bool failed = false;
+  auto spawn_tu = [&](const TuJob &j, PchKind pch) {
+    const std::string level = opt && *opt ? std::string(opt) : std::string(j.hot ? "1" : "0");
+    std::vector<std::string> args = {compiler, "-std=c11", "-w", "-O" + level, "-ffp-contract=off", "-fno-builtin-sin", "-fno-builtin-cos", "-pthread"};
+    if (has_prelude) {
+      if (pch == PchKind::clang) { args.push_back("-include-pch"); args.push_back(prelude_pch); }
+      else if (pch == PchKind::gcc) { args.push_back("-I"); args.push_back(pch_dir); }
+      args.push_back("-I"); args.push_back(inc_dir);
+    }
+    args.push_back("-c"); args.push_back("-o"); args.push_back(j.object); args.push_back(j.source);
+    pid_t pid;
+    if (native_spawn(args, -1, &pid) != 0) { *why = "no C compiler"; failed = true; return; }
+    compiling.push_back(pid);
+    objects.push_back(j.object);
+  };
+  for (const TuJob &j : jobs) if (j.hot && !failed) spawn_tu(j, PchKind::none);
+  PchKind pch_kind = PchKind::none;
+  if (!failed && has_prelude && (!opt || !*opt) && cold_count >= 4 && units[0].size() >= 131072) {
+    std::error_code ec;
+    std::filesystem::create_directories(pch_dir, ec);
+    pid_t pch_pid;
+    if (!ec && native_spawn({compiler, "-std=c11", "-w", "-O0", "-ffp-contract=off", "-fno-builtin-sin",
+                             "-fno-builtin-cos", "-pthread", "-x", "c-header", prelude_h, "-o", prelude_pch}, -1, &pch_pid, true) == 0) {
+      const int st = native_wait(pch_pid);
+      if (st >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+        int fd = open(prelude_pch.c_str(), O_RDONLY);
+        if (fd >= 0) {
+          char magic[4] = {};
+          const ssize_t got = read(fd, magic, 4);
+          close(fd);
+          if (got == 4 && memcmp(magic, "CPCH", 4) == 0) pch_kind = PchKind::clang;
+          else if (got == 4 && memcmp(magic, "gpch", 4) == 0) pch_kind = PchKind::gcc;
+        }
+      }
+    }
+  }
+  for (const TuJob &j : jobs) if (!j.hot && !failed) spawn_tu(j, pch_kind);
+  for (pid_t pid : compiling) {
+    const int status = native_wait(pid);
+    if (status < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) failed = true;
+  }
+  if (!failed) {
+    std::vector<std::string> link = {compiler, "-pthread", "-o", *exe};
+    link.insert(link.end(), objects.begin(), objects.end());
+    link.push_back("-lm");
+    pid_t pid;
+    const int status = native_spawn(link, -1, &pid) == 0 ? native_wait(pid) : -1;
+    failed = status < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+  }
+  return !failed;
+}
+
+static void native_run(File *file, const std::vector<bool> &want, uint64_t steps, bool ignore_least = false) {
+  g_native = NativeRun{};
+  g_native.file = file;
+  const size_t n = (size_t)file->checks.count;
+  g_native.results.assign(n, NativeResult{});
+  g_native.near_wall.assign(n, false);
+  TimedLaps laps;
+  struct Trace {
+    size_t n;
+    ~Trace() {
+      const char *to = getenv("COAX_NATIVE_CHECKS_TRACE");
+      if (!to || !*to) return;
+      FILE *out = strcmp(to, "1") == 0 ? stderr : fopen(to, "a");
+      if (!out) return;
+      size_t states[6] = {};
+      for (const NativeResult &r : g_native.results) states[r.state]++;
+      const CheckDecl *first = n ? g_native.file->checks[0] : nullptr;
+      fprintf(out, "coax: native checks: %zu of %zu eligible, %zu passed, %zu trapped, %zu refused, %zu timed out, %zu crashed;"
+              " emit %.2f s, compile %.2f s, run %.2f s%s%s (first: %.*s)\n",
+              g_native.eligible, n, states[NativeResult::passed], states[NativeResult::trapped], states[NativeResult::refused],
+              states[NativeResult::timed_out], states[NativeResult::crashed], g_native.emit, g_native.compile, g_native.run,
+              g_native.why.empty() && g_native.small.empty() ? "" : "; ", g_native.why.empty() ? g_native.small.c_str() : g_native.why.c_str(),
+              first ? (int)first->name.count : 0, first ? first->name.data : "");
+      if (out != stderr) fclose(out);
+    }
+  } trace{n};
+  if (!ignore_least) if (const size_t least = native_least()) {
+    size_t wanted = 0; bool heavy = false;
+    for (size_t i = 0; i < n; i++) if (want[i]) { wanted++; heavy = heavy || file->checks[(int32_t)i]->steps || file->checks[(int32_t)i]->traversal; }
+    if (wanted < least && !heavy) { g_native.small = "fewer than " + std::to_string(least) + " checks, none with #steps or #traversal: the evaluator runs them"; return; }
+  }
+  NativeCheckCPlan plan;
+  if (!native_plan(file, want, steps, &plan, &g_native.why)) return;
+  g_native.eligible = plan.checks.size();
+  laps.lap("native.plan");
+  if (plan.checks.empty()) { g_native.why = "no eligible check"; return; }
+  EmitOptions opts = g_native_opts;
+  opts.wrapping = opts.library = opts.debug_info = opts.notes = opts.metal = opts.cuda = opts.metal_compute = false;
+  opts.split = 0;
+  auto t0 = std::chrono::steady_clock::now();
+  const char *parts_env = getenv("COAX_NATIVE_CHECKS_PARTS");
+  const size_t parts = parts_env && *parts_env ? (size_t)strtoull(parts_env, nullptr, 10)
+                     : (g_in_library_child ? (size_t)4 : (size_t)std::min<uint64_t>(available_cores(), 32));
+  const std::vector<std::string> units = emit_check_binary_c(file, opts, plan, parts);
+  g_native.emit = seconds_since(t0);
+  laps.lap("native.emit");
+  const char *tmp = getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/coax-native-checks.XXXXXX";
+  if (!mkdtemp(dir.data())) { g_native.why = "no temporary directory"; return; }
+  struct Cleanup { std::string dir; ~Cleanup() { std::error_code ec; if (!getenv("COAX_NATIVE_CHECKS_KEEP")) std::filesystem::remove_all(dir, ec); } } cleanup{dir};
+  t0 = std::chrono::steady_clock::now();
+  std::string exe;
+  const bool failed = !native_compile(units, dir, &exe, &g_native.why);
+  g_native.compile = seconds_since(t0);
+  laps.lap("native.compile");
+  if (failed) {
+    if (g_native.why.empty()) {
+      g_native.why = "the C compiler failed on the check binary (a coax bug; COAX_NATIVE_CHECKS_KEEP=1 keeps it)";
+      g_native.said = true;
+      const std::string line = "coax: native checks: " + g_native.why + "; the evaluator runs every check (" + tree_path(file->src->units[0]->canonical) + ")\n";
+      fflush(stderr);
+      if (write(g_native_say_fd, line.data(), line.size()) < 0) {}
+    }
+    if (getenv("COAX_NATIVE_CHECKS_KEEP")) fprintf(stderr, "coax: native checks: kept in %s\n", dir.c_str());
+    return;
+  }
+  double limit = 120;
+  if (const char *s = getenv("COAX_CHECK_SECONDS")) { double v = strtod(s, nullptr); if (v > 0) limit = v; }
+  g_native.limit = limit;
+  t0 = std::chrono::steady_clock::now();
+  const size_t rows = plan.checks.size();
+  bool has_heavy_forall = false;
+  for (const auto &ce : plan.checks) if (ce.case_count >= 4) { has_heavy_forall = true; break; }
+  const char *jobs_env = getenv("COAX_NATIVE_CHECKS_JOBS");
+  const auto wp = VRR_native_worker_plan(rows, available_cores(), g_in_library_child, jobs_env && *jobs_env,
+                                         jobs_env && *jobs_env ? strtoull(jobs_env, nullptr, 10) : 0, (uint8_t)native_mode(), has_heavy_forall);
+  const size_t jobs = (size_t)wp.jobs, case_threads = (size_t)wp.case_threads;
+  std::set<const ProcDecl *> check_bodies;
+  for (const CheckDecl *c : file->checks) if (c->proc) check_bodies.insert(c->proc);
+  std::vector<uint8_t> is_cb(plan.procedures.size(), 0);
+  for (size_t pi = 0; pi < plan.procedures.size(); pi++) is_cb[pi] = check_bodies.count(plan.procedures[pi]) != 0;
+  struct Worker { size_t start; pid_t pid = -1; int fd = -1; int64_t current = -1; std::chrono::steady_clock::time_point began; std::string buffer; bool killed = false; NativeResult pending; };
+  std::vector<Worker> workers(jobs);
+  for (size_t w = 0; w < jobs; w++) workers[w].start = w;
+  auto launch = [&](Worker &k) {
+    k.pid = -1; k.fd = -1;
+    if (k.start >= rows) return;
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    pid_t pid;
+    if (native_spawn({exe, std::to_string(k.start), std::to_string(jobs), std::to_string(case_threads)}, fds[1], &pid) != 0) { close(fds[0]); close(fds[1]); return; }
+    close(fds[1]); k.pid = pid; k.fd = fds[0]; k.current = -1; k.buffer.clear(); k.killed = false;
+  };
+  std::vector<int64_t> ex_ids(std::max<size_t>(plan.procedures.size(), 8)), cm_ids(std::max<size_t>(plan.procedures.size(), 8));
+  auto line_in = [&](Worker &k, const std::string &line) {
+    coax_t_VRR_NativeLine nl{};
+    for (;; ex_ids.resize(ex_ids.size() * 2), cm_ids.resize(cm_ids.size() * 2)) {
+      nl = VRR_parse_native_line(vr_cstr(line), (int64_t)plan.procedures.size(), {(const bool *)is_cb.data(), (int64_t)is_cb.size()},
+                                 {ex_ids.data(), (int64_t)ex_ids.size()}, {cm_ids.data(), (int64_t)cm_ids.size()});
+      if (!nl.overflow) break;
+    }
+    if (nl.kind == 1) { k.current = nl.row; k.began = std::chrono::steady_clock::now(); k.pending = NativeResult{}; }
+    else if (nl.kind == 2 && k.current >= 0 && (size_t)k.current < rows) {
+      NativeResult &out = g_native.results[(size_t)plan.checks[(size_t)k.current].declaration_index];
+      out.state = NativeResult::passed; out.seconds = seconds_since(k.began); out.cases = nl.cases;
+      for (int64_t ei = 0; ei < nl.exec_count; ei++) out.executed.push_back(plan.procedures[(size_t)ex_ids[(size_t)ei]]);
+      for (int64_t ci = 0; ci < nl.comm_count; ci++) out.committed.push_back(plan.procedures[(size_t)cm_ids[(size_t)ci]]);
+      g_native.passed++; k.start = (size_t)k.current + jobs; k.current = -1;
+    } else if (nl.kind == 3) {
+      k.pending.state = NativeResult::trapped; k.pending.fail_case = nl.fail_case; k.pending.line = nl.trap_line;
+      k.pending.path = vr_str(nl.path); k.pending.what = vr_str(nl.what);
+    } else if (nl.kind == 4) { k.pending.state = NativeResult::refused; k.pending.what = vr_str(nl.what); }
+  };
+  auto ended = [&](Worker &k) {
+    close(k.fd); const int st = native_wait(k.pid); k.fd = -1; k.pid = -1;
+    if (k.current < 0) { if (!(st >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) && k.start < rows) g_native.why = "the check binary stopped between checks"; return; }
+    NativeResult &out = g_native.results[(size_t)plan.checks[(size_t)k.current].declaration_index];
+    out = k.pending; out.seconds = seconds_since(k.began);
+    if (k.killed) out.state = NativeResult::timed_out;
+    else if (out.state == NativeResult::not_run) out.state = NativeResult::crashed;
+    k.start = (size_t)k.current + jobs; launch(k);
+  };
+  for (Worker &k : workers) launch(k);
+  for (;;) {
+    std::vector<pollfd> polls; std::vector<size_t> which; int wait_ms = -1;
+    for (size_t w = 0; w < jobs; w++) {
+      Worker &k = workers[w]; if (k.fd < 0) continue;
+      polls.push_back(pollfd{k.fd, POLLIN, 0}); which.push_back(w);
+      if (k.current >= 0) { const double left = limit - seconds_since(k.began); const int ms = left <= 0 ? 0 : (int)(left * 1000) + 1; if (wait_ms < 0 || ms < wait_ms) wait_ms = ms; }
+    }
+    if (polls.empty()) break;
+    const int r = poll(polls.data(), (nfds_t)polls.size(), wait_ms);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) break;
+    for (size_t j = 0; j < polls.size(); j++) {
+      Worker &k = workers[which[j]];
+      if (polls[j].revents == 0) {
+        if (k.current >= 0 && seconds_since(k.began) >= limit) { kill(k.pid, SIGKILL); k.killed = true; ended(k); }
+        continue;
+      }
+      char chunk[65536]; const ssize_t got = read(k.fd, chunk, sizeof chunk);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) { ended(k); continue; }
+      k.buffer.append(chunk, (size_t)got);
+      for (size_t nl; (nl = k.buffer.find('\n')) != std::string::npos; k.buffer.erase(0, nl + 1)) line_in(k, k.buffer.substr(0, nl));
+    }
+  }
+  g_native.run = seconds_since(t0); laps.lap("native.run");
+  for (size_t i = 0; i < g_native.results.size(); i++) {
+    const NativeResult &nr = g_native.results[i];
+    if (nr.state != NativeResult::passed && nr.state != NativeResult::timed_out) continue;
+    const uint64_t limit_ms = (uint64_t)(limit * 1000);
+    const uint64_t used_ms = nr.state == NativeResult::timed_out ? limit_ms : std::min<uint64_t>((uint64_t)(nr.seconds * 1000), limit_ms);
+    if (!capacity_near(used_ms, limit_ms)) continue;
+    g_native.near_wall[i] = true;
+    const CheckDecl *c = file->checks[(int32_t)i];
+    CapacityDetail d; d.src = file->src; d.unit = "ms";
+    d.consumers.push_back({std::string(c->forall ? "#forall" : "#test") + " '" + to_std(c->name) + "'" +
+                           (nr.state == NativeResult::timed_out ? " (stopped at the limit; the evaluator ran it)" : ""), c->loc, true, used_ms, "", "", ""});
+    d.fix = "make the check cheaper or split it: wall time on a shared host grows with the other jobs (COAX_CHECK_SECONDS sets the limit)";
+    capacity_use("native check wall time", "E0400", used_ms, limit_ms, d);
+  }
+  if (g_timings.on()) { g_timings.detail["native.checks"] += (double)g_native.passed; g_timings.detail["native.eligible"] += (double)g_native.eligible; }
+}
+static bool native_timed_out(const File *file, size_t i) { return g_native.file == file && i < g_native.results.size() && g_native.results[i].state == NativeResult::timed_out; }
+static bool native_passed(const File *file, size_t i) { return g_native.file == file && i < g_native.results.size() && g_native.results[i].state == NativeResult::passed; }
+static void native_compare(const File *file, size_t i, const CheckDecl *c, const CheckOutcome &r) {
+  if (native_mode() != NativeMode::compare || g_native.file != file || i >= g_native.results.size()) return;
+  const NativeResult &nr = g_native.results[i];
+  bool same_cov = true;
+  if (nr.state == NativeResult::passed && r.passed) {
+    std::set<const ProcDecl *> ne(nr.executed.begin(), nr.executed.end()), ee(r.executed.begin(), r.executed.end());
+    std::set<const ProcDecl *> nc(nr.committed.begin(), nr.committed.end()), ec(r.committed.begin(), r.committed.end());
+    same_cov = ne == ee && nc == ec;
+  }
+  const std::string verdict = vr_str(VRR_native_compare_verdict((uint8_t)nr.state, r.passed, vr_cstr(r.code), same_cov));
+  const std::string ns = native_state_str(nr.state);
+  if (verdict == "disagree")
+    fprintf(stderr, "coax: native check disagrees: %s %s: native %s%s%s, evaluator %s%s\n", c->forall ? "#forall" : "#test",
+            to_std(c->name).c_str(), ns.c_str(), nr.what.empty() ? "" : " ", nr.what.c_str(), r.passed ? "passed" : "failed ", r.passed ? "" : r.code.c_str());
+  const char *report = getenv("COAX_NATIVE_CHECKS_REPORT");
+  if (!report || !*report) return;
+  const std::string row = "{\"file\":" + json_string(tree_path(file->src->units[0]->canonical)) + ",\"check\":" + json_string(to_std(c->name)) +
+                          ",\"verdict\":\"" + verdict + "\",\"native\":\"" + ns + "\",\"native_what\":" + json_string(nr.what) +
+                          ",\"evaluator\":" + (r.passed ? "\"passed\"" : json_string("failed " + r.code)) + ",\"native_seconds\":" + std::to_string(nr.seconds) + "}\n";
+  const int fd = open(report, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd >= 0) { if (write(fd, row.data(), row.size()) < 0) {} close(fd); }
+}
+static void print_step_profile(const File *file, const CheckOutcome &r) {
+  static constexpr size_t PROFILE_ROWS = 8;
+  const uint64_t all = r.steps ? r.steps : 1;
+  printf("     %12s %6s %12s %9s  procedure\n", "own steps", "share", "with calls", "calls");
+  for (size_t i = 0; i < r.profile.size() && i < PROFILE_ROWS; i++) {
+    const StepProfileRow &row = r.profile[i];
+    std::string where = "(the check's own body)";
+    if (row.proc) {
+      SourcePoint at = source_point(file->src, row.proc->loc);
+      where = to_std(row.proc->name) + "  " + at.path + ":" + std::to_string(at.loc.line);
+    }
+    printf("     %12llu %5.1f%% %12llu %9llu  %s\n", (unsigned long long)row.own, 100.0 * (double)row.own / (double)all,
+           (unsigned long long)row.total, (unsigned long long)row.calls, where.c_str());
+  }
+  if (r.profile.size() > PROFILE_ROWS) printf("     ... %zu more procedures\n", r.profile.size() - PROFILE_ROWS);
+  fflush(stdout);
+}
+
+static bool run_all_checks(File *file, uint64_t max_steps, bool verbose, std::vector<uint64_t> *steps = nullptr, int32_t *failures = nullptr,
+                           std::vector<std::vector<const ProcDecl *>> *paths = nullptr, bool *unstable = nullptr,
+                           const std::string *only = nullptr, int32_t *ran = nullptr, bool profile = false,
+                           const std::vector<PassedCheck> *passed = nullptr, const std::vector<uint64_t> *budgets = nullptr,
+                           std::vector<std::string> *cannot = nullptr, const std::vector<std::string> *cache_keys = nullptr,
+                           bool native_shrunk = false) {
+  bool ok = true, left_out = false;
+  if (cannot) cannot->assign((size_t)file->checks.count, "");
+  std::vector<const ProcDecl *> executed, committed;
+  const auto run_slots0 = file->ct_memory->slots, run_cont0 = file->ct_memory->containers, run_str0 = file->ct_memory->string_bytes;
+  const size_t run_frozen0 = file->frozen_values.size();
+  const int64_t run_pend0 = defaults_pending(file);
+  if (failures) *failures = 0;
+  if (ran) *ran = 0;
+  int32_t index = -1;
+  for (CheckDecl *c : file->checks) {
+    ++index;
+    if (only && to_std(c->name).find(*only) == std::string::npos) {
+      evidence_claim({c->forall ? "#forall" : "#test", to_std(c->name), "", "excluded by --only", "", EV_check(false, false, false), 0, 0, c->loc});
+      continue;
+    }
+    if (ran) ++*ran;
+    const auto slots = file->ct_memory->slots, containers = file->ct_memory->containers, strings = file->ct_memory->string_bytes;
+    const auto psl0 = file->ct_memory->peak_slots, pco0 = file->ct_memory->peak_containers, pst0 = file->ct_memory->string_peak_bytes;
+    const bool measure_peaks = file->ct_memory->at_peak_slots == 0 && !capacity_near(psl0, file->ct_memory->slot_limit);
+    const size_t frozen0 = file->frozen_values.size();
+    const int64_t pend0 = defaults_pending(file);
+    const auto began = std::chrono::steady_clock::now();
+    const PassedCheck *child = passed && (size_t)index < passed->size() && (*passed)[(size_t)index].passed ? &(*passed)[(size_t)index] : nullptr;
+    if (child && child->reused && (slots != run_slots0 || containers != run_cont0 || strings != run_str0 || file->frozen_values.size() != run_frozen0 || pend0 != run_pend0))
+      child = nullptr;
+    CheckOutcome r;
+    bool escalated_native = false;
+    uint64_t d_slots = 0, d_cont = 0, d_str = 0;
+    if (child) {
+      r.passed = true; r.steps = child->steps; r.cases = child->cases; r.budget = child->budget;
+      r.executed = child->executed; r.committed = child->committed; r.near = child->near;
+    } else {
+      if (measure_peaks) { file->ct_memory->peak_slots = slots; file->ct_memory->peak_containers = containers; file->ct_memory->string_peak_bytes = strings; }
+      r = run_check(file, c, budgets ? (*budgets)[(size_t)index] : c->steps ? c->steps : max_steps, profile);
+      if (measure_peaks) {
+        d_slots = file->ct_memory->peak_slots > slots ? file->ct_memory->peak_slots - slots : 0;
+        d_cont = file->ct_memory->peak_containers > containers ? file->ct_memory->peak_containers - containers : 0;
+        d_str = file->ct_memory->string_peak_bytes > strings ? file->ct_memory->string_peak_bytes - strings : 0;
+        file->ct_memory->peak_slots = std::max(psl0, file->ct_memory->peak_slots);
+        file->ct_memory->peak_containers = std::max(pco0, file->ct_memory->peak_containers);
+        file->ct_memory->string_peak_bytes = std::max(pst0, file->ct_memory->string_peak_bytes);
+      }
+      if (!r.passed && native_shrunk && native_mode() == NativeMode::on && !profile && g_evidence.path.empty()) {
+        std::vector<bool> one_want((size_t)file->checks.count, false);
+        one_want[(size_t)index] = true;
+        native_run(file, one_want, max_steps, true);
+        if (native_passed(file, (size_t)index)) {
+          const NativeResult &nr = g_native.results[(size_t)index];
+          r = CheckOutcome{}; r.passed = true; r.cases = nr.cases; escalated_native = true;
+          const std::set<const ProcDecl *> proc_set(file->procs.begin(), file->procs.end());
+          for (const ProcDecl *p : nr.executed) if (proc_set.count(p)) r.executed.push_back(p);
+          for (const ProcDecl *p : nr.committed) if (proc_set.count(p)) r.committed.push_back(p);
+        }
+      }
+    }
+    native_compare(file, (size_t)index, c, r);
+    const double seconds = child ? child->seconds : seconds_since(began);
+    const int64_t ms = (int64_t)(seconds * 1000);
+    if (g_timings.on())
+      g_timings.checks.push_back({c->forall ? "#forall" : "#test", to_std(c->name), g_timings.check_phase, seconds, r.steps, r.cases, r.passed, child && child->reused});
+    if (paths) paths->push_back(r.executed);
+    bool steps_near = false;
+    for (auto &[resource, use] : r.near) { capacity_use(resource.c_str(), "E0400", use.used, use.limit, use.detail); steps_near = steps_near || resource == "compile-time steps"; }
+    if (!steps_near && r.budget && r.passed) {
+      CapacityDetail d;
+      if (child && capacity_near(r.steps, r.budget)) {
+        d.src = file->src; d.unit = "steps";
+        const std::string kind = c->forall ? "#forall" : "#test", name = to_std(c->name);
+        d.consumers.push_back({kind + " '" + name + "'", c->loc, true, r.steps, "", "", ""});
+        d.fix = "run coax test --only '" + name + "' for what inside the check uses the most; then do less work in it, split it, or give it a larger #steps N";
+      }
+      capacity_use("compile-time steps", "E0400", r.steps, r.budget, d);
+    }
+    if (unstable && MS_storage_changed(slots, containers, file->ct_memory->slots, file->ct_memory->containers)) *unstable = true;
+    if (steps) steps->push_back(r.steps);
+    executed.insert(executed.end(), r.executed.begin(), r.executed.end());
+    committed.insert(committed.end(), r.committed.begin(), r.committed.end());
+    const char *kind = c->forall ? "#forall" : "#test";
+    const std::string name = to_std(c->name);
+    evidence_claim({kind, name, r.passed ? "" : r.code, r.passed ? "" : r.message, r.counterexample,
+                    EV_check(true, r.passed, !r.passed && r.code == "E0400"), r.cases, r.steps, r.passed ? c->loc : r.loc});
+    if (!r.passed && cannot && MS_evaluator_cannot(false, native_passed(file, (size_t)index))) {
+      std::string why = r.message.substr(0, r.message.find('\n'));
+      if (why.size() > 160) why = why.substr(0, 157) + "...";
+      if (r.over_budget) why = "out of steps: " + std::to_string(r.steps) + " used, its budget is " + std::to_string(r.budget);
+      const auto point = source_point(file->src, r.loc);
+      (*cannot)[(size_t)index] = r.code + " " + why + " at " + point.path + ":" + std::to_string(point.loc.line) + ":" + std::to_string(point.loc.col);
+      left_out = true;
+      continue;
+    }
+    const bool n_to = native_timed_out(file, (size_t)index);
+    char lim_s[32] = "";
+    if (n_to) snprintf(lim_s, sizeof lim_s, "%g", g_native.limit);
+    if (verbose) {
+      std::vector<uint8_t> lbuf(name.size() + 256);
+      const coax_string ln = VRR_format_test_check_line(r.passed, c->forall, vr_cstr(name), r.cases, r.steps, r.budget, ms,
+                                                        (child && child->native) || escalated_native, r.over_budget, n_to,
+                                                        {lim_s, (int64_t)strlen(lim_s)}, {lbuf.data(), (int64_t)lbuf.size()});
+      fwrite(ln.data, 1, (size_t)ln.count, stdout);
+      fflush(stdout);
+      if (profile) print_step_profile(file, r);
+    }
+    if (r.passed) {
+      if (!child && cache_keys && (size_t)index < cache_keys->size() && !(*cache_keys)[(size_t)index].empty() && !profile && g_evidence.path.empty()) {
+        if (escalated_native) {
+          if ((size_t)index >= g_native.near_wall.size() || !g_native.near_wall[(size_t)index])
+            cutoff_save_check_verdict(file, (*cache_keys)[(size_t)index], r.cases, 0, 0, true, 0, 0, 0, r.executed, r.committed);
+        } else if (measure_peaks && file->ct_memory->slots == slots && file->ct_memory->containers == containers &&
+                   file->ct_memory->string_bytes == strings && file->frozen_values.size() == frozen0 &&
+                   defaults_pending(file) == pend0 && r.near.empty()) {
+          const std::set<const ProcDecl *> proc_set(file->procs.begin(), file->procs.end());
+          std::vector<const ProcDecl *> clean_exec, clean_com;
+          for (const ProcDecl *p : r.executed) if (proc_set.count(p)) clean_exec.push_back(p);
+          for (const ProcDecl *p : r.committed) if (proc_set.count(p)) clean_com.push_back(p);
+          cutoff_save_check_verdict(file, (*cache_keys)[(size_t)index], r.cases, r.steps, r.budget, false, d_slots, d_cont, d_str, clean_exec, clean_com);
+        }
+      }
+      continue;
+    }
+    ok = false;
+    if (failures) ++*failures;
+    std::string message = r.message;
+    if (r.over_budget)
+      message = "compile-time evaluation exceeded " + std::to_string(r.budget) + " steps, the check's budget (" +
+                (c->steps ? "its own #steps" : "the file's: coax test --steps N, or #steps N on the check for its own") + ")";
+    diagnostic_note(file->src, c->loc, true, "in " + std::string(kind) + " " + name);
+    std::string init_line;
+    if (r.has_seed_info) {
+      init_line = "seed = " + std::to_string(r.fail_seed) + ", case = " + std::to_string(r.fail_case_index);
+      if (!r.initial_counterexample.empty()) init_line += ": " + r.initial_counterexample;
+    } else if (!r.initial_counterexample.empty()) init_line = r.initial_counterexample;
+    if (!init_line.empty()) diagnostic_note(file->src, c->loc, false, "initial counterexample: " + init_line);
+    if (!r.counterexample.empty()) diagnostic_note(file->src, c->loc, false, "counterexample: " + r.counterexample);
+    if (!r.reproducer.empty()) diagnostic_note(file->src, c->loc, false, "reproduce with:\n" + r.reproducer);
+    if (n_to)
+      diagnostic_note(file->src, c->loc, false, "its native run stopped at the " + std::string(lim_s) +
+                      " s wall-time limit (COAX_CHECK_SECONDS), so the evaluator ran it: this failure is the evaluator's, and the check may pass as native code on an idle host");
+    if (g_json_errors && !g_diagnostics_json) {
+      message += " [" + std::string(kind) + " " + name + "]";
+      if (!r.counterexample.empty()) message += "; counterexample: " + r.counterexample;
+    }
+    if (r.capacity) capacity_refusal(*r.capacity);
+    error_at(file->src, r.loc, r.code.c_str(), message, g_json_errors ? r.reproducer : "");
+    if (!g_json_errors) {
+      fprintf(stderr, "  note: in %s %s\n", kind, name.c_str());
+      if (!init_line.empty()) fprintf(stderr, "  initial counterexample: %s\n", init_line.c_str());
+      if (!r.counterexample.empty()) fprintf(stderr, "  counterexample: %s\n", r.counterexample.c_str());
+      if (!r.reproducer.empty()) fprintf(stderr, "  reproduce with:\n%s\n", r.reproducer.c_str());
+      if (n_to)
+        fprintf(stderr, "  note: its native run stopped at the %s s wall-time limit (COAX_CHECK_SECONDS), so the evaluator ran it: this failure is the evaluator's, and the check may pass as native code on an idle host\n", lim_s);
+    }
+  }
+  if (const auto &m = file->ct_memory) {
+    CapacityDetail holders;
+    if (capacity_near(m->peak_slots, m->slot_limit) && m->at_peak_slots == m->peak_slots) holders = check_slot_holders(file, m->at_peak);
+    capacity_use("compile-time value slots", "E0400", m->peak_slots, m->slot_limit, holders);
+  }
+  if (file->authority) {
+    const auto nodes = file_ag_nodes(file);
+    const std::unordered_set<const ProcDecl *> exec_set(executed.begin(), executed.end()), comm_set(committed.begin(), committed.end());
+    std::vector<int64_t> pids; std::vector<uint8_t> pexec, pcomm;
+    for (const ProcDecl *p : file->procs) { pids.push_back(p->ck_id); pexec.push_back(exec_set.count(p) != 0); pcomm.push_back(comm_set.count(p) != 0); }
+    for (size_t dc = std::max<size_t>(pids.size() + 4, 16), bc = 8192;; dc *= 2, bc *= 2) {
+      zvec<coax_t_AG_Diag> diags(dc); zvec<uint8_t> tbuf(bc);
+      const auto cov = VRR_admit_authority_coverage(nodes, {pids.data(), (int64_t)pids.size()}, {(const bool *)pexec.data(), (int64_t)pexec.size()},
+                                                    {(const bool *)pcomm.data(), (int64_t)pcomm.size()}, ok, only != nullptr, left_out,
+                                                    {diags.data(), (int64_t)dc}, {tbuf.data(), (int64_t)bc});
+      if (cov.capacity_exceeded) continue;
+      for (int64_t i = 0; i < cov.diag_count; i++) {
+        const auto &d = diags[(size_t)i];
+        error_at(file->src, {(int32_t)d.loc.line, (int32_t)d.loc.column, (int32_t)d.loc.offset},
+                 vr_str(d.code).c_str(), vr_str(d.message), vr_str(d.fix));
+      }
+      ok = cov.ok;
+      evidence_claim({"#authority", "execution coverage", cov.exec_outcome == 1 ? "E0380" : "", vr_str(cov.exec_msg), "", cov.exec_outcome, 0, 0, Loc{}});
+      evidence_claim({"#authority", "commit-path coverage", cov.comm_outcome == 1 ? "E0948" : "", vr_str(cov.comm_msg), "", cov.comm_outcome, 0, 0, Loc{}});
+      break;
+    }
+  }
+  return ok;
+}
+static int test_command(File *file, uint64_t max_steps, const char *only, bool list, bool profile = false) {
+  if (!file->checks.count) {
+    fprintf(stderr, "coax: %s has no #test or #forall to run\n", file->src->path.c_str());
+    return 1;
+  }
+  const std::string filter = only ? only : "";
+  if (list) {
+    for (CheckDecl *c : file->checks) {
+      std::string name = to_std(c->name);
+      if (!only || name.find(filter) != std::string::npos) printf("%s %s\n", c->forall ? "#forall" : "#test", name.c_str());
+    }
+    return 0;
+  }
+  int32_t failed = 0, ran = 0;
+  const size_t n_checks = (size_t)file->checks.count;
+  std::vector<bool> selected(n_checks, false);
+  size_t total_selected = 0;
+  for (size_t i = 0; i < n_checks; i++) {
+    selected[i] = !only || to_std(file->checks[(int32_t)i]->name).find(filter) != std::string::npos;
+    if (selected[i]) total_selected++;
+  }
+  std::vector<PassedCheck> prefilled;
+  std::vector<std::string> cache_keys;
+  if (!profile && g_evidence.path.empty() && !check_cache_disabled() && native_mode() != NativeMode::compare && total_selected > 0)
+    cutoff_prefill_checks(file, max_steps, selected, &prefilled, &cache_keys);
+  std::vector<bool> want(n_checks, false);
+  size_t want_count = 0;
+  for (size_t i = 0; i < n_checks; i++) {
+    want[i] = selected[i] && (prefilled.empty() || !prefilled[i].passed);
+    if (want[i]) want_count++;
+  }
+  g_check_reuse.ran += want_count;
+  const bool native_shrunk = native_mode() == NativeMode::on && native_least() > 0 && total_selected >= native_least() && want_count > 0 && want_count < native_least();
+  if (g_opt_notes && total_selected > 0) emit_native_check_notes(file, selected, max_steps, false);
+  if (native_mode() != NativeMode::off && g_evidence.path.empty() && !profile && (want_count > 0 || native_mode() == NativeMode::compare)) {
+    native_run(file, want, max_steps);
+    if (g_opt_notes) {
+      for (size_t i = 0; i < n_checks; i++) {
+        if (!want[i] || i >= g_native.results.size() || g_native.results[i].state != NativeResult::refused) continue;
+        CheckDecl *c = file->checks[(int32_t)i];
+        const std::string cname = to_std(c->name);
+        emit_opt_note(file->src, c->loc, "N0101", "native-checks", cname, "check '" + cname + "' falls back to evaluator: native binary refused (" + g_native.results[i].what + ")");
+      }
+    }
+    if (native_mode() == NativeMode::on) {
+      if (prefilled.size() != n_checks) prefilled.assign(n_checks, PassedCheck{});
+      std::set<const ProcDecl *> procedures(file->procs.begin(), file->procs.end());
+      for (size_t i = 0; i < n_checks; i++) {
+        if (!want[i] || !native_passed(file, i)) continue;
+        const NativeResult &nr = g_native.results[i];
+        prefilled[i].passed = prefilled[i].native = true; prefilled[i].cases = nr.cases; prefilled[i].seconds = nr.seconds;
+        for (const ProcDecl *p : nr.executed) if (procedures.count(p)) prefilled[i].executed.push_back(p);
+        for (const ProcDecl *p : nr.committed) if (procedures.count(p)) prefilled[i].committed.push_back(p);
+        if (i < cache_keys.size() && !cache_keys[i].empty() && (i >= g_native.near_wall.size() || !g_native.near_wall[i]))
+          cutoff_save_check_verdict(file, cache_keys[i], nr.cases, 0, 0, true, 0, 0, 0, prefilled[i].executed, prefilled[i].committed);
+      }
+    }
+    if (!g_native.why.empty() && !g_native.said) fprintf(stderr, "coax: native checks: %s; the evaluator runs every check\n", g_native.why.c_str());
+  }
+  const bool ok = run_all_checks(file, max_steps, true, nullptr, &failed, nullptr, nullptr, only ? &filter : nullptr, &ran, profile,
+                                 prefilled.empty() ? nullptr : &prefilled, nullptr, nullptr, cache_keys.empty() ? nullptr : &cache_keys, native_shrunk);
+  if (only && !ran) {
+    fprintf(stderr, "coax: no check in %s has '%s' in its name (coax test --list names them)\n", file->src->path.c_str(), only);
+    return 1;
+  }
+  std::vector<uint8_t> sbuf(filter.size() + 256);
+  const coax_string sum = VRR_format_test_summary(only != nullptr, vr_cstr(filter), ran, file->checks.count, failed, file->authority, ok, {sbuf.data(), (int64_t)sbuf.size()});
+  fwrite(sum.data, 1, (size_t)sum.count, stdout);
+  fflush(stdout);
+  return ok ? 0 : 1;
+}
+
+struct Mutant {
+  Loc loc;
+  std::string what;
+  std::function<void()> apply, undo;
+  const ProcDecl *owner = nullptr;
+  bool spatial = false;
+  Tok from = Tok::eof, to = Tok::eof;
+  const Expr *site_expr = nullptr;
+  const Stmt *site_stmt = nullptr;
+  uint8_t site = 0;
+};
+
+static Mutant vr_bind_mutant(Arena *arena, const File *file, const coax_t_VRM_Mutant &vm) {
+  Mutant mu;
+  mu.loc = {(int32_t)vm.loc.line, (int32_t)vm.loc.column, (int32_t)vm.loc.offset};
+  mu.what = vr_str(vm.what);
+  mu.owner = vm.owner_proc ? (const ProcDecl *)file_ag_object(file, vm.owner_proc) : nullptr;
+  mu.spatial = vm.spatial;
+  mu.site = vm.site;
+  void *obj = file_ag_object(file, vm.node_id);
+  if (vm.action == 1) {
+    auto *e = (Expr *)obj; ProcDecl *fp = e->proc, *tp = e->mutation_proc;
+    mu.from = (Tok)vm.from_val; mu.to = (Tok)vm.to_val; mu.site_expr = e;
+    mu.apply = [e, tp] { e->proc = tp; }; mu.undo = [e, fp] { e->proc = fp; };
+  } else if (vm.action == 2) {
+    auto *e = (Expr *)obj; Tok fo = (Tok)vm.from_val, to_op = (Tok)vm.to_val;
+    mu.site_expr = e; mu.apply = [e, to_op] { e->op = to_op; }; mu.undo = [e, fo] { e->op = fo; };
+  } else if (vm.action == 3) {
+    auto *e = (Expr *)obj; uint64_t fv = vm.from_val, tv = vm.to_val;
+    mu.site_expr = e; mu.apply = [e, tv] { e->int_value = tv; }; mu.undo = [e, fv] { e->int_value = fv; };
+  } else if (vm.action == 4) {
+    auto *s = (Stmt *)obj; Expr *cond = s->expr, *neg = make<Expr>(arena);
+    neg->kind = ExprKind::unary; neg->op = Tok::bang; neg->loc = cond->loc; neg->type = &T_BOOL; neg->lhs = cond;
+    mu.site_stmt = s; mu.apply = [s, neg] { s->expr = neg; }; mu.undo = [s, cond] { s->expr = cond; };
+  } else if (vm.action == 5) {
+    auto *s = (Stmt *)obj; StmtKind k = s->kind;
+    mu.site_stmt = s; mu.apply = [s] { s->kind = StmtKind::block; }; mu.undo = [s, k] { s->kind = k; };
+  } else if (vm.action == 6) {
+    auto *s = (Stmt *)obj; Tok fo = (Tok)vm.from_val, to_op = (Tok)vm.to_val;
+    mu.site_stmt = s; mu.apply = [s, to_op] { s->op = to_op; }; mu.undo = [s, fo] { s->op = fo; };
+  }
+  return mu;
+}
+
+struct Mutator {
+  Arena *arena = nullptr;
+  std::vector<Mutant> mutants{};
+  std::vector<const ProcDecl *> reached{};
+  size_t spatial_eligible = 0, spatial_no_alternative = 0, spatial_unsupported = 0;
+  bool invalid_spatial = false;
+  const File *file_ = nullptr;
+  std::vector<coax_t_AG_Node> synced_{};
+  std::vector<uint8_t> rproc_{}, rtype_{};
+
+  void ensure() {
+    if (file_) return;
+    file_ = ag_active_file();
+    synced_ = vr_sync_nodes(file_);
+    rproc_.assign(synced_.size() + 1, 0);
+    rtype_.assign((size_t)file_ag_type_count(file_) + 1, 0);
+  }
+  void calls(const Stmt *s) {
+    if (!s) return;
+    ensure();
+    VRM_reach_stmt({synced_.data(), (int64_t)synced_.size()}, file_ag_types(file_), s->ck_id,
+                   {(bool *)rproc_.data(), (int64_t)rproc_.size()}, {(bool *)rtype_.data(), (int64_t)rtype_.size()});
+    for (size_t id = 1; id < synced_.size(); id++) {
+      if (!rproc_[id] || synced_[id].kind != 64u) continue;
+      const auto *p = (const ProcDecl *)file_ag_object(file_, (int64_t)id);
+      if (p && std::find(reached.begin(), reached.end(), p) == reached.end()) reached.push_back(p);
+    }
+  }
+  void stmt(Stmt *s) {
+    if (!s) return;
+    ensure();
+    for (size_t mc = 64, bc = 4096;; mc *= 2, bc *= 2) {
+      zvec<coax_t_VRM_Mutant> vmuts(mc); zvec<uint8_t> bytes(bc);
+      coax_t_VRM_ScanState st{}; coax_t_VRP_TextBuf tb{{bytes.data(), (int64_t)bc}, 0, false};
+      if (!VRM_scan_proc_body({&st, 1}, {synced_.data(), (int64_t)synced_.size()}, file_ag_types(file_), 0, s->ck_id, {vmuts.data(), (int64_t)mc}, {&tb, 1})) continue;
+      spatial_eligible += (size_t)st.spatial_eligible;
+      spatial_no_alternative += (size_t)st.spatial_no_alternative;
+      spatial_unsupported += (size_t)st.spatial_unsupported;
+      invalid_spatial = invalid_spatial || st.invalid_spatial;
+      for (int64_t i = 0; i < st.mutant_count; i++) mutants.push_back(vr_bind_mutant(arena, file_, vmuts[(size_t)i]));
+      break;
+    }
+  }
+};
+
+struct MutationOptions {
+  bool reference = false, stats = false, trace = false, root_only = false;
+  uint64_t jobs = 0, shard = 0, shards = 0;
+  std::vector<std::string> merge, units;
+  std::string killers, changed;
+  bool source_order = false, native = false;
+};
+struct MutantResult {
+  int32_t killer = -1, done = 0;
+  uint64_t invocations = 0, skipped = 0;
+  uint32_t stop = 0;
+};
+static void publish_result(MutantResult *slot, const MutantResult &r) {
+  slot->killer = r.killer; slot->invocations = r.invocations; slot->skipped = r.skipped; slot->stop = r.stop;
+  __atomic_store_n(&slot->done, 1, __ATOMIC_RELEASE);
+}
+struct MutationRun {
+  File *file;
+  const std::vector<Mutant> *mutants;
+  const std::vector<uint64_t> *base;
+  const std::vector<std::vector<const ProcDecl *>> *paths;
+  bool selective;
+  const std::vector<int64_t> *hints;
+  const std::vector<int64_t> *likely8, *likely_counts, *cheap;
+  const std::vector<size_t> *owned;
+  const MutantResult *slots;
+  const std::vector<uint8_t> *cannot = nullptr;
+};
+static bool evaluates(const MutationRun &run, int32_t c) { return !run.cannot || !(*run.cannot)[(size_t)c]; }
+static bool mutant_check_fails(File *file, CheckDecl *check, uint64_t budget, MutantResult *r) {
+  const CheckOutcome outcome = run_check(file, check, budget);
+  if (outcome.passed) return false;
+  r->stop = VRM_stop_is_eval_limit(vr_cstr(outcome.code)) ? 2 : 1;
+  return true;
+}
+static std::vector<int32_t> likely_order(const MutationRun &run, size_t index, size_t position) {
+  const Mutant &mu = (*run.mutants)[index];
+  const int64_t cc = run.file->checks.count, owner_id = mu.owner ? mu.owner->ck_id : 0;
+  const int64_t hint = run.hints ? (*run.hints)[index] : -1;
+  const coax_rv_s64 lk = run.likely8 ? coax_rv_s64{&(*run.likely8)[index * 8], (*run.likely_counts)[index]} : coax_rv_s64{nullptr, 0};
+  std::vector<coax_t_VRM_Slot> snap; std::vector<int64_t> own_ids;
+  if (run.slots && position > 0) {
+    snap.resize(position); own_ids.resize(position);
+    for (size_t p = 0; p < position; p++) {
+      const int32_t d = __atomic_load_n(&run.slots[p].done, __ATOMIC_ACQUIRE);
+      if (d) snap[p] = {run.slots[p].killer, run.slots[p].invocations, run.slots[p].skipped, run.slots[p].stop, 1};
+      const ProcDecl *op = (*run.mutants)[(*run.owned)[p]].owner;
+      own_ids[p] = op ? op->ck_id : 0;
+    }
+  }
+  std::vector<uint8_t> enters((size_t)cc, 0), seen((size_t)cc, 0);
+  for (int64_t c = 0; c < cc; c++) {
+    const auto &pth = (*run.paths)[(size_t)c];
+    enters[(size_t)c] = !mu.owner || std::find(pth.begin(), pth.end(), mu.owner) != pth.end();
+  }
+  std::vector<int64_t> freq((size_t)cc), later((size_t)cc), ord((size_t)cc);
+  const int64_t n = VRM_likely_order(cc, owner_id, hint, lk, run.slots != nullptr, (int64_t)position,
+      {own_ids.data(), (int64_t)own_ids.size()}, {snap.data(), (int64_t)snap.size()},
+      {run.cheap->data(), (int64_t)run.cheap->size()}, {(const bool *)enters.data(), cc},
+      {(bool *)seen.data(), cc}, {freq.data(), cc}, {later.data(), cc}, {ord.data(), cc});
+  std::vector<int32_t> out((size_t)std::max<int64_t>(0, n));
+  for (int64_t i = 0; i < n; i++) out[(size_t)i] = (int32_t)ord[(size_t)i];
+  return out;
+}
+static MutantResult evaluate_mutant(const MutationRun &run, size_t index, size_t position) {
+  const Mutant &mu = (*run.mutants)[index];
+  File *file = run.file;
+  MutantResult r;
+  mu.apply();
+  bool killed = false;
+  if (run.cheap) {
+    for (int32_t i : likely_order(run, index, position)) {
+      const auto &path = (*run.paths)[(size_t)i];
+      const bool entered = !mu.owner || std::find(path.begin(), path.end(), mu.owner) != path.end();
+      if (!MS_scheduled(run.selective, entered, evaluates(run, i))) { ++r.skipped; continue; }
+      ++r.invocations;
+      if (mutant_check_fails(file, file->checks[i], MS_mutant_budget((*run.base)[(size_t)i], file->checks[i]->steps), &r)) { r.killer = i; break; }
+    }
+    mu.undo(); r.done = 1; return r;
+  }
+  int64_t hint = run.hints ? (*run.hints)[index] : -1;
+  if (hint >= 0 && hint < file->checks.count) {
+    const auto &path = (*run.paths)[(size_t)hint];
+    const bool entered = !mu.owner || std::find(path.begin(), path.end(), mu.owner) != path.end();
+    if (MS_scheduled(run.selective, entered, evaluates(run, (int32_t)hint))) {
+      ++r.invocations;
+      killed = mutant_check_fails(file, file->checks[(int32_t)hint], MS_mutant_budget((*run.base)[(size_t)hint], file->checks[(int32_t)hint]->steps), &r);
+      if (killed) r.killer = (int32_t)hint;
+    } else hint = -1;
+  } else hint = -1;
+  for (int32_t i = 0; i < file->checks.count && !killed; i++) {
+    if (i == hint) continue;
+    const auto &path = (*run.paths)[(size_t)i];
+    const bool entered = !mu.owner || std::find(path.begin(), path.end(), mu.owner) != path.end();
+    if (!MS_scheduled(run.selective, entered, evaluates(run, i))) { ++r.skipped; continue; }
+    ++r.invocations;
+    killed = mutant_check_fails(file, file->checks[i], MS_mutant_budget((*run.base)[(size_t)i], file->checks[i]->steps), &r);
+    if (killed) r.killer = i;
+  }
+  mu.undo(); r.done = 1; return r;
+}
+
+static uint64_t check_jobs() { return job_cap("COAX_CHECK_JOBS", available_cores()); }
+
+struct ReuseIndex {
+  enum : uint8_t { NONE = 0, SIG = 1, EXEC = 2, FULL = 3 };
+  struct LineSum { uint64_t lane[4] = {}; void add(const LineSum &o) { for (int i = 0; i < 4; i++) lane[i] += o.lane[i]; } };
+  struct Item {
+    int32_t first = 0, last = -1, sig_last = -1, unit = -1;
+    std::string name, id, full, sig;
+    bool named = false, proc = false, check = false, run = false, sig_run = false;
+    std::vector<int32_t> uses, sig_uses;
+    LineSum line[3];
+    uint8_t lines = 0;
+  };
+  const Source *src = nullptr;
+  const std::vector<Token> *tokens = nullptr;
+  std::vector<Item> items;
+  std::vector<coax_t_VRR_ReuseItem> vrr_items;
+  std::vector<int64_t> uses_starts, uses_counts, uses_flat, sig_starts, sig_counts, sig_flat;
+  std::string global, why;
+  std::map<const ProcDecl *, std::string> proc_id;
+  std::map<std::string, const ProcDecl *> proc_by_id;
+  std::map<const ProcDecl *, int32_t> proc_item;
+  std::map<const CheckDecl *, int32_t> check_item;
+
+  static void put(std::string &out, const Token &t) {
+    out += (char)t.kind;
+    auto str = [&](Str s) { uint32_t n = (uint32_t)s.count; out.append((const char *)&n, sizeof n); out.append(s.data, (size_t)s.count); };
+    str(t.text);
+    if (t.kind == Tok::int_lit || t.kind == Tok::float_lit || t.kind == Tok::string_lit) {
+      out.append((const char *)&t.int_value, sizeof t.int_value);
+      out.append((const char *)&t.float_value, sizeof t.float_value);
+      out += (char)t.float_bits;
+      str(t.string_value);
+    }
+  }
+  std::string digest(int32_t first, int32_t last) const {
+    std::string bytes;
+    for (int32_t k = first; k <= last; k++) put(bytes, (*tokens)[(size_t)k]);
+    return debug_source_hash(bytes);
+  }
+  const std::string &full_digest(int32_t k) { Item &it = items[(size_t)k]; if (it.full.empty()) it.full = digest(it.first, it.last); return it.full; }
+  const std::string &sig_digest(int32_t k) { Item &it = items[(size_t)k]; if (it.sig.empty()) it.sig = digest(it.first, it.sig_last); return it.sig; }
+  int32_t item_at(int32_t offset) const {
+    size_t lo = 0, hi = items.size();
+    while (lo < hi) { size_t mid = (lo + hi) / 2; if ((*tokens)[(size_t)items[mid].first].loc.offset <= offset) lo = mid + 1; else hi = mid; }
+    if (lo == 0) return -1;
+    const Item &it = items[lo - 1];
+    return offset <= (*tokens)[(size_t)it.last].loc.offset ? (int32_t)(lo - 1) : -1;
+  }
+
+  bool build(const File *file) {
+    const std::vector<Token> &tk = *tokens;
+    std::vector<std::pair<int32_t, int32_t>> starts;
+    for (size_t u = 0; u < src->units.size(); u++) starts.push_back({src->units[u]->begin, (int32_t)u});
+    std::sort(starts.begin(), starts.end());
+    auto unit_of = [&](int32_t offset) -> int32_t {
+      auto at = std::upper_bound(starts.begin(), starts.end(), std::make_pair(offset, INT32_MAX));
+      if (at == starts.begin()) return -1;
+      const int32_t u = (at - 1)->second;
+      return offset < src->units[(size_t)u]->end ? u : -1;
+    };
+    const size_t tn = tk.size();
+    std::vector<uint8_t> t_kinds(tn), t_flags(tn);
+    std::vector<int64_t> t_offs(tn), t_units(tn);
+    for (size_t i = 0; i < tn; i++) {
+      t_kinds[i] = (uint8_t)tk[i].kind;
+      t_offs[i] = tk[i].loc.offset;
+      t_units[i] = unit_of(tk[i].loc.offset);
+      t_flags[i] = ((tk[i].kind == Tok::directive && (str_eq(tk[i].text, "test") || str_eq(tk[i].text, "forall"))) ? 1u : 0u) |
+                   ((tk[i].kind == Tok::directive && str_eq(tk[i].text, "run")) ? 2u : 0u);
+    }
+    std::vector<coax_t_VRR_ReuseItem> split_out(tn + 1);
+    const auto sr = VRR_split_reuse_items({t_kinds.data(), (int64_t)tn}, {t_offs.data(), (int64_t)tn}, {t_units.data(), (int64_t)tn},
+                                          {t_flags.data(), (int64_t)tn}, {split_out.data(), (int64_t)split_out.size()});
+    if (!sr.ok) { why = vr_str(sr.why); return false; }
+    items.resize((size_t)sr.count);
+    for (int64_t k = 0; k < sr.count; k++) {
+      const auto &si = split_out[(size_t)k];
+      Item &it = items[(size_t)k];
+      it.first = (int32_t)si.first; it.last = (int32_t)si.last; it.unit = (int32_t)si.unit;
+      it.named = si.named; it.check = si.check; it.run = si.has_run;
+      if (it.named) it.name = to_std(tk[(size_t)it.first].text);
+    }
+    std::vector<const void *> owner(items.size(), nullptr);
+    auto claim = [&](const void *decl, Loc loc, const Str *name) -> int32_t {
+      const int32_t k = item_at(loc.offset);
+      if (k < 0) { why = "a declaration outside every item"; return -1; }
+      if (owner[(size_t)k] && owner[(size_t)k] != decl) { why = "two declarations in one item"; return -1; }
+      owner[(size_t)k] = decl;
+      if (name && (!items[(size_t)k].named || items[(size_t)k].name != to_std(*name))) {
+        why = "an item that doesn't spell its declaration's name (" + to_std(*name) + " vs " +
+              (items[(size_t)k].named ? items[(size_t)k].name : std::string("<unnamed:") + to_std(tk[(size_t)items[(size_t)k].first].text) + ">") + ")";
+        return -1;
+      }
+      return k;
+    };
+    auto procedure = [&](const ProcDecl *p) -> bool {
+      const int32_t k = claim(p, p->loc, &p->name);
+      if (k < 0) return false;
+      Item &it = items[(size_t)k];
+      if (p->foreign || !p->body) return true;
+      int32_t close = it.last;
+      if (tk[(size_t)close].kind == Tok::semicolon) close--;
+      if (close <= it.first || tk[(size_t)close].kind != Tok::rbrace) return true;
+      int depth = 0;
+      for (int32_t t = close; t > it.first; t--) {
+        const Tok kind = tk[(size_t)t].kind;
+        if (kind == Tok::rparen || kind == Tok::rbracket || kind == Tok::rbrace) depth++;
+        else if (kind == Tok::lparen || kind == Tok::lbracket || kind == Tok::lbrace) depth--;
+        if (depth == 0) {
+          if (kind == Tok::lbrace && p->body->loc.offset >= tk[(size_t)t].loc.offset && p->body->loc.offset <= tk[(size_t)close].loc.offset) { it.proc = true; it.sig_last = t - 1; }
+          break;
+        }
+      }
+      return true;
+    };
+    for (const StructDecl *d : file->structs) if (!d->origin && !is_builtin_meta_struct(d) && claim(d, d->loc, &d->name) < 0) return false;
+    for (const StructDecl *d : file->generic_structs) if (claim(d, d->loc, &d->name) < 0) return false;
+    for (const EnumDecl *d : file->enums) if (claim(d, d->loc, &d->name) < 0) return false;
+    for (const UnionDecl *d : file->unions) if (claim(d, d->loc, &d->name) < 0) return false;
+    for (const ConstDecl *d : file->constants) if (claim(d, d->loc, &d->name) < 0) return false;
+    for (const ProcDecl *p : file->procs) if (!p->origin && !procedure(p)) return false;
+    for (const ProcDecl *p : file->generics) if (!procedure(p)) return false;
+    std::vector<const CheckDecl *> item_check(items.size(), nullptr);
+    for (const CheckDecl *c : file->checks) {
+      const int32_t k = claim(c->proc ? (const void *)c->proc : (const void *)c, c->loc, nullptr);
+      if (k < 0) return false;
+      if (!items[(size_t)k].check) { why = "a check outside a check item"; return false; }
+      check_item[c] = k; item_check[(size_t)k] = c;
+    }
+    std::map<std::pair<int32_t, std::string>, int32_t> seen;
+    std::unordered_map<std::string_view, std::vector<int32_t>> by_name;
+    std::vector<std::string> unit_paths;
+    for (const auto &unit : src->units) unit_paths.push_back(tree_path(unit->canonical));
+    for (size_t k = 0; k < items.size(); k++) {
+      Item &it = items[k];
+      if (!it.named && !it.check) continue;
+      std::string name = it.named ? it.name : "#check";
+      if (it.check && item_check[k]) { const CheckDecl *c = item_check[k]; name = std::string(c->forall ? "#forall " : "#test ") + to_std(c->name); }
+      const int32_t ordinal = seen[{it.unit, name}]++;
+      it.id = (it.unit < 0 ? std::string("?") : unit_paths[(size_t)it.unit]) + "\x1f" + name + "\x1f" + std::to_string(ordinal);
+      if (it.id.find('\n') != std::string::npos) it.id.clear();
+      if (it.named) by_name[std::string_view(it.name)].push_back((int32_t)k);
+    }
+    burst(items.size(), 64, [&](size_t begin, size_t end, unsigned) {
+      for (size_t k = begin; k < end; k++) {
+        Item &it = items[k];
+        auto names = [&](int32_t last, std::vector<int32_t> *out) {
+          for (int32_t t = it.first; t <= last; t++) {
+            if (tk[(size_t)t].kind != Tok::ident) continue;
+            auto at = by_name.find(std::string_view(tk[(size_t)t].text.data, (size_t)tk[(size_t)t].text.count));
+            if (at != by_name.end()) out->insert(out->end(), at->second.begin(), at->second.end());
+          }
+          std::sort(out->begin(), out->end()); out->erase(std::unique(out->begin(), out->end()), out->end());
+        };
+        names(it.last, &it.uses);
+        if (it.proc) names(it.sig_last, &it.sig_uses);
+        for (int32_t t = it.first; it.proc && t <= it.sig_last; t++) it.sig_run = it.sig_run || (tk[(size_t)t].kind == Tok::directive && str_eq(tk[(size_t)t].text, "run"));
+      }
+    });
+    vrr_items.resize(items.size()); uses_starts.resize(items.size()); uses_counts.resize(items.size()); sig_starts.resize(items.size()); sig_counts.resize(items.size());
+    for (size_t k = 0; k < items.size(); k++) {
+      const Item &it = items[k];
+      vrr_items[k] = {it.first, it.last, it.sig_last, it.unit, it.named, it.proc, it.check, it.run, it.sig_run};
+      uses_starts[k] = (int64_t)uses_flat.size(); uses_counts[k] = (int64_t)it.uses.size();
+      for (int32_t u : it.uses) uses_flat.push_back(u);
+      sig_starts[k] = (int64_t)sig_flat.size(); sig_counts[k] = (int64_t)it.sig_uses.size();
+      for (int32_t s : it.sig_uses) sig_flat.push_back(s);
+    }
+    for (const ProcDecl *p : file->procs) {
+      const ProcDecl *base = p->origin ? p->origin : p;
+      const int32_t k = item_at(base->loc.offset);
+      if (k < 0 || items[(size_t)k].id.empty()) continue;
+      std::string id = items[(size_t)k].id + "\x1f" + (p->origin ? to_std(p->key) : std::string());
+      if (id.find('\n') != std::string::npos) continue;
+      proc_item[p] = k; proc_id[p] = id; proc_by_id[id] = p;
+    }
+    std::string bytes;
+    for (const std::string &path : unit_paths) bytes += path + "\n";
+    for (const Item &it : items) {
+      if (it.named || it.check) continue;
+      bytes += "\x1e" + std::to_string(it.unit) + "\n";
+      for (int32_t t = it.first; t <= it.last; t++) put(bytes, tk[(size_t)t]);
+    }
+    global = debug_source_hash(bytes);
+    if (global.empty()) { why = "no hash in this compiler"; return false; }
+    line_ready.reset(new std::atomic<uint8_t>[items.size()]);
+    for (size_t k = 0; k < items.size(); k++) line_ready[k].store(0, std::memory_order_relaxed);
+    return true;
+  }
+
+  std::unique_ptr<std::atomic<uint8_t>[]> line_ready;
+  std::mutex line_locks[64];
+  bool line_sum(int32_t k, uint8_t m, LineSum *out) {
+    Item &it = items[(size_t)k]; const int at = m - SIG;
+    if (!(line_ready[(size_t)k].load(std::memory_order_acquire) >> at & 1)) {
+      std::lock_guard<std::mutex> held(line_locks[(size_t)k % 64]);
+      if (!(it.lines >> at & 1)) {
+        const std::string hex = debug_source_hash(std::string(m == SIG ? "S\t" : m == EXEC ? "E\t" : "F\t") + it.id + "\t" + (m == SIG ? sig_digest(k) : full_digest(k)) + "\n");
+        if (hex.size() != 64) return false;
+        for (int lane = 0; lane < 4; lane++) it.line[at].lane[lane] = strtoull(hex.substr((size_t)lane * 16, 16).c_str(), nullptr, 16);
+        it.lines |= (uint8_t)(1 << at);
+      }
+      line_ready[(size_t)k].store(it.lines, std::memory_order_release);
+    }
+    *out = it.line[at];
+    return true;
+  }
+  struct Scratch { std::vector<uint8_t> mode, in_ran; std::vector<int64_t> work, reached; };
+  std::string key(int32_t check, const std::vector<int32_t> &ran, const std::string &head, Scratch *scratch) {
+    const size_t ic = items.size();
+    scratch->mode.resize(ic); scratch->in_ran.resize(ic);
+    if (scratch->work.size() < ic * 4 + 8) scratch->work.resize(ic * 4 + 8);
+    scratch->reached.resize(ic + 1);
+    std::vector<int64_t> ran64(ran.begin(), ran.end());
+    int64_t rn = -1;
+    for (;; scratch->work.resize(scratch->work.size() * 2)) {
+      rn = VRR_reuse_closure({vrr_items.data(), (int64_t)ic}, check, {ran64.data(), (int64_t)ran64.size()},
+                             {uses_starts.data(), (int64_t)ic}, {uses_counts.data(), (int64_t)ic}, {uses_flat.data(), (int64_t)uses_flat.size()},
+                             {sig_starts.data(), (int64_t)ic}, {sig_counts.data(), (int64_t)ic}, {sig_flat.data(), (int64_t)sig_flat.size()},
+                             {scratch->mode.data(), (int64_t)ic}, {(bool *)scratch->in_ran.data(), (int64_t)ic},
+                             {scratch->work.data(), (int64_t)scratch->work.size()}, {scratch->reached.data(), (int64_t)scratch->reached.size()});
+      if (rn >= 0) break;
+    }
+    LineSum sum, line;
+    for (int64_t i = 0; i < rn; i++) {
+      const int32_t r = (int32_t)scratch->reached[(size_t)i];
+      if (items[(size_t)r].id.empty() || !line_sum(r, scratch->mode[(size_t)r], &line)) return "";
+      sum.add(line);
+    }
+    std::vector<uint8_t> kbuf(head.size() + global.size() + items[(size_t)check].id.size() + 256);
+    const coax_string ki = VRR_format_reuse_key_input(vr_cstr(head), vr_cstr(global), vr_cstr(items[(size_t)check].id), rn,
+                                                      sum.lane[0], sum.lane[1], sum.lane[2], sum.lane[3], {kbuf.data(), (int64_t)kbuf.size()});
+    return debug_source_hash(vr_str(ki));
+  }
+};
+struct NearWriter {
+  std::string out;
+  void u(uint64_t v) { out.append((const char *)&v, sizeof v); }
+  void s(const std::string &v) { u(v.size()); out += v; }
+};
+struct NearReader {
+  const std::string &in; size_t at = 0; bool ok = true;
+  uint64_t u() { uint64_t v = 0; if (in.size() - at < sizeof v) { ok = false; return 0; } memcpy(&v, in.data() + at, sizeof v); at += sizeof v; return v; }
+  std::string s() { const uint64_t n = u(); if (!ok || n > in.size() - at) { ok = false; return ""; } std::string v = in.substr(at, (size_t)n); at += (size_t)n; return v; }
+};
+template <class Place>
+static bool near_write(const std::vector<std::pair<std::string, CapacityRefusal>> &near, std::string *out, Place place) {
+  NearWriter w; w.u(near.size());
+  for (const auto &[resource, r] : near) {
+    w.s(resource); w.s(r.resource); w.u(r.used); w.u(r.limit); w.s(r.detail.unit); w.s(r.detail.fix); w.u(r.detail.consumers.size());
+    for (const CapacityConsumer &c : r.detail.consumers) { w.s(c.what); w.u(c.amount); w.u(c.has_loc); if (c.has_loc && !place(c.loc, &w)) return false; }
+  }
+  *out = std::move(w.out); return true;
+}
+template <class Locate>
+static bool near_read(const std::string &bytes, const Source *src, std::vector<std::pair<std::string, CapacityRefusal>> *near, Locate locate) {
+  NearReader r{bytes}; const uint64_t n = r.u();
+  if (!r.ok || n > 8) return false;
+  near->clear();
+  for (uint64_t i = 0; i < n; i++) {
+    std::string resource = r.s(); CapacityRefusal c; c.resource = r.s(); c.used = r.u(); c.limit = r.u();
+    c.detail.src = src; c.detail.unit = r.s(); c.detail.fix = r.s();
+    const uint64_t consumers = r.u();
+    if (!r.ok || consumers > CAPACITY_TOP) return false;
+    for (uint64_t k = 0; k < consumers; k++) {
+      CapacityConsumer v; v.what = r.s(); v.amount = r.u(); v.has_loc = r.u() != 0;
+      if (v.has_loc && !locate(r, &v.loc)) return false;
+      c.detail.consumers.push_back(std::move(v));
+    }
+    if (!r.ok) return false;
+    near->push_back({std::move(resource), std::move(c)});
+  }
+  return r.ok && r.at == bytes.size();
+}
+
+struct ReuseRecord {
+  enum { STEPS, CASES, BUDGET, SECONDS, PEAK_SLOTS, PEAK_CONTAINERS, PEAK_STRINGS, END_SLOTS, END_CONTAINERS, END_STRINGS, NUMBERS };
+  struct Entry { std::string key; uint64_t numbers[NUMBERS] = {}; std::vector<uint32_t> ran, committed; std::string near; };
+  std::map<std::string, Entry> entries;
+  std::vector<std::string> table;
+  std::unordered_map<std::string, uint32_t> places;
+  uint32_t place(const std::string &id) {
+    if (places.size() != table.size()) { places.clear(); for (size_t i = 0; i < table.size(); i++) places.emplace(table[i], (uint32_t)i); }
+    const auto at = places.find(id); if (at != places.end()) return at->second;
+    table.push_back(id); places.emplace(id, (uint32_t)table.size() - 1); return (uint32_t)table.size() - 1;
+  }
+  void load(const std::string &path) {
+    std::string text;
+    if (!read_record(path, &text) || text.compare(0, 20, "coax.check-reuse.v3\n") != 0) return;
+    cache_touch(path);
+    const char *data = text.data();
+    for (size_t at = 20; at < text.size();) {
+      const size_t end = text.find('\n', at); if (end == std::string::npos) break;
+      const size_t from = at; at = end + 1;
+      if (end - from >= 2 && data[from] == 'p' && data[from + 1] == '\t') { table.emplace_back(data + from + 2, end - from - 2); continue; }
+      if (end - from < 2 || data[from] != 'c' || data[from + 1] != '\t') return;
+      size_t field[5 + NUMBERS][2], count = 0;
+      for (size_t s = from + 2;;) {
+        const void *found = memchr(data + s, '\t', end - s);
+        const size_t tab = found ? (size_t)((const char *)found - data) : end;
+        if (count == 5 + NUMBERS) return;
+        field[count][0] = s; field[count++][1] = tab;
+        if (tab == end) break;
+        s = tab + 1;
+      }
+      if (count != 5 + NUMBERS) return;
+      auto text_of = [&](size_t f) { return std::string(data + field[f][0], field[f][1] - field[f][0]); };
+      Entry e; e.key = text_of(1);
+      const std::string hx = text_of(4 + NUMBERS);
+      std::vector<uint8_t> dbuf(hx.size() / 2 + 1); coax_string dstr{};
+      if (!VRR_hex_decode(vr_cstr(hx), {dbuf.data(), (int64_t)dbuf.size()}, {&dstr, 1})) return;
+      e.near = vr_str(dstr);
+      for (size_t i = 0; i < NUMBERS; i++) e.numbers[i] = strtoull(text_of(2 + i).c_str(), nullptr, 10);
+      auto parse_list = [&](size_t f, std::vector<uint32_t> *dst) -> bool {
+        for (size_t s = field[f][0], stop = field[f][1]; s < stop;) {
+          uint64_t idx = 0; size_t d = s;
+          while (d < stop && data[d] >= '0' && data[d] <= '9' && idx < table.size()) idx = idx * 10 + (uint64_t)(data[d++] - '0');
+          if (idx >= table.size()) return false;
+          dst->push_back((uint32_t)idx);
+          while (d < stop && data[d] != ',') d++;
+          s = d + 1;
+        }
+        return true;
+      };
+      if (!parse_list(2 + NUMBERS, &e.ran) || !parse_list(3 + NUMBERS, &e.committed)) return;
+      entries[text_of(0)] = std::move(e);
+    }
+  }
+  bool save(const std::string &dir, const std::string &path) const {
+    std::vector<int32_t> remap(this->table.size(), -1); size_t next_id = 0;
+    std::string tbl, rows;
+    auto append_list = [&](const std::vector<uint32_t> &src) {
+      for (size_t i = 0; i < src.size(); i++) {
+        const uint32_t old_idx = src[i]; int32_t mapped = remap[old_idx];
+        if (mapped < 0) { mapped = (int32_t)next_id++; remap[old_idx] = mapped; tbl += "p\t" + this->table[old_idx] + "\n"; }
+        if (i) rows.push_back(',');
+        rows += std::to_string(mapped);
+      }
+    };
+    for (const auto &[check, e] : entries) {
+      rows += "c\t" + check + "\t" + e.key;
+      for (uint64_t v : e.numbers) rows += "\t" + std::to_string(v);
+      rows += "\t"; append_list(e.ran); rows += "\t"; append_list(e.committed);
+      std::vector<uint8_t> hbuf(e.near.size() * 2 + 1);
+      rows += "\t" + vr_str(VRR_hex_encode(vr_cstr(e.near), {hbuf.data(), (int64_t)hbuf.size()})) + "\n";
+    }
+    std::error_code ec; std::filesystem::create_directories(dir, ec);
+    const std::string temp = dir + "/." + path.substr(path.rfind('/') + 1) + "." + std::to_string(getpid());
+    const std::string text = "coax.check-reuse.v3\n" + tbl + rows;
+    if (!native_write(temp, text)) { unlink(temp.c_str()); return false; }
+    return check_cache_put(dir, temp, path, text.size());
+  }
+};
+static bool parallel_checks(File *file, uint64_t max_steps, std::vector<PassedCheck> *out, std::map<std::string, double> *times) {
+  const size_t n = (size_t)file->checks.count;
+  auto sequential = [](const std::string &why) { g_timings.parallel = "sequential: " + why; return false; };
+  if (n < 2) return sequential("fewer than two checks");
+  if (!g_evidence.path.empty()) return sequential("an --evidence record");
+  const uint64_t jobs = std::min<uint64_t>(check_jobs(), n);
+  if (jobs < 2) return sequential("one job");
+  CtMemory &memory = *file->ct_memory;
+  uint64_t slots = memory.slots, containers = memory.containers, strings = memory.string_bytes;
+  size_t frozen = file->frozen_values.size();
+  int64_t pending = defaults_pending(file);
+  enum { MAGIC, PASSED, STEPS, CASES, BUDGET, SECONDS, PEAK_SLOTS, PEAK_CONTAINERS, PEAK_STRINGS,
+         END_SLOTS, END_CONTAINERS, END_STRINGS, SHARED, DIAGNOSTICS, NEAR_BYTES, EXECUTED, COMMITTED, FIELDS };
+  static constexpr uint64_t REPORT = 0x636f61782d636b34ULL;
+  struct Child { pid_t pid; int fd; size_t index; std::string bytes; };
+  std::vector<Child> running;
+  std::vector<std::vector<uint64_t>> reports(n);
+  bool broken = false;
+  std::vector<size_t> order(n);
+  std::vector<double> known(n, 1e300);
+  for (size_t i = 0; i < n; i++) { order[i] = i; auto at = times->find(to_std(file->checks[(int32_t)i]->name)); if (at != times->end()) known[i] = at->second; }
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return known[a] > known[b]; });
+  std::vector<bool> prefilled(n, false);
+  TimedLaps laps;
+  ReuseIndex index; ReuseRecord record; std::string record_path, head; std::vector<std::string> check_ids(n);
+  const bool reuse = g_check_reuse.on && g_check_reuse.tokens && !g_check_reuse.prefix.empty() &&
+                     (index.src = g_check_reuse.src, index.tokens = g_check_reuse.tokens, index.build(file));
+  if (getenv("COAX_CHECK_REUSE_DEBUG") && g_check_reuse.on && !index.why.empty()) fprintf(stderr, "check reuse off: %s\n", index.why.c_str());
+  std::vector<std::vector<std::pair<std::string, CapacityRefusal>>> nears(n);
+  auto raw_place = [](Loc loc, NearWriter *w) { w->u((uint32_t)loc.line); w->u((uint32_t)loc.col); w->u((uint32_t)loc.offset); return true; };
+  auto raw_locate = [](NearReader &r, Loc *loc) { loc->line = (int32_t)r.u(); loc->col = (int32_t)r.u(); loc->offset = (int32_t)r.u(); return r.ok; };
+  std::map<std::string, int32_t> item_by_id;
+  auto record_place = [&](Loc loc, NearWriter *w) {
+    const int32_t k = index.item_at(loc.offset);
+    if (k < 0 || index.items[(size_t)k].id.empty()) return false;
+    const ReuseIndex::Item &it = index.items[(size_t)k];
+    for (int32_t t = it.first; t <= it.last; t++) {
+      const Loc &at = (*index.tokens)[(size_t)t].loc;
+      if (at.offset != loc.offset) continue;
+      if (at.line != loc.line || at.col != loc.col) return false;
+      w->s(it.id); w->s(index.full_digest(k)); w->u((uint64_t)(t - it.first)); return true;
+    }
+    return false;
+  };
+  auto record_locate = [&](NearReader &r, Loc *loc) {
+    const std::string id = r.s(), digest = r.s(); const uint64_t token = r.u();
+    if (!r.ok) return false;
+    if (item_by_id.empty()) for (size_t k = 0; k < index.items.size(); k++) if (!index.items[k].id.empty()) item_by_id.emplace(index.items[k].id, (int32_t)k);
+    const auto at = item_by_id.find(id);
+    if (at == item_by_id.end() || index.full_digest(at->second) != digest) return false;
+    const ReuseIndex::Item &it = index.items[(size_t)at->second];
+    if (token > (uint64_t)(it.last - it.first)) return false;
+    *loc = (*index.tokens)[(size_t)it.first + (size_t)token].loc; return true;
+  };
+  if (reuse) {
+    head = g_check_reuse.prefix + "start\t" + std::to_string(slots) + " " + std::to_string(containers) + " " + std::to_string(strings) + " " +
+           std::to_string(frozen) + " " + std::to_string(pending) + " limits " + std::to_string(memory.slot_limit) + " " +
+           std::to_string(memory.container_limit) + " " + std::to_string(CB_string_live_limit()) + " steps " + std::to_string(max_steps) + "\n";
+    record_path = g_check_reuse.dir + "/" + debug_source_hash("coax.check-reuse-record.v3\n" + tree_path(g_check_reuse.src->units[0]->canonical) + "\n" + g_check_reuse.prefix);
+    record.load(record_path);
+    struct Candidate { int32_t item = -1; bool same = false; std::vector<const ProcDecl *> procs, committed; };
+    std::vector<Candidate> candidates(n);
+    std::vector<const ProcDecl *> named(record.table.size(), nullptr);
+    std::vector<int32_t> named_item(record.table.size(), -1);
+    burst(record.table.size(), 256, [&](size_t begin, size_t end, unsigned) {
+      for (size_t t = begin; t < end; t++) {
+        const auto p = index.proc_by_id.find(record.table[t]);
+        if (p != index.proc_by_id.end()) { named[t] = p->second; named_item[t] = index.proc_item.find(p->second)->second; }
+      }
+    });
+    std::vector<ReuseIndex::Scratch> scratch(burst_threads(n, 8));
+    burst(n, 8, [&](size_t begin, size_t end, unsigned worker) {
+      for (size_t i = begin; i < end; i++) {
+        const auto at = index.check_item.find(file->checks[(int32_t)i]);
+        if (at == index.check_item.end() || index.items[(size_t)at->second].id.empty()) continue;
+        Candidate &c = candidates[i]; c.item = at->second;
+        check_ids[i] = debug_source_hash(index.items[(size_t)at->second].id);
+        const auto e = record.entries.find(check_ids[i]);
+        if (e == record.entries.end()) continue;
+        std::vector<int32_t> ran; bool known_all = true;
+        for (const uint32_t t : e->second.ran) { if (!named[t]) { known_all = false; break; } c.procs.push_back(named[t]); ran.push_back(named_item[t]); }
+        for (const uint32_t t : e->second.committed) { if (!known_all || !named[t]) { known_all = false; break; } c.committed.push_back(named[t]); }
+        c.same = known_all && index.key(at->second, ran, head, &scratch[worker]) == e->second.key;
+      }
+    });
+    for (size_t i = 0; i < n; i++) {
+      if (!candidates[i].same) continue;
+      const auto e = record.entries.find(check_ids[i]);
+      const auto &procs = candidates[i].procs, &coms = candidates[i].committed;
+      if (!e->second.near.empty() && !near_read(e->second.near, file->src, &nears[i], record_locate)) { nears[i].clear(); continue; }
+      const uint64_t *v = e->second.numbers;
+      std::vector<uint64_t> report(FIELDS + procs.size() + coms.size(), 0);
+      report[MAGIC] = REPORT; report[PASSED] = 1; report[STEPS] = v[ReuseRecord::STEPS]; report[CASES] = v[ReuseRecord::CASES]; report[BUDGET] = v[ReuseRecord::BUDGET];
+      report[PEAK_SLOTS] = v[ReuseRecord::PEAK_SLOTS]; report[PEAK_CONTAINERS] = v[ReuseRecord::PEAK_CONTAINERS]; report[PEAK_STRINGS] = v[ReuseRecord::PEAK_STRINGS];
+      report[END_SLOTS] = v[ReuseRecord::END_SLOTS]; report[END_CONTAINERS] = v[ReuseRecord::END_CONTAINERS]; report[END_STRINGS] = v[ReuseRecord::END_STRINGS];
+      report[EXECUTED] = procs.size(); report[COMMITTED] = coms.size();
+      for (size_t k = 0; k < procs.size(); k++) report[FIELDS + k] = (uint64_t)(uintptr_t)procs[k];
+      for (size_t k = 0; k < coms.size(); k++) report[FIELDS + procs.size() + k] = (uint64_t)(uintptr_t)coms[k];
+      reports[i] = std::move(report); prefilled[i] = true; g_check_reuse.reused++;
+    }
+  }
+  const std::vector<bool> from_reuse_record = prefilled;
+  std::vector<std::string> cutoff_keys;
+  cutoff_parallel_lookup(file, max_steps, slots, containers, strings, REPORT, FIELDS, &prefilled, &reports, &cutoff_keys);
+  const std::vector<bool> was_cached = prefilled;
+  laps.lap("authority.reuse");
+  if (g_check_reuse.on) g_check_reuse.ran += n - (size_t)std::count(prefilled.begin(), prefilled.end(), true);
+  std::vector<bool> native(n, false);
+  const uint64_t start_slots = slots, start_containers = containers, start_strings = strings;
+  auto fill_native_report = [&](size_t i) {
+    const NativeResult &nr = g_native.results[i];
+    std::vector<uint64_t> rep(FIELDS + nr.executed.size() + nr.committed.size(), 0);
+    rep[MAGIC] = REPORT; rep[PASSED] = 1; rep[CASES] = nr.cases; memcpy(&rep[SECONDS], &nr.seconds, sizeof nr.seconds);
+    rep[PEAK_SLOTS] = rep[END_SLOTS] = slots; rep[PEAK_CONTAINERS] = rep[END_CONTAINERS] = containers; rep[PEAK_STRINGS] = rep[END_STRINGS] = strings;
+    rep[EXECUTED] = nr.executed.size(); rep[COMMITTED] = nr.committed.size();
+    for (size_t k = 0; k < nr.executed.size(); k++) rep[FIELDS + k] = (uint64_t)(uintptr_t)nr.executed[k];
+    for (size_t k = 0; k < nr.committed.size(); k++) rep[FIELDS + nr.executed.size() + k] = (uint64_t)(uintptr_t)nr.committed[k];
+    reports[i] = std::move(rep);
+  };
+  if (native_mode() != NativeMode::off) {
+    std::vector<bool> want(n); size_t want_count = 0;
+    for (size_t i = 0; i < n; i++) { want[i] = !prefilled[i]; if (want[i]) want_count++; }
+    if (want_count > 0 || native_mode() == NativeMode::compare) {
+      native_run(file, want, max_steps);
+      frozen = file->frozen_values.size(); pending = defaults_pending(file);
+      slots = memory.slots; containers = memory.containers; strings = memory.string_bytes;
+      for (size_t i = 0; native_mode() == NativeMode::on && i < n; i++) if (native_passed(file, i)) { fill_native_report(i); prefilled[i] = native[i] = true; }
+    }
+    laps.lap("authority.native");
+  }
+  size_t next = 0; fflush(stdout); fflush(stderr);
+  const pid_t parent = getpid();
+  auto start = [&](size_t idx) -> bool {
+    if (prefilled[idx]) return true;
+    int pipe_fds[2]; if (pipe(pipe_fds) != 0) return false;
+    pid_t pid = fork(); if (pid < 0) { close(pipe_fds[0]); close(pipe_fds[1]); return false; }
+    if (pid == 0) {
+      close(pipe_fds[0]); job_child(parent);
+      int null = open("/dev/null", O_WRONLY); if (null >= 0) { dup2(null, 1); dup2(null, 2); }
+      memory.reset_peaks(); CheckDecl *c = file->checks[(int32_t)idx];
+      const auto began = std::chrono::steady_clock::now();
+      CheckOutcome r = run_check(file, c, c->steps ? c->steps : max_steps, false);
+      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+      std::string near; near_write(r.near, &near, raw_place);
+      std::vector<uint64_t> rep(FIELDS + r.executed.size() + r.committed.size() + (near.size() + 7) / 8);
+      uint64_t sbits; memcpy(&sbits, &secs, sizeof sbits);
+      rep[MAGIC] = REPORT; rep[PASSED] = r.passed; rep[STEPS] = r.steps; rep[CASES] = r.cases; rep[BUDGET] = r.budget; rep[SECONDS] = sbits;
+      rep[PEAK_SLOTS] = memory.peak_slots; rep[PEAK_CONTAINERS] = memory.peak_containers; rep[PEAK_STRINGS] = memory.string_peak_bytes;
+      rep[END_SLOTS] = memory.slots; rep[END_CONTAINERS] = memory.containers; rep[END_STRINGS] = memory.string_bytes;
+      rep[SHARED] = file->frozen_values.size() != frozen || defaults_pending(file) != pending;
+      rep[DIAGNOSTICS] = capacity_near(memory.peak_slots, memory.slot_limit) || capacity_near(memory.peak_containers, memory.container_limit) || capacity_near(memory.string_peak_bytes, CB_string_live_limit());
+      rep[NEAR_BYTES] = near.size(); rep[EXECUTED] = r.executed.size(); rep[COMMITTED] = r.committed.size();
+      for (size_t i = 0; i < r.executed.size(); i++) rep[FIELDS + i] = (uint64_t)(uintptr_t)r.executed[i];
+      for (size_t i = 0; i < r.committed.size(); i++) rep[FIELDS + r.executed.size() + i] = (uint64_t)(uintptr_t)r.committed[i];
+      if (!near.empty()) memcpy(&rep[FIELDS + r.executed.size() + r.committed.size()], near.data(), near.size());
+      const char *at = (const char *)rep.data(); size_t left = rep.size() * sizeof(uint64_t);
+      while (left) { ssize_t w = write(pipe_fds[1], at, left); if (w < 0 && errno == EINTR) continue; if (w <= 0) _exit(1); at += w; left -= (size_t)w; }
+      _exit(0);
+    }
+    close(pipe_fds[1]); running.push_back({pid, pipe_fds[0], idx, {}}); return true;
+  };
+  JobSlots workers(jobs);
+  while (!broken && (next < n || !running.empty())) {
+    while (next < n && prefilled[order[next]]) next++;
+    while (next < n && workers.start()) { if (!start(order[next++])) { workers.stop(); broken = true; break; } while (next < n && prefilled[order[next]]) next++; }
+    if (broken || running.empty()) break;
+    std::vector<pollfd> fds; for (const Child &c : running) fds.push_back({c.fd, POLLIN, 0});
+    if (poll(fds.data(), fds.size(), next < n && workers.running() < jobs ? 250 : -1) < 0) { if (errno == EINTR) continue; broken = true; break; }
+    for (size_t k = running.size(); k-- > 0;) {
+      if (!(fds[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+      Child &c = running[k]; char buffer[65536]; ssize_t got = read(c.fd, buffer, sizeof buffer);
+      if (got < 0 && errno == EINTR) continue;
+      if (got > 0) { c.bytes.append(buffer, (size_t)got); continue; }
+      close(c.fd); int status = 0; while (waitpid(c.pid, &status, 0) < 0 && errno == EINTR) {}
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && c.bytes.size() % sizeof(uint64_t) == 0 && c.bytes.size() >= FIELDS * sizeof(uint64_t)) {
+        std::vector<uint64_t> rep(c.bytes.size() / sizeof(uint64_t)); memcpy(rep.data(), c.bytes.data(), c.bytes.size());
+        const size_t ptrs = rep[EXECUTED] + rep[COMMITTED];
+        if (rep[MAGIC] == REPORT && rep[EXECUTED] <= rep.size() - FIELDS && rep[COMMITTED] <= rep.size() - FIELDS - rep[EXECUTED] && (rep[NEAR_BYTES] + 7) / 8 == rep.size() - FIELDS - ptrs) {
+          const std::string near((const char *)&rep[FIELDS + ptrs], (size_t)rep[NEAR_BYTES]);
+          if (near.empty() || near_read(near, file->src, &nears[c.index], raw_locate)) { rep.resize(FIELDS + ptrs); reports[c.index] = std::move(rep); }
+          else nears[c.index].clear();
+        }
+      }
+      running.erase(running.begin() + (std::ptrdiff_t)k); workers.stop();
+    }
+  }
+  if (broken) { for (Child &c : running) { kill(c.pid, SIGKILL); close(c.fd); int st; waitpid(c.pid, &st, 0); } return sequential("a child process could not start"); }
+  laps.lap("authority.run");
+  if (native_mode() == NativeMode::on && native_least() > 0 && n >= native_least()) {
+    std::vector<bool> retry_want(n, false); bool any_retry = false;
+    for (size_t i = 0; i < n; i++) if (!was_cached[i] && !native[i] && !reports[i].empty() && !reports[i][PASSED]) { retry_want[i] = any_retry = true; }
+    if (any_retry) {
+      native_run(file, retry_want, max_steps, true);
+      frozen = file->frozen_values.size(); pending = defaults_pending(file); slots = memory.slots; containers = memory.containers; strings = memory.string_bytes;
+      for (size_t i = 0; i < n; i++) if (retry_want[i] && native_passed(file, i)) { fill_native_report(i); nears[i].clear(); native[i] = true; }
+    }
+  }
+  if (reuse) {
+    ReuseRecord kept; kept.table = record.table; bool changed = false;
+    struct PendingRec { size_t i; int32_t check_k; ReuseRecord::Entry entry; std::vector<int32_t> ran; };
+    std::vector<PendingRec> pend;
+    for (size_t i = 0; i < n; i++) {
+      if (check_ids[i].empty()) continue;
+      const auto old = record.entries.find(check_ids[i]);
+      const auto &rep = reports[i];
+      if (from_reuse_record[i] || rep.empty() || !rep[PASSED] || rep[SHARED] || rep[DIAGNOSTICS]) { if (old != record.entries.end()) kept.entries[check_ids[i]] = old->second; continue; }
+      PendingRec rec{i, index.check_item[file->checks[(int32_t)i]], {}, {}};
+      const size_t exec_n = rep[EXECUTED], com_n = rep[COMMITTED];
+      bool named = true;
+      for (size_t k = 0; k < exec_n; k++) { const auto *p = (const ProcDecl *)(uintptr_t)rep[FIELDS + k]; const auto id = index.proc_id.find(p); if (id == index.proc_id.end()) { named = false; break; } rec.entry.ran.push_back(kept.place(id->second)); rec.ran.push_back(index.proc_item[p]); }
+      for (size_t k = 0; named && k < com_n; k++) { const auto *p = (const ProcDecl *)(uintptr_t)rep[FIELDS + exec_n + k]; const auto id = index.proc_id.find(p); if (id == index.proc_id.end()) { named = false; break; } rec.entry.committed.push_back(kept.place(id->second)); }
+      if (!named || (!nears[i].empty() && !near_write(nears[i], &rec.entry.near, record_place))) { if (old != record.entries.end()) kept.entries[check_ids[i]] = old->second; continue; }
+      pend.push_back(std::move(rec));
+    }
+    if (!pend.empty()) {
+      std::vector<ReuseIndex::Scratch> scratches(burst_threads(pend.size(), 16));
+      burst(pend.size(), 16, [&](size_t begin, size_t end, unsigned worker) { for (size_t idx = begin; idx < end; idx++) pend[idx].entry.key = index.key(pend[idx].check_k, pend[idx].ran, head, &scratches[worker]); });
+      const size_t from[ReuseRecord::NUMBERS] = {STEPS, CASES, BUDGET, SECONDS, PEAK_SLOTS, PEAK_CONTAINERS, PEAK_STRINGS, END_SLOTS, END_CONTAINERS, END_STRINGS};
+      for (auto &rec : pend) {
+        const size_t i = rec.i;
+        if (rec.entry.key.empty()) { const auto old = record.entries.find(check_ids[i]); if (old != record.entries.end()) kept.entries[check_ids[i]] = old->second; continue; }
+        for (size_t k = 0; k < ReuseRecord::NUMBERS; k++) rec.entry.numbers[k] = reports[i][from[k]];
+        if (native[i]) { rec.entry.numbers[ReuseRecord::PEAK_SLOTS] = rec.entry.numbers[ReuseRecord::END_SLOTS] = start_slots; rec.entry.numbers[ReuseRecord::PEAK_CONTAINERS] = rec.entry.numbers[ReuseRecord::END_CONTAINERS] = start_containers; rec.entry.numbers[ReuseRecord::PEAK_STRINGS] = rec.entry.numbers[ReuseRecord::END_STRINGS] = start_strings; }
+        kept.entries[check_ids[i]] = std::move(rec.entry); changed = true;
+      }
+    }
+    if (changed || kept.entries.size() != record.entries.size()) kept.save(g_check_reuse.dir, record_path);
+  }
+  laps.lap("authority.record");
+  times->clear();
+  std::vector<coax_t_VRR_ParallelReport> vreps(n);
+  for (size_t i = 0; i < n; i++) {
+    if (reports[i].empty()) continue;
+    const auto &rep = reports[i];
+    double secs; memcpy(&secs, &rep[SECONDS], sizeof secs);
+    (*times)[to_std(file->checks[(int32_t)i]->name)] = secs;
+    vreps[i] = {true, rep[PASSED] != 0, rep[SHARED] != 0, rep[DIAGNOSTICS] != 0, !nears[i].empty(), was_cached[i],
+                rep[PEAK_SLOTS], rep[PEAK_CONTAINERS], rep[PEAK_STRINGS], rep[END_SLOTS], rep[END_CONTAINERS], rep[END_STRINGS]};
+  }
+  std::vector<uint8_t> accepted(n, 0);
+  const auto adm = VRR_admit_parallel_reports({vreps.data(), (int64_t)n}, (int64_t)slots, (int64_t)containers, (int64_t)strings,
+      (int64_t)start_slots, (int64_t)start_containers, (int64_t)start_strings, (int64_t)memory.slot_limit, (int64_t)memory.container_limit,
+      (int64_t)CB_string_live_limit(), {(bool *)accepted.data(), (int64_t)n});
+  if (!adm.ok) return sequential(vr_str(adm.why));
+  std::set<const ProcDecl *> procedures(file->procs.begin(), file->procs.end());
+  out->assign(n, PassedCheck{});
+  for (size_t i = 0; i < n; i++) {
+    if (!accepted[i]) continue;
+    const auto &rep = reports[i];
+    PassedCheck &passed = (*out)[i];
+    passed.near = nears[i]; passed.passed = true; passed.steps = rep[STEPS]; passed.cases = rep[CASES]; passed.budget = rep[BUDGET];
+    memcpy(&passed.seconds, &rep[SECONDS], sizeof passed.seconds);
+    passed.reused = prefilled[i] && !native[i]; passed.native = native[i];
+    const size_t exec_n = rep[EXECUTED], com_n = rep[COMMITTED];
+    for (size_t k = 0; k < exec_n; k++) { const auto *p = (const ProcDecl *)(uintptr_t)rep[FIELDS + k]; if (procedures.count(p)) passed.executed.push_back(p); }
+    for (size_t k = 0; k < com_n; k++) { const auto *p = (const ProcDecl *)(uintptr_t)rep[FIELDS + exec_n + k]; if (procedures.count(p)) passed.committed.push_back(p); }
+    if (!was_cached[i] && i < cutoff_keys.size() && !cutoff_keys[i].empty() && nears[i].empty() &&
+        !(native[i] && i < g_native.near_wall.size() && g_native.near_wall[i]) &&
+        (native[i] || (rep[END_SLOTS] == slots && rep[END_CONTAINERS] == containers && rep[END_STRINGS] == strings))) {
+      const uint64_t dsl = native[i] ? 0 : (rep[PEAK_SLOTS] > slots ? rep[PEAK_SLOTS] - slots : 0);
+      const uint64_t dco = native[i] ? 0 : (rep[PEAK_CONTAINERS] > containers ? rep[PEAK_CONTAINERS] - containers : 0);
+      const uint64_t dst = native[i] ? 0 : (rep[PEAK_STRINGS] > strings ? rep[PEAK_STRINGS] - strings : 0);
+      cutoff_save_check_verdict(file, cutoff_keys[i], rep[CASES], rep[STEPS], rep[BUDGET], native[i], dsl, dco, dst, passed.executed, passed.committed);
+    }
+  }
+  g_timings.parallel = "parallel: " + std::to_string(n) + " checks, " + std::to_string(jobs) + " jobs";
+  return true;
+}
+struct ChunkedMutant { size_t position = 0; std::vector<int32_t> order; std::vector<uint8_t> scheduled; size_t first_chunk = 0, chunks = 0; };
+struct MutationChunk { size_t mutant; uint32_t begin, end; uint64_t cost; };
+struct ChunkSlot { int64_t fail; uint32_t stop; int32_t done; };
+struct MutationWork { std::vector<ChunkedMutant> chunked; std::vector<MutationChunk> chunks; std::vector<uint64_t> items; };
+
+static bool mutant_enters(const MutationRun &run, const Mutant &mu, int32_t check) {
+  const auto &path = (*run.paths)[(size_t)check];
+  return !mu.owner || std::find(path.begin(), path.end(), mu.owner) != path.end();
+}
+static uint64_t mutant_budget(const MutationRun &run, int32_t check) {
+  return MS_mutant_budget((*run.base)[(size_t)check], run.file->checks[check]->steps);
+}
+static std::vector<int32_t> chunk_order(const MutationRun &run, size_t index) {
+  if (run.cheap) { MutationRun fixed = run; fixed.slots = nullptr; return likely_order(fixed, index, 0); }
+  const Mutant &mu = (*run.mutants)[index];
+  const int32_t count = run.file->checks.count;
+  int64_t hint = run.hints ? (*run.hints)[index] : -1;
+  if (hint < 0 || hint >= count || !MS_scheduled(run.selective, mutant_enters(run, mu, (int32_t)hint), evaluates(run, (int32_t)hint))) hint = -1;
+  std::vector<int32_t> order;
+  if (hint >= 0) order.push_back((int32_t)hint);
+  for (int32_t i = 0; i < count; i++) if (i != hint) order.push_back(i);
+  return order;
+}
+static uint64_t vr_env_count(const char *name) {
+  const char *v = getenv(name); uint64_t n = 0;
+  return v && *v && VRM_parse_count({v, (int64_t)strlen(v)}, {&n, 1}) ? n : 0;
+}
+static MutationWork plan_work(const MutationRun &run, const std::vector<size_t> &owned, const std::vector<uint8_t> &chunked, uint64_t workers) {
+  MutationWork work;
+  auto cost = [&](int32_t c) { return std::max<uint64_t>(1, (*run.base)[(size_t)c]); };
+  uint64_t heaviest = 0, total = 0;
+  for (size_t k = 0; k < owned.size(); k++) {
+    if (!chunked[owned[k]]) continue;
+    ChunkedMutant cm; cm.position = k; cm.order = chunk_order(run, owned[k]);
+    const Mutant &mu = (*run.mutants)[owned[k]];
+    for (int32_t c : cm.order) {
+      const bool runs = MS_scheduled(run.selective, mutant_enters(run, mu, c), evaluates(run, c));
+      cm.scheduled.push_back(runs);
+      if (runs) { heaviest = std::max(heaviest, cost(c)); total = total > UINT64_MAX - cost(c) ? UINT64_MAX : total + cost(c); }
+    }
+    work.chunked.push_back(std::move(cm));
+  }
+  const uint64_t target = MS_chunk_target(heaviest, total, workers), fixed = vr_env_count("COAX_MUTATE_CHUNK_CHECKS");
+  for (size_t m = 0; m < work.chunked.size(); m++) {
+    ChunkedMutant &cm = work.chunked[m]; cm.first_chunk = work.chunks.size();
+    uint32_t begin = 0; uint64_t held = 0, checks = 0;
+    for (uint32_t p = 0; p < (uint32_t)cm.order.size(); p++) {
+      if (!cm.scheduled[p]) continue;
+      const uint64_t next = cost(cm.order[p]);
+      if (MS_chunk_cut(held, checks, next, target, fixed)) { work.chunks.push_back({m, begin, p, held}); begin = p; held = checks = 0; }
+      held += next; checks++;
+    }
+    if (checks) work.chunks.push_back({m, begin, (uint32_t)cm.order.size(), held});
+    cm.chunks = work.chunks.size() - cm.first_chunk;
+  }
+  for (uint64_t j = 0; j < work.chunks.size(); j++) work.items.push_back(j);
+  std::stable_sort(work.items.begin(), work.items.end(), [&](uint64_t a, uint64_t b) { return work.chunks[a].cost > work.chunks[b].cost; });
+  std::vector<uint8_t> in_chunks(owned.size(), 0);
+  for (const ChunkedMutant &cm : work.chunked) in_chunks[cm.position] = 1;
+  for (size_t k = 0; k < owned.size(); k++) if (!in_chunks[k]) work.items.push_back(work.chunks.size() + k);
+  return work;
+}
+static void run_chunk(const MutationRun &run, const MutationWork &work, size_t j, ChunkSlot *slot, uint64_t *known) {
+  const MutationChunk &c = work.chunks[j]; const ChunkedMutant &cm = work.chunked[c.mutant];
+  const Mutant &mu = (*run.mutants)[(*run.owned)[cm.position]];
+  int64_t fail = -1; uint32_t stop = 0;
+  if (MS_chunk_runs(__atomic_load_n(known, __ATOMIC_ACQUIRE), c.begin)) {
+    mu.apply();
+    for (uint32_t p = c.begin; p < c.end; p++) {
+      if (!MS_chunk_runs(__atomic_load_n(known, __ATOMIC_ACQUIRE), p)) break;
+      if (!cm.scheduled[p]) continue;
+      const int32_t check = cm.order[p]; MutantResult r;
+      if (!mutant_check_fails(run.file, run.file->checks[check], mutant_budget(run, check), &r)) continue;
+      fail = p; stop = r.stop;
+      uint64_t seen = __atomic_load_n(known, __ATOMIC_ACQUIRE);
+      while ((uint64_t)p < seen && !__atomic_compare_exchange_n(known, &seen, (uint64_t)p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+      break;
+    }
+    mu.undo();
+  }
+  slot->fail = fail; slot->stop = stop; __atomic_store_n(&slot->done, 1, __ATOMIC_RELEASE);
+}
+static MutantResult chunked_result(const ChunkedMutant &cm, const ChunkSlot *slots) {
+  MutantResult r; int64_t first = -1;
+  for (size_t j = cm.first_chunk; j < cm.first_chunk + cm.chunks; j++) {
+    if (!__atomic_load_n(&slots[j].done, __ATOMIC_ACQUIRE)) return r;
+    if (slots[j].fail >= 0 && (first < 0 || slots[j].fail < first)) { first = slots[j].fail; r.stop = slots[j].stop; }
+  }
+  const size_t through = first < 0 ? cm.order.size() : (size_t)first + 1;
+  for (size_t p = 0; p < through; p++) (cm.scheduled[p] ? r.invocations : r.skipped)++;
+  r.killer = first < 0 ? -1 : cm.order[(size_t)first]; r.done = 1;
+  return r;
+}
+static bool evaluate_work(MutationRun run, const std::vector<size_t> &owned, const MutationWork &work, uint64_t workers, std::vector<MutantResult> *results) {
+  const size_t nchunks = work.chunks.size(), nchunked = work.chunked.size();
+  const size_t bytes = 64 + owned.size() * sizeof(MutantResult) + nchunks * sizeof(ChunkSlot) + nchunked * sizeof(uint64_t);
+  void *shared = workers > 1 ? mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+  std::vector<uint64_t> local;
+  const bool forked = shared != MAP_FAILED;
+  if (!forked) { local.assign((bytes + 7) / 8, 0); shared = local.data(); }
+  auto *next = new (shared) std::atomic<uint64_t>(0);
+  auto *slots = (MutantResult *)((char *)shared + 64);
+  auto *chunk_slots = (ChunkSlot *)(slots + owned.size());
+  auto *known = (uint64_t *)(chunk_slots + nchunks);
+  for (size_t k = 0; k < owned.size(); k++) new (&slots[k]) MutantResult();
+  for (size_t j = 0; j < nchunks; j++) chunk_slots[j] = ChunkSlot{-1, 0, 0};
+  for (size_t m = 0; m < nchunked; m++) known[m] = UINT64_MAX;
+  run.owned = &owned; run.slots = slots;
+  auto run_item = [&](uint64_t item) {
+    if (item < nchunks) run_chunk(run, work, (size_t)item, &chunk_slots[item], &known[work.chunks[item].mutant]);
+    else { const size_t k = (size_t)(item - nchunks); publish_result(&slots[k], evaluate_mutant(run, owned[k], k)); }
+  };
+  std::vector<pid_t> pids; std::string failure;
+  if (forked) {
+    fflush(stdout); fflush(stderr);
+    std::vector<pid_t> live; const pid_t parent = getpid(); JobSlots slots_held(workers); const size_t items = work.items.size();
+    auto start_worker = [&]() -> bool {
+      pid_t pid = fork();
+      if (pid == 0) { job_child(parent); for (;;) { if (getppid() != parent) _exit(1); uint64_t k = next->fetch_add(1); if (k >= items) break; run_item(work.items[k]); } _exit(0); }
+      if (pid < 0) return false;
+      pids.push_back(pid); live.push_back(pid); return true;
+    };
+    auto reap = [&](pid_t pid, int status) {
+      for (size_t i = 0; i < live.size(); i++) if (live[i] == pid) { live.erase(live.begin() + (std::ptrdiff_t)i); break; }
+      slots_held.stop();
+      if (failure.empty() && !(WIFEXITED(status) && WEXITSTATUS(status) == 0))
+        failure = WIFSIGNALED(status) ? "terminated by signal " + std::to_string(WTERMSIG(status)) : "exited with status " + std::to_string(WEXITSTATUS(status));
+    };
+    bool can_fork = true;
+    for (;;) {
+      while (can_fork && live.size() < workers && next->load() < items && slots_held.start()) if (!start_worker()) { slots_held.stop(); can_fork = false; }
+      if (live.empty()) break;
+      const bool may_grow = can_fork && live.size() < workers && next->load() < items;
+      bool ended = false;
+      for (size_t i = live.size(); i-- > 0;) {
+        int status = 0; pid_t pid = waitpid(live[i], &status, may_grow ? WNOHANG : 0);
+        if (pid < 0 && errno == EINTR) { ended = true; break; }
+        if (pid == live[i] || pid < 0) { reap(live[i], pid < 0 ? 0 : status); ended = true; if (!may_grow) break; }
+      }
+      if (!ended && may_grow) poll(nullptr, 0, 250);
+    }
+  }
+  if (!forked || pids.empty()) for (uint64_t item : work.items) run_item(item);
+  for (const ChunkedMutant &cm : work.chunked) slots[cm.position] = chunked_result(cm, chunk_slots);
+  bool ok = true;
+  for (size_t k = 0; k < owned.size(); k++) {
+    if (!slots[k].done) {
+      if (ok) {
+        const Mutant &mu = (*run.mutants)[owned[k]]; auto point = source_point(run.file->src, diagnostic_loc(run.file->src, mu.loc));
+        fprintf(stderr, "coax: a mutation worker %s; mutant %zu (%s:%d:%d: %s) did not finish\n",
+                failure.empty() ? "stopped early" : failure.c_str(), owned[k], point.path.c_str(), point.loc.line, point.loc.col, mu.what.c_str());
+      }
+      ok = false; continue;
+    }
+    (*results)[owned[k]] = slots[k];
+  }
+  if (forked) munmap(shared, bytes);
+  return ok;
+}
+static bool git_output(const std::string &dir, const std::vector<std::string> &args, std::string *out) {
+  std::vector<std::string> all = {"git", "-C", dir}; all.insert(all.end(), args.begin(), args.end());
+  std::vector<char *> argv; for (auto &a : all) argv.push_back((char *)a.c_str()); argv.push_back(nullptr);
+  int fds[2]; if (pipe(fds) != 0) return false;
+  posix_spawn_file_actions_t actions; posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_adddup2(&actions, fds[1], 1);
+  posix_spawn_file_actions_addclose(&actions, fds[0]);
+  posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+  pid_t pid = 0; const int failed = posix_spawnp(&pid, "git", &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions); close(fds[1]);
+  if (failed) { close(fds[0]); return false; }
+  out->clear(); char buf[65536];
+  for (;;) { ssize_t got = read(fds[0], buf, sizeof buf); if (got < 0 && errno == EINTR) continue; if (got <= 0) break; out->append(buf, (size_t)got); }
+  close(fds[0]); int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void vr_scan_decls(const std::string &text, std::vector<coax_t_VRM_DeclSpan> *decls, std::vector<uint8_t> *norm) {
+  for (size_t dc = 64, bc = std::max<size_t>(text.size() + 64, 256);; dc *= 2, bc *= 2) {
+    decls->resize(dc); norm->resize(bc);
+    const int64_t n = VRM_top_level_decls(vr_cstr(text), {decls->data(), (int64_t)dc}, {norm->data(), (int64_t)bc});
+    if (n >= 0) { decls->resize((size_t)n); return; }
+  }
+}
+
+static bool changed_procedures(const File *file, const std::string &ref, bool root_only, std::set<const ProcDecl *> *changed) {
+  struct UnitDiff {
+    bool read = false, absent = false;
+    std::string ref_text;
+    std::vector<coax_t_VRM_DeclSpan> now_decls, then_decls;
+    std::vector<uint8_t> now_norm, then_norm;
+  };
+  struct RepoRef { bool ok = false, missing = false; std::string resolved, err_repo; };
+  std::map<const SourceUnit *, UnitDiff> units;
+  std::map<std::string, RepoRef> repos;
+  std::string entry_canonical = (!file->src->units.empty() && file->src->units[0]) ? file->src->units[0]->canonical
+                                                                                    : std::filesystem::weakly_canonical(file->src->path).string();
+  std::string entry_top;
+  if (!entry_canonical.empty()) {
+    if (git_output(std::filesystem::path(entry_canonical).parent_path().string(), {"rev-parse", "--show-toplevel"}, &entry_top))
+      while (!entry_top.empty() && (entry_top.back() == '\n' || entry_top.back() == '\r')) entry_top.pop_back();
+    else entry_top.clear();
+  }
+  auto get_ref_text = [&](const std::string &canonical, std::string *text, bool *bad) -> bool {
+    std::string dir = std::filesystem::path(canonical).parent_path().string(), top;
+    if (!git_output(dir, {"rev-parse", "--show-toplevel"}, &top)) return false;
+    while (!top.empty() && (top.back() == '\n' || top.back() == '\r')) top.pop_back();
+    auto known = repos.find(top);
+    if (known == repos.end()) {
+      RepoRef rr{false, false, {}, top}; std::string ignored;
+      const bool is_sub = !entry_top.empty() && top.size() > entry_top.size() + 1 && top.compare(0, entry_top.size(), entry_top) == 0 && top[entry_top.size()] == '/';
+      if (is_sub) {
+        if (!git_output(entry_top, {"rev-parse", "--verify", "--quiet", ref + "^{commit}"}, &ignored)) rr.err_repo = entry_top;
+        else {
+          std::string sub_rel = top.substr(entry_top.size() + 1), sub_sha;
+          if (!git_output(entry_top, {"rev-parse", "--verify", "--quiet", ref + ":" + sub_rel}, &sub_sha)) { rr.ok = rr.missing = true; }
+          else {
+            while (!sub_sha.empty() && (sub_sha.back() == '\n' || sub_sha.back() == '\r')) sub_sha.pop_back();
+            if (git_output(top, {"rev-parse", "--verify", "--quiet", sub_sha + "^{commit}"}, &ignored)) { rr.ok = true; rr.resolved = sub_sha; }
+          }
+        }
+      } else if (git_output(top, {"rev-parse", "--verify", "--quiet", ref + "^{commit}"}, &ignored)) { rr.ok = true; rr.resolved = ref; }
+      known = repos.emplace(top, rr).first;
+    }
+    if (!known->second.ok) { fprintf(stderr, "coax: --changed %s: no such commit in %s\n", ref.c_str(), known->second.err_repo.c_str()); *bad = true; return false; }
+    if (known->second.missing) return false;
+    const std::string rel = canonical.size() > top.size() + 1 && canonical.compare(0, top.size(), top) == 0 ? canonical.substr(top.size() + 1) : tree_path(canonical);
+    return git_output(top, {"show", known->second.resolved + ":" + rel}, text);
+  };
+  std::map<size_t, bool> descriptor_same;
+  for (const ProcDecl *p : file->procs) {
+    if (root_only && !p->root_source) continue;
+    size_t region = file->src->generated.size();
+    for (size_t g = 0; g < file->src->generated.size(); g++)
+      if (p->loc.offset >= file->src->generated[g].start && p->loc.offset < file->src->generated[g].end) { region = g; break; }
+    const bool generated = region < file->src->generated.size();
+    const SourceUnit *u = source_unit_at(file->src, generated ? file->src->generated[region].directive : p->loc);
+    if (!u) { changed->insert(p); continue; }
+    UnitDiff &d = units[u];
+    if (!d.read) {
+      d.read = true;
+      vr_scan_decls(u->text, &d.now_decls, &d.now_norm);
+      bool bad = false;
+      if (!get_ref_text(u->canonical, &d.ref_text, &bad)) { if (bad) return false; d.absent = true; }
+      else vr_scan_decls(d.ref_text, &d.then_decls, &d.then_norm);
+    }
+    if (d.absent) { changed->insert(p); continue; }
+    if (generated) {
+      const int64_t doff = source_point(file->src, file->src->generated[region].directive).loc.offset;
+      std::vector<uint8_t> dbuf(u->text.size() + 16), rbuf(d.ref_text.size() + 16);
+      const coax_string dir = VRM_import_directive_text(vr_cstr(u->text), doff, {dbuf.data(), (int64_t)dbuf.size()});
+      if (!dir.count || !VRM_has_import_directive(vr_cstr(d.ref_text), dir, {rbuf.data(), (int64_t)rbuf.size()}) || region >= file->src->descriptor_inputs.size()) {
+        changed->insert(p); continue;
+      }
+      auto same = descriptor_same.find(region);
+      if (same == descriptor_same.end()) {
+        const std::string &path = file->src->descriptor_inputs[region];
+        std::string then, now; bool bad = false;
+        const bool in_ref = get_ref_text(std::filesystem::weakly_canonical(path).string(), &then, &bad);
+        if (bad) return false;
+        const bool rd = read_record(path, &now);
+        same = descriptor_same.emplace(region, in_ref && rd && then == now).first;
+      }
+      if (!same->second) changed->insert(p);
+      continue;
+    }
+    const int64_t at = source_point(file->src, p->loc).loc.offset;
+    if (VRM_proc_decl_changed({d.now_decls.data(), (int64_t)d.now_decls.size()}, {d.then_decls.data(), (int64_t)d.then_decls.size()}, at))
+      changed->insert(p);
+  }
+  return true;
+}
+
+static void write_killers(const std::string &path, const std::string &text) {
+  std::string temp = path + "." + std::to_string((long long)getpid());
+  if (!native_write(temp, text) || rename(temp.c_str(), path.c_str()) != 0) remove(temp.c_str());
+}
+
+enum : uint32_t { NM_NOT_RUN = 0, NM_SURVIVED = 1, NM_SURVIVED_PART = 2, NM_TRAP = 3, NM_REFUSAL = 4, NM_CRASH = 5, NM_TICKS = 6, NM_WALL = 7 };
+struct NativeMutants {
+  bool ran = false, for_left_out = false;
+  std::string why;
+  std::vector<uint32_t> outcome;
+  std::vector<int32_t> killer, rows;
+  std::vector<uint8_t> judged, left_ran;
+  size_t emitted = 0, checks = 0, runs = 0, first = 0;
+  double emit = 0, compile = 0, baseline = 0, run = 0;
+  std::chrono::steady_clock::time_point began;
+};
+static bool g_native_mutants_disagreed = false;
+
+static bool native_compiler_found() {
+  const char *cc = getenv("COAX_CC");
+  const std::string compiler = cc && *cc ? cc : "cc";
+  if (compiler.find('/') != std::string::npos) return access(compiler.c_str(), X_OK) == 0;
+  const char *path = getenv("PATH");
+  std::istringstream dirs(path && *path ? path : "/usr/bin:/bin");
+  for (std::string dir; std::getline(dirs, dir, ':');)
+    if (access(((dir.empty() ? "." : dir) + "/" + compiler).c_str(), X_OK) == 0) return true;
+  return false;
+}
+
+template <class Start, class Line, class Ended>
+static void native_mutant_pool(size_t tasks, uint64_t workers, double first_limit, Start start, Line line, Ended ended) {
+  struct Process { pid_t pid = -1; int fd = -1; size_t task = 0; std::string buffer; std::chrono::steady_clock::time_point began; double limit = 0; };
+  std::vector<Process> live; std::deque<size_t> again; size_t next = 0, held = 0;
+  JobSlots slots(workers);
+  auto finish = [&](size_t at, bool timed_out) {
+    Process p = std::move(live[at]); live.erase(live.begin() + (std::ptrdiff_t)at);
+    for (;;) { char chunk[65536]; const ssize_t got = read(p.fd, chunk, sizeof chunk); if (got < 0 && errno == EINTR) continue; if (got <= 0) break; p.buffer.append(chunk, (size_t)got); }
+    for (size_t nl; (nl = p.buffer.find('\n')) != std::string::npos; p.buffer.erase(0, nl + 1)) line(p.task, p.buffer.substr(0, nl));
+    close(p.fd); const int status = native_wait(p.pid);
+    if (ended(p.task, status, timed_out)) again.push_back(p.task);
+  };
+  for (;;) {
+    while ((next < tasks || !again.empty()) && live.size() < workers) {
+      if (live.size() >= held) { if (!slots.start()) break; held++; }
+      size_t task = !again.empty() ? (again.front()) : next++;
+      if (!again.empty()) again.pop_front();
+      const std::vector<std::string> args = start(task);
+      int fds[2]; pid_t pid = -1;
+      if (args.empty() || pipe(fds) != 0) { if (!args.empty()) ended(task, -1, false); continue; }
+      fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+      if (native_spawn(args, fds[1], &pid) != 0) { close(fds[0]); close(fds[1]); ended(task, -1, false); continue; }
+      close(fds[1]);
+      live.push_back({pid, fds[0], task, {}, std::chrono::steady_clock::now(), first_limit});
+    }
+    if (next >= tasks && again.empty()) while (held > live.size()) { slots.stop(); held--; }
+    if (live.empty()) { if (next >= tasks && again.empty()) break; continue; }
+    std::vector<pollfd> polls;
+    int wait_ms = (next < tasks || !again.empty()) && live.size() < workers ? 250 : -1;
+    for (const Process &p : live) {
+      polls.push_back(pollfd{p.fd, POLLIN, 0});
+      const double left = p.limit - seconds_since(p.began);
+      const int ms = left <= 0 ? 0 : left > 3600 ? 3600000 : (int)(left * 1000) + 1;
+      if (wait_ms < 0 || ms < wait_ms) wait_ms = ms;
+    }
+    const int ready = poll(polls.data(), (nfds_t)polls.size(), wait_ms);
+    if (ready < 0 && errno != EINTR) break;
+    for (size_t at = live.size(); at-- > 0;) {
+      Process &p = live[at];
+      if (ready > 0 && polls[at].revents) {
+        char chunk[65536]; const ssize_t got = read(p.fd, chunk, sizeof chunk);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) { finish(at, false); continue; }
+        p.buffer.append(chunk, (size_t)got);
+        for (size_t nl; (nl = p.buffer.find('\n')) != std::string::npos; p.buffer.erase(0, nl + 1)) {
+          const double lim = line(p.task, p.buffer.substr(0, nl));
+          if (lim >= 0) { p.began = std::chrono::steady_clock::now(); p.limit = lim; }
+        }
+        continue;
+      }
+      if (seconds_since(p.began) >= p.limit) { kill(p.pid, SIGKILL); finish(at, true); }
+    }
+  }
+  for (const Process &p : live) { kill(p.pid, SIGKILL); close(p.fd); native_wait(p.pid); }
+}
+struct VrKeySet {
+  std::vector<std::string> op_s, on_s, cp_s, cn_s;
+  std::vector<coax_string> mkeys, ckeys;
+  zvec<uint8_t> bytes;
+};
+static void vr_make_keys(const File *file, const std::vector<coax_t_VRM_Mutant> &vmuts, VrKeySet *ks) {
+  const size_t mc = vmuts.size(), cc = (size_t)file->checks.count;
+  ks->op_s.resize(mc); ks->on_s.resize(mc); ks->cp_s.resize(cc); ks->cn_s.resize(cc);
+  std::vector<coax_string> ops(mc), ons(mc), cps(cc), cns(cc);
+  size_t est = 64;
+  for (size_t i = 0; i < mc; i++) {
+    if (vmuts[i].owner_proc) {
+      const auto *p = (const ProcDecl *)file_ag_object(file, vmuts[i].owner_proc);
+      ks->op_s[i] = source_point(file->src, p->loc).path;
+      ks->on_s[i] = to_std(p->name);
+    }
+    ops[i] = vr_cstr(ks->op_s[i]); ons[i] = vr_cstr(ks->on_s[i]);
+    est += ks->op_s[i].size() + ks->on_s[i].size() + (size_t)vmuts[i].what.count + 32;
+  }
+  for (size_t c = 0; c < cc; c++) {
+    ks->cp_s[c] = source_point(file->src, file->checks[(int32_t)c]->loc).path;
+    ks->cn_s[c] = to_std(file->checks[(int32_t)c]->name);
+    cps[c] = vr_cstr(ks->cp_s[c]); cns[c] = vr_cstr(ks->cn_s[c]);
+    est += ks->cp_s[c].size() + ks->cn_s[c].size() + 8;
+  }
+  ks->mkeys.resize(mc); ks->ckeys.resize(cc);
+  for (size_t bc = est;; bc *= 2) {
+    ks->bytes.resize(bc);
+    if (VRM_build_keys({vmuts.data(), (int64_t)mc}, {ops.data(), (int64_t)mc}, {ons.data(), (int64_t)mc},
+                       {cps.data(), (int64_t)cc}, {cns.data(), (int64_t)cc},
+                       {ks->mkeys.data(), (int64_t)mc}, {ks->ckeys.data(), (int64_t)cc}, {ks->bytes.data(), (int64_t)bc})) break;
+  }
+}
+
+static void native_mutants(File *file, const std::vector<Mutant> &mutants, const std::vector<coax_t_VRM_Mutant> &vmuts,
+                           const std::vector<size_t> &owned, const std::vector<uint64_t> &base,
+                           const std::vector<std::vector<const ProcDecl *>> &paths, bool selective,
+                           std::vector<int64_t> *hints, const std::vector<int64_t> &likely8, const std::vector<int64_t> &likely_counts,
+                           const MutationOptions &opt, NativeMutants *native, const std::vector<uint8_t> &cannot) {
+  const size_t total = mutants.size(), checks = (size_t)file->checks.count;
+  bool left = false;
+  for (uint8_t c : cannot) left = left || c;
+  auto left_out = [&](int32_t c) { return (size_t)c < cannot.size() && cannot[(size_t)c]; };
+  native->left_ran.assign(total, 0); native->outcome.assign(total, NM_NOT_RUN);
+  native->killer.assign(total, -1); native->judged.assign(checks, 0); native->rows.assign(checks, -1);
+  native->checks = checks; native->began = std::chrono::steady_clock::now();
+  struct Said {
+    NativeMutants *native; const std::vector<size_t> *owned;
+    ~Said() {
+      if (g_json_errors) return;
+      if (!native->ran) {
+        if (native->why.empty()) return;
+        if (native->for_left_out) fprintf(stderr, "coax: mutate: native code cannot run the mutants (%s), so no check the evaluator cannot run decides a mutant\n", native->why.c_str());
+        else fprintf(stderr, "coax: mutate --native: %s; the evaluator runs every mutant's checks, as without --native\n", native->why.c_str());
+        return;
+      }
+      const char *trace = getenv("COAX_NATIVE_MUTANTS_TRACE");
+      if (!trace || !*trace) return;
+      size_t counts[8] = {}, judged = 0;
+      for (size_t i : *owned) counts[native->outcome[i] < 8 ? native->outcome[i] : 0]++;
+      for (uint8_t j : native->judged) judged += j;
+      fprintf(stderr, "coax: native mutants: %zu of %zu mutants have a switch, %zu of %zu checks run natively; %zu killed"
+              " (%zu trap, %zu refusal, %zu crash, %zu ticks, %zu wall), %zu survived, %zu survived what ran, %zu not run;"
+              " %zu checks run, %zu mutants killed by the first; emit %.2f s, compile %.2f s, baseline %.2f s, mutants %.2f s\n",
+              native->emitted, owned->size(), judged, native->checks, counts[3] + counts[4] + counts[5] + counts[6] + counts[7],
+              counts[3], counts[4], counts[5], counts[6], counts[7], counts[1], counts[2], counts[0],
+              native->runs, native->first, native->emit, native->compile, native->baseline, native->run);
+    }
+  } said{native, &owned};
+  if (owned.empty()) return;
+  if (!native_compiler_found()) { native->why = "no C compiler ($COAX_CC, else cc, is not on PATH)"; return; }
+  NativeCheckCPlan plan;
+  if (!native_plan(file, std::vector<bool>(checks, true), TEST_STEPS, &plan, &native->why)) { native->why = "the checks can't be emitted (" + native->why + ")"; return; }
+  if (plan.checks.empty()) { native->why = "the checks can't be emitted (no check native code can hold)"; return; }
+  for (size_t row = 0; row < plan.checks.size(); row++) native->rows[(size_t)plan.checks[row].declaration_index] = (int32_t)row;
+
+  NativeMutantPlan sites;
+  for (size_t i : owned) {
+    const Mutant &mu = mutants[i];
+    if (mu.site) sites.sites.push_back({(uint64_t)i + 1, mu.site_expr, mu.site_stmt, mu.site, mu.apply, mu.undo});
+  }
+  EmitOptions opts = g_native_opts;
+  opts.wrapping = opts.library = opts.debug_info = opts.notes = opts.metal = opts.cuda = opts.metal_compute = false; opts.split = 0;
+  auto t0 = std::chrono::steady_clock::now();
+  const char *parts_env = getenv("COAX_NATIVE_CHECKS_PARTS");
+  const size_t parts = parts_env && *parts_env ? (size_t)strtoull(parts_env, nullptr, 10) : (size_t)std::min<uint64_t>(available_cores(), 32);
+  const std::vector<std::string> units = emit_check_binary_c(file, opts, plan, parts, &sites);
+  native->emit = seconds_since(t0);
+  std::vector<uint8_t> has_switch(total, 0);
+  for (size_t k = 0; k < sites.sites.size(); k++) if (sites.emitted[k]) { has_switch[(size_t)sites.sites[k].id - 1] = 1; native->emitted++; }
+  if (!native->emitted) { native->why = "no mutation site of this run is in code the check binary holds"; return; }
+
+  const char *tmp = getenv("TMPDIR");
+  std::string dir = std::string(tmp && *tmp ? tmp : "/tmp") + "/coax-native-mutants.XXXXXX";
+  if (!mkdtemp(dir.data())) { native->why = "no temporary directory"; return; }
+  struct Cleanup { std::string dir; ~Cleanup() { std::error_code ec; if (!getenv("COAX_NATIVE_MUTANTS_KEEP")) std::filesystem::remove_all(dir, ec); else fprintf(stderr, "coax: native mutants: kept in %s\n", dir.c_str()); } } cleanup{dir};
+  t0 = std::chrono::steady_clock::now();
+  std::string exe, compile_why;
+  if (!native_compile(units, dir, &exe, &compile_why)) {
+    native->why = compile_why.empty() ? "the C compiler failed on the mutant binary (a coax bug; COAX_NATIVE_MUTANTS_KEEP=1 keeps it)" : compile_why;
+    return;
+  }
+  native->compile = seconds_since(t0);
+  uint64_t jobs = opt.jobs ? opt.jobs : job_cap("COAX_MUTATE_JOBS", std::min<uint64_t>(available_cores(), 1024));
+  if (uint64_t v = vr_env_count("COAX_NATIVE_MUTANTS_JOBS")) jobs = v;
+  double check_seconds = 120;
+  if (const char *s = getenv("COAX_CHECK_SECONDS")) { double v = strtod(s, nullptr); if (v > 0) check_seconds = v; }
+
+  const size_t rows = plan.checks.size();
+  std::vector<uint64_t> ticks(rows, 0); std::vector<double> seconds(rows, 0); std::vector<uint8_t> passed(rows, 0);
+  {
+    t0 = std::chrono::steady_clock::now();
+    const size_t slices = (size_t)std::max<uint64_t>(1, std::min<uint64_t>(jobs, rows));
+    struct Slice { size_t start; int64_t current = -1; std::chrono::steady_clock::time_point began; };
+    std::vector<Slice> slice(slices); for (size_t w = 0; w < slices; w++) slice[w].start = w;
+    native_mutant_pool(slices, slices, check_seconds,
+      [&](size_t w) -> std::vector<std::string> { slice[w].current = -1; return slice[w].start >= rows ? std::vector<std::string>{} : std::vector<std::string>{exe, std::to_string(slice[w].start), std::to_string(slices)}; },
+      [&](size_t w, const std::string &text) -> double {
+        Slice &k = slice[w];
+        const auto bl = VRM_nm_parse_base_line(vr_cstr(text));
+        if (bl.kind == 1) { k.current = bl.row; k.began = std::chrono::steady_clock::now(); return check_seconds; }
+        if (k.current < 0 || (size_t)k.current >= rows) return -1;
+        if (bl.kind == 2) ticks[(size_t)k.current] = bl.ticks;
+        else if (bl.kind == 3) { passed[(size_t)k.current] = 1; seconds[(size_t)k.current] = seconds_since(k.began); k.start = (size_t)k.current + slices; k.current = -1; }
+        return -1;
+      },
+      [&](size_t w, int, bool) -> bool { Slice &k = slice[w]; if (k.current < 0) return false; k.start = (size_t)k.current + slices; return k.start < rows; });
+    native->baseline = seconds_since(t0);
+  }
+  size_t judged = 0;
+  for (size_t row = 0; row < rows; row++) if (passed[row]) { native->judged[(size_t)plan.checks[row].declaration_index] = 1; judged++; }
+  if (!judged) { native->why = "no check passed as native code"; return; }
+
+  std::vector<int64_t> cheap(checks); for (size_t i = 0; i < checks; i++) cheap[i] = (int64_t)i;
+  std::stable_sort(cheap.begin(), cheap.end(), [&](int64_t a, int64_t b) { return base[(size_t)a] < base[(size_t)b]; });
+  struct Schedule { std::string path; bool whole = true; std::vector<int64_t> order; };
+  auto schedule_line = [&](int64_t c) { const size_t row = (size_t)native->rows[(size_t)c]; return std::to_string(row) + " " + std::to_string((unsigned long long)NM_tick_limit(ticks[row])) + "\n"; };
+  std::map<const ProcDecl *, Schedule> schedules;
+  bool left_judged = true;
+  for (size_t c = 0; c < checks; c++) if (left_out((int32_t)c) && !native->judged[c]) left_judged = false;
+  for (size_t i : owned) {
+    if (!has_switch[i]) continue;
+    const ProcDecl *owner = mutants[i].owner;
+    if (schedules.count(owner)) continue;
+    std::vector<uint8_t> enters(checks, 0);
+    for (size_t c = 0; c < checks; c++) enters[c] = !owner || std::find(paths[c].begin(), paths[c].end(), owner) != paths[c].end();
+    std::vector<int64_t> later(checks), ord(checks);
+    const auto ns = VRM_nm_build_schedule((int64_t)checks, owner ? owner->ck_id : 0, selective, {cheap.data(), (int64_t)checks},
+                                          {(const bool *)enters.data(), (int64_t)checks}, {(const bool *)cannot.data(), (int64_t)checks},
+                                          {(const bool *)native->judged.data(), (int64_t)checks}, {later.data(), (int64_t)checks}, {ord.data(), (int64_t)checks});
+    ord.resize((size_t)std::max<int64_t>(0, ns.count));
+    Schedule s{dir + "/schedule" + std::to_string(schedules.size()), ns.whole, std::move(ord)};
+    std::string text; for (int64_t c : s.order) text += schedule_line(c);
+    if (!native_write(s.path, text)) { native->why = "can't write a schedule"; return; }
+    schedules.emplace(owner, std::move(s));
+  }
+  std::vector<size_t> work;
+  for (size_t i : owned) if (has_switch[i] && !schedules[mutants[i].owner].order.empty()) work.push_back(i);
+  struct Run { int64_t current = -1; uint32_t stop = 0; bool survived = false; size_t began = 0; std::string own; };
+  std::vector<Run> runs(work.size());
+  const bool fixed_order = opt.trace || opt.source_order;
+  std::map<const ProcDecl *, std::vector<int64_t>> found;
+  auto row_seconds = [&](int64_t row) { return (double)NM_wall_ms((uint64_t)((row >= 0 && (size_t)row < rows ? seconds[(size_t)row] : 0) * 1000)) / 1000.0; };
+  t0 = std::chrono::steady_clock::now();
+  native_mutant_pool(work.size(), std::max<uint64_t>(1, std::min<uint64_t>(jobs, work.size())), check_seconds,
+    [&](size_t t) -> std::vector<std::string> {
+      const size_t i = work[t]; const Schedule &s = schedules[mutants[i].owner];
+      std::string schedule = s.path;
+      const int64_t hint = hints->empty() ? -1 : (*hints)[i];
+      const coax_rv_s64 lk = !likely_counts.empty() ? coax_rv_s64{&likely8[i * 8], likely_counts[i]} : coax_rv_s64{nullptr, 0};
+      auto &fc = found[mutants[i].owner]; if (fc.empty()) fc.assign(checks, 0);
+      std::vector<uint8_t> usched(s.order.size()); int64_t ahead8[8];
+      const int64_t an = VRM_nm_lead(fixed_order, hint, {s.order.data(), (int64_t)s.order.size()}, {(const bool *)cannot.data(), (int64_t)checks},
+                                     lk, {fc.data(), (int64_t)checks}, {(bool *)usched.data(), (int64_t)usched.size()}, {ahead8, 8});
+      if (an > 0) {
+        std::string text;
+        for (int64_t a = 0; a < an; a++) text += schedule_line(ahead8[a]);
+        for (int64_t c : s.order) if (std::find(ahead8, ahead8 + an, c) == ahead8 + an) text += schedule_line(c);
+        runs[t].own = dir + "/mutant" + std::to_string(i);
+        if (native_write(runs[t].own, text)) schedule = runs[t].own; else runs[t].own.clear();
+      }
+      std::vector<std::string> args = {exe, "m", std::to_string(i + 1), schedule};
+      if (hint >= 0 && (size_t)hint < checks && !left_out((int32_t)hint) && native->judged[(size_t)hint]) args.push_back(std::to_string(native->rows[(size_t)hint]));
+      return args;
+    },
+    [&](size_t t, const std::string &text) -> double {
+      Run &r = runs[t];
+      const auto ml = VRM_nm_parse_mutant_line(vr_cstr(text));
+      if (ml.kind == 1) { r.current = ml.row; r.began++; return row_seconds(r.current); }
+      if (ml.kind == 2) r.stop = NM_TRAP;
+      else if (ml.kind == 3) r.stop = NM_REFUSAL;
+      else if (ml.kind == 4) r.stop = NM_TICKS;
+      else if (ml.kind == 5) r.survived = true;
+      return -1;
+    },
+    [&](size_t t, int status, bool timed_out) -> bool {
+      Run &r = runs[t]; const size_t i = work[t]; const Schedule &s = schedules[mutants[i].owner];
+      if (!r.own.empty()) remove(r.own.c_str());
+      native->runs += r.began;
+      if (r.survived && status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) { native->outcome[i] = s.whole ? NM_SURVIVED : NM_SURVIVED_PART; return false; }
+      if (r.current < 0 || (size_t)r.current >= rows) return false;
+      native->outcome[i] = timed_out ? NM_WALL : r.stop ? r.stop : NM_CRASH;
+      native->killer[i] = (int32_t)plan.checks[(size_t)r.current].declaration_index;
+      auto &fc = found[mutants[i].owner]; if (fc.empty()) fc.assign(checks, 0);
+      fc[(size_t)native->killer[i]]++;
+      if (r.began == 1) native->first++;
+      return false;
+    });
+  native->run = seconds_since(t0); native->ran = true;
+  for (size_t i : owned) {
+    const bool through = native->outcome[i] == NM_SURVIVED || native->outcome[i] == NM_SURVIVED_PART;
+    const bool by_left = VRM_nm_killed(native->outcome[i]) && native->killer[i] >= 0 && left_out(native->killer[i]);
+    native->left_ran[i] = left && left_judged && has_switch[i] && (through || by_left);
+    if (VRM_nm_killed(native->outcome[i])) { if (hints->empty()) hints->assign(total, -1); (*hints)[i] = native->killer[i]; }
+  }
+  if (const char *report = getenv("COAX_NATIVE_MUTANTS_REPORT")) if (*report) {
+    VrKeySet ks; vr_make_keys(file, vmuts, &ks);
+    std::string text;
+    for (size_t i : owned) {
+      const int32_t k = native->killer[i];
+      std::string cname = k >= 0 ? to_std(file->checks[k]->name) : "";
+      for (char &ch : cname) if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+      text += std::to_string(i) + "\t" + vr_str(VRM_nm_outcome_name(native->outcome[i])) + "\t" + cname + "\t" + vr_str(ks.mkeys[i]) + "\n";
+    }
+    if (!native_write(report, text)) fprintf(stderr, "coax: native mutants: cannot write '%s'\n", report);
+  }
+}
+static void native_mutants_record(const std::string &path, const std::string &confirmed, const VrKeySet &ks,
+                                  const std::vector<size_t> &owned, const NativeMutants &native) {
+  std::string old; read_record(path, &old);
+  std::vector<int64_t> own64(owned.begin(), owned.end()), kil64(native.killer.begin(), native.killer.end());
+  std::vector<uint8_t> obuf(old.size() + confirmed.size() + ks.bytes.size() * 2 + 256);
+  const coax_string merged = VRM_merge_native_killers(vr_cstr(old), vr_cstr(confirmed),
+      {ks.mkeys.data(), (int64_t)ks.mkeys.size()}, {ks.ckeys.data(), (int64_t)ks.ckeys.size()},
+      {own64.data(), (int64_t)own64.size()}, {native.outcome.data(), (int64_t)native.outcome.size()},
+      {kil64.data(), (int64_t)kil64.size()}, {obuf.data(), (int64_t)obuf.size()});
+  write_killers(path, vr_str(merged));
+}
+
+static void native_mutants_compare(const File *file, const std::vector<Mutant> &mutants, const std::vector<size_t> &owned,
+                                   const std::vector<MutantResult> &results, NativeMutants &native, const MutationOptions &opt) {
+  if (!native.ran) return;
+  size_t agree = 0, limits = 0, disagree = 0, apart = 0;
+  for (size_t i : owned) {
+    const MutantResult &r = results[i];
+    const uint32_t evaluator = r.killer < 0 ? 0 : r.stop == 2 ? 2 : 1;
+    const bool same = r.killer >= 0 && r.killer == native.killer[i];
+    const bool ran = r.killer >= 0 && (size_t)r.killer < native.judged.size() && native.judged[(size_t)r.killer];
+    const uint32_t verdict = NM_compare(native.outcome[i], same, ran, evaluator);
+    if (verdict == 0) agree++; else if (verdict == 1) limits++; else if (verdict == 3) apart++; else if (verdict == 2) disagree++;
+    if (g_json_errors || (verdict != 2 && !(verdict == 1 && opt.stats))) continue;
+    const Mutant &mu = mutants[i];
+    const auto point = source_point(file->src, diagnostic_loc(file->src, mu.loc));
+    const std::string ntxt = vr_str(VRM_nm_outcome_name(native.outcome[i])) + (native.killer[i] >= 0 ? " in '" + to_std(file->checks[native.killer[i]]->name) + "'" : "");
+    const std::string etxt = r.killer < 0 ? "survived" : std::string(r.stop == 2 ? "stopped at its own limit in '" : "killed by '") + to_std(file->checks[r.killer]->name) + "'";
+    fprintf(stderr, verdict == 2 ? "coax: native mutants disagree with the evaluator: mutant %zu (%s:%d:%d: %s): native code: %s; the evaluator: %s\n"
+                                 : "native-mutant-limits %zu %s:%d:%d: %s: native code: %s; the evaluator: %s\n",
+            i, point.path.c_str(), point.loc.line, point.loc.col, mu.what.c_str(), ntxt.c_str(), etxt.c_str());
+  }
+  if (disagree) g_native_mutants_disagreed = true;
+  if (disagree && !g_json_errors)
+    fprintf(stderr, "coax: native mutants: %zu disagreement%s with the evaluator: a coax bug in the native path. Every verdict in the report is the evaluator's.\n",
+            disagree, disagree == 1 ? "" : "s");
+  if (opt.stats && !g_json_errors)
+    fprintf(stderr, "native-mutants agree=%zu limits=%zu disagree=%zu not-compared=%zu emit=%.2f compile=%.2f baseline=%.2f run=%.2f after-baseline=%.2f\n",
+            agree, limits, disagree, apart, native.emit, native.compile, native.baseline, native.run, seconds_since(native.began));
+}
+
+struct MutationBaseline {
+  std::vector<uint64_t> base;
+  std::vector<std::vector<const ProcDecl *>> paths;
+  coax_t_VRM_Facts facts{};
+  double seconds = 0;
+  uint64_t steps = 0;
+  const std::set<const ProcDecl *> *changed = nullptr;
+  std::vector<std::string> cannot;
+};
+
+static coax_t_VRM_DiscoverSummary vr_discover_unit(const File *file, const std::vector<coax_t_AG_Node> &nodes,
+                                                   const std::string &unit, const std::set<const ProcDecl *> *changed, bool root_only,
+                                                   std::vector<coax_t_VRM_Mutant> *out_vmuts, std::vector<int64_t> *out_unr, zvec<uint8_t> *tbytes) {
+  const auto types = file_ag_types(file);
+  std::vector<int64_t> pids, cids;
+  std::vector<uint8_t> in_u, chg;
+  for (const ProcDecl *p : file->procs) {
+    pids.push_back(p->ck_id);
+    in_u.push_back(unit.empty() || source_point(file->src, p->loc).path == unit);
+    chg.push_back(changed ? changed->count(p) != 0 : 0);
+  }
+  for (const CheckDecl *c : file->checks) cids.push_back(c->ck_id);
+  const size_t nn = nodes.size() + 1, tn = (size_t)types.count + 1;
+  for (size_t mc = 128, uc = std::max<size_t>(pids.size() + 4, 16), bc = 16384;; mc *= 2, bc *= 2) {
+    std::vector<uint8_t> rproc(nn), rtype(tn);
+    out_vmuts->resize(mc); out_unr->resize(uc); tbytes->resize(bc);
+    const auto s = VRM_discover({nodes.data(), (int64_t)nodes.size()}, types, {pids.data(), (int64_t)pids.size()}, {cids.data(), (int64_t)cids.size()},
+                                {(const bool *)in_u.data(), (int64_t)in_u.size()}, changed != nullptr, {(const bool *)chg.data(), (int64_t)chg.size()},
+                                root_only, {(bool *)rproc.data(), (int64_t)nn}, {(bool *)rtype.data(), (int64_t)tn},
+                                {out_vmuts->data(), (int64_t)mc}, {out_unr->data(), (int64_t)uc}, {tbytes->data(), (int64_t)bc});
+    if (s.capacity_exceeded) continue;
+    out_vmuts->resize((size_t)s.mutant_count);
+    out_unr->resize((size_t)s.unreached_count);
+    return s;
+  }
+}
+static int mutate_unit(Arena *arena, File *file, const MutationOptions &opt, const std::string &unit,
+                       const MutationBaseline &baseline, std::string *killers) {
+  const bool merging = !opt.merge.empty(), sharded = opt.shards != 0;
+  const auto synced = vr_sync_nodes(file);
+  std::vector<coax_t_VRM_Mutant> vmuts; std::vector<int64_t> unr_ids; zvec<uint8_t> dbytes;
+  const auto disc = vr_discover_unit(file, synced, unit, baseline.changed, opt.root_only, &vmuts, &unr_ids, &dbytes);
+  if (disc.invalid_spatial) { g_evidence.infrastructure = true; fprintf(stderr, "coax: incomplete or inconsistent spatial mutation metadata\n"); return 1; }
+  if (disc.spatial_eligible || disc.spatial_no_alternative || disc.spatial_unsupported)
+    fprintf(stderr, "spatial operators: %lld eligible token mutations, %lld no admitted alternate, %lld unsupported unary operations\n",
+            (long long)disc.spatial_eligible, (long long)disc.spatial_no_alternative, (long long)disc.spatial_unsupported);
+  const size_t total = vmuts.size();
+  std::vector<Mutant> mutants; mutants.reserve(total);
+  for (const auto &vm : vmuts) mutants.push_back(vr_bind_mutant(arena, file, vm));
+
+  std::string fingerprint;
+  if (merging || sharded) {
+    std::vector<std::string> mpaths_s(total); std::vector<coax_string> mpaths(total); std::vector<coax_t_AG_Loc> mlocs(total);
+    for (size_t i = 0; i < total; i++) {
+      auto pt = source_point(file->src, diagnostic_loc(file->src, mutants[i].loc));
+      mpaths_s[i] = std::move(pt.path); mpaths[i] = vr_cstr(mpaths_s[i]);
+      mlocs[i] = {pt.loc.line, pt.loc.col, pt.loc.offset};
+    }
+    uint8_t fp16[16];
+    fingerprint = vr_str(VRM_fingerprint(vr_cstr(COAX_RELEASE_VERSION), vr_cstr(file->execution_profile), vr_cstr(file->src->text),
+        opt.root_only, vr_cstr(unit), vr_cstr(opt.changed), {vmuts.data(), (int64_t)total}, {mpaths.data(), (int64_t)total}, {mlocs.data(), (int64_t)total}, {fp16, 16}));
+  }
+  coax_t_VRM_Facts facts = baseline.facts;
+  std::vector<MutantResult> results(total);
+  std::vector<size_t> owned;
+  NativeMutants native;
+  bool left = false;
+  VrKeySet ks;
+  const bool need_keys = !opt.killers.empty();
+  if (need_keys) vr_make_keys(file, vmuts, &ks);
+
+  if (merging) {
+    std::vector<std::string> rtexts_s(opt.merge.size());
+    std::vector<coax_string> rpaths(opt.merge.size()), rtexts(opt.merge.size());
+    for (size_t ri = 0; ri < opt.merge.size(); ri++) {
+      if (!read_record(opt.merge[ri], &rtexts_s[ri])) { fprintf(stderr, "coax: cannot read shard record '%s'\n", opt.merge[ri].c_str()); g_evidence.infrastructure = true; return 1; }
+      rpaths[ri] = vr_cstr(opt.merge[ri]); rtexts[ri] = vr_cstr(rtexts_s[ri]);
+    }
+    std::vector<uint8_t> seen_sh(65537, 0), ebuf(4096);
+    std::vector<coax_t_VRM_Slot> mslots(total + 1);
+    const auto mr = VRM_merge_shards({rpaths.data(), (int64_t)rpaths.size()}, {rtexts.data(), (int64_t)rtexts.size()}, vr_cstr(fingerprint),
+                                     (int64_t)total, {(bool *)seen_sh.data(), (int64_t)seen_sh.size()}, {mslots.data(), (int64_t)mslots.size()}, {ebuf.data(), (int64_t)ebuf.size()});
+    if (!mr.ok) { fwrite(mr.error_msg.data, 1, (size_t)mr.error_msg.count, stderr); g_evidence.infrastructure = true; return 1; }
+    facts = mr.facts;
+    for (size_t i = 0; i < total; i++) {
+      results[i] = {(int32_t)mslots[i].killer, (int32_t)mslots[i].done, mslots[i].invocations, mslots[i].skipped, mslots[i].stop};
+      owned.push_back(i);
+    }
+  } else {
+    for (size_t i = 0; i < total; i++) if (!sharded || VRM_shard_owns(i, opt.shard, opt.shards)) owned.push_back(i);
+    std::vector<int64_t> hints, likely8, likely_counts;
+    if (need_keys) {
+      hints.assign(total, -1); likely8.assign(total * 8 + 1, 0); likely_counts.assign(total + 1, 0);
+      std::string ktext;
+      if (read_record(opt.killers, &ktext) && !ktext.empty()) {
+        const size_t rcap = (size_t)std::count(ktext.begin(), ktext.end(), '\n') + 8, ccap = (size_t)file->checks.count + 1;
+        std::vector<coax_string> rkeys(rcap); std::vector<int64_t> rchecks(rcap), fscr(ccap);
+        VRM_parse_killers(vr_cstr(ktext), {ks.mkeys.data(), (int64_t)total}, {ks.ckeys.data(), (int64_t)ks.ckeys.size()},
+                          {rkeys.data(), (int64_t)rcap}, {rchecks.data(), (int64_t)rcap}, {fscr.data(), (int64_t)ccap},
+                          {hints.data(), (int64_t)total}, {likely8.data(), (int64_t)likely8.size()}, {likely_counts.data(), (int64_t)likely_counts.size()});
+      }
+    }
+    std::vector<uint8_t> cannot((size_t)file->checks.count, 0), by_left(total, 0);
+    for (size_t c = 0; c < baseline.cannot.size() && c < cannot.size(); c++) cannot[c] = !baseline.cannot[c].empty();
+    for (uint8_t c : cannot) left = left || c;
+    native.for_left_out = !opt.native;
+    if (opt.native || left)
+      native_mutants(file, mutants, vmuts, owned, baseline.base, baseline.paths, facts.selective, &hints, likely8, likely_counts, opt, &native, cannot);
+    std::vector<size_t> evaluated;
+    for (size_t i : owned) {
+      by_left[i] = left && native.ran && VRM_nm_killed(native.outcome[i]) && native.killer[i] >= 0 && cannot[(size_t)native.killer[i]];
+      if (!by_left[i]) evaluated.push_back(i);
+    }
+    if (opt.native && native.ran && need_keys && !sharded) native_mutants_record(opt.killers, *killers, ks, owned, native);
+    std::vector<int64_t> cheap;
+    if (!opt.source_order && !opt.trace) {
+      for (int32_t i = 0; i < file->checks.count; i++) cheap.push_back(i);
+      std::stable_sort(cheap.begin(), cheap.end(), [&](int64_t a, int64_t b) { return baseline.base[(size_t)a] < baseline.base[(size_t)b]; });
+    }
+    MutationRun run{file, &mutants, &baseline.base, &baseline.paths, facts.selective, hints.empty() ? nullptr : &hints,
+                    likely8.empty() || cheap.empty() ? nullptr : &likely8, likely_counts.empty() || cheap.empty() ? nullptr : &likely_counts,
+                    cheap.empty() ? nullptr : &cheap, nullptr, nullptr, left ? &cannot : nullptr};
+    const uint64_t jobs = opt.jobs ? opt.jobs : job_cap("COAX_MUTATE_JOBS", std::min<uint64_t>(available_cores(), 1024));
+    const char *every_env = getenv("COAX_MUTATE_CHUNK_ALL");
+    const bool every = every_env && *every_env && strcmp(every_env, "0") != 0;
+    std::vector<uint8_t> chunked(total, 0);
+    for (size_t i : owned) chunked[i] = MS_chunked(native.ran, native.ran ? native.outcome[i] : 0, every);
+    const MutationWork work = plan_work(run, evaluated, chunked, jobs);
+    const uint64_t workers = std::min<uint64_t>(jobs, work.items.size());
+    if (!evaluate_work(run, evaluated, work, workers, &results)) { g_evidence.infrastructure = true; return 1; }
+    for (size_t i : owned) {
+      const bool ran = native.ran && native.left_ran[i];
+      const uint32_t verdict = MS_verdict(results[i].killer >= 0, by_left[i], left, ran);
+      if (by_left[i]) { results[i] = MutantResult{}; results[i].killer = native.killer[i]; results[i].done = 1; }
+      else if (verdict == 2) results[i].killer = -2;
+    }
+    if (opt.stats && !work.chunked.empty())
+      fprintf(stderr, "mutation-chunks %zu mutant%s in %zu chunk%s, at most %llu worker%s at once\n", work.chunked.size(),
+              work.chunked.size() == 1 ? "" : "s", work.chunks.size(), work.chunks.size() == 1 ? "" : "s", (unsigned long long)workers, workers == 1 ? "" : "s");
+    if (opt.native) native_mutants_compare(file, mutants, owned, results, native, opt);
+  }
+  if (opt.trace) for (size_t i : owned) fprintf(stderr, "mutation-outcome %zu %d\n", i, results[i].killer);
+  std::vector<coax_t_VRM_Slot> rslots(total);
+  for (size_t i = 0; i < total; i++) rslots[i] = {results[i].killer, results[i].invocations, results[i].skipped, results[i].stop, results[i].done};
+  if (need_keys && !sharded) {
+    std::vector<uint8_t> kbuf(ks.bytes.size() * 2 + 256);
+    *killers += vr_str(VRM_format_killer_lines({ks.mkeys.data(), (int64_t)total}, {ks.ckeys.data(), (int64_t)ks.ckeys.size()}, {rslots.data(), (int64_t)total}, {kbuf.data(), (int64_t)kbuf.size()}));
+  }
+  uint64_t invocations = 0, skipped = 0;
+  std::vector<const Mutant *> survivors, undecided;
+  size_t equivalent = 0;
+  for (size_t i : owned) {
+    invocations += results[i].invocations; skipped += results[i].skipped;
+    if (results[i].killer >= 0) continue;
+    if (results[i].killer == -2) { undecided.push_back(&mutants[i]); continue; }
+    if (VRM_marked_equivalent(vr_cstr(file->src->text), mutants[i].loc.offset)) equivalent++;
+    else survivors.push_back(&mutants[i]);
+  }
+  std::string unreached;
+  std::vector<const ProcDecl *> unreached_procs;
+  for (int64_t pid : unr_ids) {
+    const auto *p = (const ProcDecl *)file_ag_object(file, pid);
+    unreached += (unreached.empty() ? "" : ", ") + to_std(p->name);
+    unreached_procs.push_back(p);
+  }
+  FILE *report = sharded ? stderr : stdout;
+  if (sharded) {
+    uint8_t fbuf[256];
+    const coax_string fln = VRM_facts_line(vr_cstr(fingerprint), (int64_t)total, opt.shards, facts, opt.root_only, {fbuf, sizeof fbuf});
+    std::vector<int64_t> own64(owned.begin(), owned.end());
+    std::vector<uint8_t> srec(owned.size() * 64 + 512);
+    const coax_string srt = VRM_format_shard_record(opt.shard, opt.shards, fln, {own64.data(), (int64_t)own64.size()}, {rslots.data(), (int64_t)total}, {srec.data(), (int64_t)srec.size()});
+    fwrite(srt.data, 1, (size_t)srt.count, stdout); fflush(stdout);
+  }
+  {
+    std::vector<uint8_t> scbuf(unit.size() + opt.changed.size() + 512);
+    const coax_string sct = VRR_format_mutate_scopes(opt.root_only, vr_cstr(unit), baseline.changed != nullptr, vr_cstr(opt.changed), disc.changed_procs, disc.scope_procs, {scbuf.data(), (int64_t)scbuf.size()});
+    if (sct.count > 0) fwrite(sct.data, 1, (size_t)sct.count, report);
+  }
+  if (g_diagnostics_json) {
+    for (const Mutant *mu : survivors)
+      error_at(file->src, mu->loc, "E0414", "mutant survived: " + mu->what, "add a check that fails for this change, or end the line with '// mutant: equivalent' if it can't change behavior");
+    for (const ProcDecl *p : unreached_procs)
+      error_at(file->src, p->loc, "E0415", "'" + to_std(p->name) + "' is not reached by any check", "call it from a #test or #forall");
+  } else {
+    for (const Mutant *mu : survivors) {
+      const auto point = source_point(file->src, diagnostic_loc(file->src, mu->loc));
+      fprintf(report, "%s:%d:%d: mutant survived: %s\n", point.path.c_str(), point.loc.line, point.loc.col, mu->what.c_str());
+      show_source(report, file->src, mu->loc);
+    }
+    if (!unreached.empty()) fprintf(report, "not reached by any check: %s\n", unreached.c_str());
+  }
+  for (size_t c = 0; c < baseline.cannot.size(); c++) {
+    if (baseline.cannot[c].empty()) continue;
+    const CheckDecl *check = file->checks[(int32_t)c];
+    fprintf(report, "evaluator cannot run %s '%s' (%s): native code runs it for each mutant\n", check->forall ? "#forall" : "#test", to_std(check->name).c_str(), baseline.cannot[c].c_str());
+  }
+  if (!undecided.empty()) {
+    const std::string why = !native.ran ? native.why : "a check the evaluator cannot run did not pass as native code with mutation switches, or the site is not in the native binary";
+    for (const Mutant *mu : undecided) {
+      const auto point = source_point(file->src, diagnostic_loc(file->src, mu->loc));
+      fprintf(report, "%s:%d:%d: mutant not decided: %s\n", point.path.c_str(), point.loc.line, point.loc.col, mu->what.c_str());
+    }
+    fprintf(report, "%zu mutant%s not decided: %s passed every check the evaluator can run, and native code could not run the others (%s)\n",
+            undecided.size(), undecided.size() == 1 ? "" : "s", undecided.size() == 1 ? "it" : "they", why.c_str());
+  }
+  {
+    std::vector<uint8_t> cbuf(opt.changed.size() + 512);
+    const coax_string cnt = VRR_format_mutate_counts(sharded, opt.shard, opt.shards, (int64_t)owned.size(), (int64_t)total,
+        (int64_t)survivors.size(), (int64_t)equivalent, (int64_t)undecided.size(), baseline.changed != nullptr, vr_cstr(opt.changed), {cbuf.data(), (int64_t)cbuf.size()});
+    fwrite(cnt.data, 1, (size_t)cnt.count, report); fflush(report);
+  }
+  const bool nothing_changed = baseline.changed && mutants.empty();
+  g_evidence.mutation_outcome = EV_mutation(!mutants.empty() || nothing_changed, !survivors.empty(), !unreached.empty(), sharded);
+  {
+    std::vector<std::string> sv_paths; sv_paths.reserve(survivors.size());
+    std::vector<coax_t_VRR_SurvivorJson> svj; svj.reserve(survivors.size());
+    size_t jcap = unreached.size() + opt.changed.size() + 1024;
+    for (const Mutant *mu : survivors) {
+      auto pt = source_point(file->src, diagnostic_loc(file->src, mu->loc));
+      jcap += pt.path.size() * 6 + mu->what.size() * 6 + 64;
+      sv_paths.push_back(std::move(pt.path));
+      svj.push_back({vr_cstr(sv_paths.back()), pt.loc.line, pt.loc.col, vr_cstr(mu->what)});
+    }
+    size_t cannot_count = 0;
+    for (const std::string &c : baseline.cannot) cannot_count += !c.empty();
+    std::vector<uint8_t> jbuf(jcap);
+    g_evidence.mutation_detail = vr_str(VRR_format_mutation_detail_json((int64_t)total, (int64_t)owned.size(), {svj.data(), (int64_t)svj.size()},
+        (int64_t)equivalent, (int64_t)undecided.size(), vr_cstr(unreached), opt.root_only, !unit.empty(), baseline.changed != nullptr,
+        vr_cstr(opt.changed), disc.changed_procs, sharded, opt.shard, opt.shards, (int64_t)opt.merge.size(), facts.selective, left,
+        (int64_t)cannot_count, {jbuf.data(), (int64_t)jbuf.size()}));
+  }
+  if (opt.stats) fprintf(stderr, "mutation-scheduling %s checks=%llu skipped=%llu borrowed=%d strings=%d unstable=%d\n",
+                         facts.selective ? "selective" : "full", (unsigned long long)invocations, (unsigned long long)skipped, facts.borrowed, facts.strings, facts.unstable);
+  return survivors.empty() && unreached.empty() && (!mutants.empty() || nothing_changed) ? 0 : 1;
+}
+
+static int mutate_command(Arena *arena, File *file, const MutationOptions &opt) {
+  if (file->checks.count == 0) { fprintf(stderr, "coax: %s has no #test or #forall to mutate against\n", file->src->path.c_str()); return 1; }
+  g_evidence.mutation = true;
+  std::vector<std::string> units;
+  for (const std::string &spelling : opt.units) {
+    std::string unit; char *want = realpath(spelling.c_str(), nullptr);
+    for (const auto &u : file->src->units) if (want && u->canonical == want) unit = u->path;
+    free(want);
+    if (unit.empty()) { fprintf(stderr, "coax: --unit %s is not a source unit of %s\n", spelling.c_str(), file->src->path.c_str()); return 1; }
+    if (std::find(units.begin(), units.end(), unit) != units.end()) { fprintf(stderr, "coax: --unit %s names %s a second time\n", spelling.c_str(), unit.c_str()); return 1; }
+    units.push_back(unit);
+  }
+  if (units.empty()) units.push_back("");
+  const bool merging = !opt.merge.empty();
+  MutationBaseline baseline;
+  std::set<const ProcDecl *> changed;
+  if (!opt.changed.empty()) {
+    if (!changed_procedures(file, opt.changed, opt.root_only, &changed)) { g_evidence.infrastructure = true; return 1; }
+    baseline.changed = &changed;
+  }
+  bool no_sites = false;
+  if (baseline.changed && !merging) {
+    const auto synced = vr_sync_nodes(file);
+    no_sites = true;
+    for (const std::string &u : units) {
+      std::vector<coax_t_VRM_Mutant> vm; std::vector<int64_t> ur; zvec<uint8_t> tb;
+      const auto ds = vr_discover_unit(file, synced, u, baseline.changed, opt.root_only, &vm, &ur, &tb);
+      if (ds.mutant_count > 0 || ds.invalid_spatial) { no_sites = false; break; }
+    }
+  }
+  if (no_sites) { baseline.base.assign((size_t)file->checks.count, 0); baseline.paths.assign((size_t)file->checks.count, {}); }
+  bool unstable = false;
+  if (!merging && !no_sites) {
+    const auto began = std::chrono::steady_clock::now();
+    const size_t count = (size_t)file->checks.count;
+    std::vector<uint64_t> budgets(count, 0);
+    const bool native_first = native_mode() != NativeMode::off && g_evidence.path.empty();
+    if (native_first) {
+      const uint64_t slot_limit = file->ct_memory->slot_limit;
+      native_run(file, std::vector<bool>(count, true), TEST_STEPS);
+      file->ct_memory->slot_limit = slot_limit; file->ct_memory->reset_peaks();
+    }
+    for (size_t i = 0; i < count; i++) budgets[i] = MS_baseline_budget(native_first && native_passed(file, i), file->checks[(int32_t)i]->steps, TEST_STEPS);
+    if (!run_all_checks(file, TEST_STEPS, false, &baseline.base, nullptr, &baseline.paths, &unstable, nullptr, nullptr, false, nullptr, &budgets, native_first ? &baseline.cannot : nullptr)) {
+      g_evidence.mutation_detail = "\"reason\":\"the checks fail before any mutation\"";
+      fprintf(stderr, "coax: the checks fail before any mutation; make them pass first\n");
+      return 1;
+    }
+    baseline.seconds = seconds_since(began);
+    for (uint64_t s : baseline.base) baseline.steps += s;
+    size_t cannot_count = 0; for (const std::string &c : baseline.cannot) cannot_count += !c.empty();
+    if (opt.stats && cannot_count)
+      fprintf(stderr, "mutation-baseline %zu check%s passed as native code and the evaluator cannot run %s; native code runs %s for each mutant\n",
+              cannot_count, cannot_count == 1 ? "" : "s", cannot_count == 1 ? "it" : "them", cannot_count == 1 ? "it" : "them");
+    size_t over = 0; uint64_t most = 0;
+    for (size_t i = 0; i < count; i++) {
+      const uint64_t own = file->checks[(int32_t)i]->steps ? file->checks[(int32_t)i]->steps : TEST_STEPS;
+      if (baseline.base[i] > own) { over++; most = std::max(most, baseline.base[i]); }
+    }
+    if (opt.stats && over)
+      fprintf(stderr, "mutation-baseline %zu check%s passed as native code and went over the evaluator's step budget (the most: %llu steps); a mutant gets ten times what its check used\n",
+              over, over == 1 ? "" : "s", (unsigned long long)most);
+    const auto synced = vr_sync_nodes(file);
+    const auto types = file_ag_types(file);
+    std::vector<int64_t> sids, pids, cids;
+    for (const StructDecl *sd : file->structs) sids.push_back(sd->ck_id);
+    for (const ProcDecl *p : file->procs) pids.push_back(p->ck_id);
+    for (const CheckDecl *c : file->checks) cids.push_back(c->ck_id);
+    std::vector<uint8_t> seen_t((size_t)types.count + 1, 0);
+    baseline.facts.borrowed = VRM_borrowed_aggregate({synced.data(), (int64_t)synced.size()}, types, {sids.data(), (int64_t)sids.size()}, {(bool *)seen_t.data(), (int64_t)seen_t.size()});
+    baseline.facts.strings = VRM_allocates_string({synced.data(), (int64_t)synced.size()}, types, {sids.data(), (int64_t)sids.size()}, {pids.data(), (int64_t)pids.size()}, {cids.data(), (int64_t)cids.size()});
+    baseline.facts.unstable = unstable;
+    baseline.facts.selective = MS_selective(opt.reference, baseline.facts.borrowed, baseline.facts.strings, baseline.facts.unstable);
+    if (opt.stats) {
+      uint8_t fbuf[256];
+      const std::string why = vr_str(VRM_fallback_reasons(opt.reference, baseline.facts.borrowed, baseline.facts.strings, baseline.facts.unstable, {fbuf, sizeof fbuf}));
+      fprintf(stderr, "mutation-baseline %.1f s, %llu steps over %d check%s; %s%s\n", baseline.seconds, (unsigned long long)baseline.steps,
+              (int)file->checks.count, file->checks.count == 1 ? "" : "s",
+              baseline.facts.selective ? "selective schedule: a mutant skips the checks that never enter its procedure" : "full schedule for every mutant: ", why.c_str());
+    }
+  }
+  std::string killers; int status = 0;
+  for (const std::string &unit : units) {
+    if (mutate_unit(arena, file, opt, unit, baseline, &killers) != 0) status = 1;
+    if (g_evidence.infrastructure) return 1;
+  }
+  if (!opt.killers.empty() && !opt.shards) write_killers(opt.killers, killers);
+  if (g_native_mutants_disagreed && getenv("COAX_NATIVE_MUTANTS_STRICT")) return 3;
+  return status;
+}
+}  // namespace coax
 #include "sources.cpp"
 
 #include <filesystem>

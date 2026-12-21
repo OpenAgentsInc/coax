@@ -239,16 +239,16 @@ AG_Node :: struct {
   key: string;
 }
 
-AG_has_flag :: (flags: u64, mask: u64) -> bool #export_c #pure {
+AG_has_flag :: (flags: u64, mask: u64) -> bool #pure {
   return (flags & mask) != 0;
 }
 
-AG_with_flag :: (flags: u64, mask: u64, on: bool) -> u64 #export_c #pure {
+AG_with_flag :: (flags: u64, mask: u64, on: bool) -> u64 #pure {
   if on { return flags | mask; }
   return flags & (mask ^ 0xFFFFFFFFFFFFFFFF);
 }
 
-AG_physical_type :: (types: [] const AG_Type, tid: int) -> int #export_c #effects(reads, traps) {
+AG_physical_type :: (types: [] const AG_Type, tid: int) -> int #effects(reads, traps) {
   cur := tid;
   steps := 0;
   while cur >= 1 && cur < types.count && types[cur].carrier != 0 && steps < 8 {
@@ -259,7 +259,7 @@ AG_physical_type :: (types: [] const AG_Type, tid: int) -> int #export_c #effect
   return cur;
 }
 
-AG_list_count :: (nodes: [] const AG_Node, head: int, limit: int) -> int #export_c #effects(reads, traps) {
+AG_list_count :: (nodes: [] const AG_Node, head: int, limit: int) -> int #effects(reads, traps) {
   count := 0;
   cur := head;
   while cur > 0 && cur < nodes.count && count < limit {
@@ -269,15 +269,15 @@ AG_list_count :: (nodes: [] const AG_Node, head: int, limit: int) -> int #export
   return count;
 }
 
-AG_is_expr_tag :: (k: u32) -> bool #export_c #pure {
+AG_is_expr_tag :: (k: u32) -> bool #pure {
   return (k >= AG_TAG_EXPR_INT && k <= AG_TAG_EXPR_OLD) || k == AG_TAG_EXPR_HOLE;
 }
 
-AG_is_stmt_tag :: (k: u32) -> bool #export_c #pure {
+AG_is_stmt_tag :: (k: u32) -> bool #pure {
   return k >= AG_TAG_STMT_BLOCK && k <= AG_TAG_STMT_PARALLEL_FOR;
 }
 
-AG_is_type_tag :: (k: u32) -> bool #export_c #pure {
+AG_is_type_tag :: (k: u32) -> bool #pure {
   return k >= AG_TAG_TYPE_NAMED && k <= AG_TAG_TYPE_HOLE;
 }
 
@@ -333,7 +333,7 @@ AG_is_type_tag :: (k: u32) -> bool #export_c #pure {
   #assert !AG_is_stmt_tag(39) && AG_is_stmt_tag(40) && AG_is_stmt_tag(56) && !AG_is_stmt_tag(57);
 }
 
-AG_is_composite_kind :: (k: u8) -> bool #export_c #pure {
+AG_is_composite_kind :: (k: u8) -> bool #pure {
   return k == AG_KIND_ARRAY || k == AG_KIND_VIEW || k == AG_KIND_RESULT || k == AG_KIND_OPTIONAL;
 }
 
@@ -377,7 +377,7 @@ AG_mark_emitted_composites :: (
   nodes: [] const AG_Node,
   visited: [] int,
   todo: [] int
-) -> int #export_c #effects(reads, writes, traps) {
+) -> int #effects(reads, writes, traps) {
   if types.count < 16 || visited.count < types.count || todo.count < 1 { return -1; }
   for i: 0..<types.count {
     visited[i] = 0; // mutant: equivalent (loop queries tid >= 16, so 0 and 1 are both unvisited)
@@ -395,7 +395,7 @@ AG_mark_emitted_composites :: (
   return emitted;
 }
 
-AG_root_origin :: (nodes: [] const AG_Node, start_id: int) -> int #export_c #effects(reads, traps) {
+AG_root_origin :: (nodes: [] const AG_Node, start_id: int) -> int #effects(reads, traps) {
   cur := start_id;
   steps := 0;
   while cur >= 1 && cur < nodes.count && nodes[cur].origin >= 1 && nodes[cur].origin != cur && steps < 16 {

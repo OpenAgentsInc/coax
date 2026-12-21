@@ -608,10 +608,11 @@ class ExecutionTests(RecordedTests):
         self.assertEqual(record['outcome'], 'passed', record)
         item = record['files'][0]
         authority = [row for row in item['baseline']['claims'] if row['kind'] == '#authority']
-        self.assertEqual(len(authority), 1)
-        self.assertEqual(authority[0]['cases'], 0)
-        self.assertEqual(authority[0]['steps'], 0)
-        self.assertIsNone(authority[0]['at'])
+        self.assertEqual([row['name'] for row in authority], ['execution coverage', 'commit-path coverage'])
+        for claim in authority:
+            self.assertEqual(claim['cases'], 0)
+            self.assertEqual(claim['steps'], 0)
+            self.assertIsNone(claim['at'])
         self.assertEqual(len([row for row in item['native_coverage'] if row['kind'] == '#test']), 1)
         self.assertTrue(all(row['selection'] == 'evaluator-only'
                             for row in item['native_coverage'] if row['kind'] == '#authority'))

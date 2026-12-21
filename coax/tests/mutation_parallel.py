@@ -154,6 +154,8 @@ class Conformance(unittest.TestCase):
         for relative in self.sources or QUICK_REAL:
             with self.subTest(file=relative):
                 path = (REPO / relative) if not Path(relative).is_absolute() else Path(relative)
+                if not self.sources and not path.exists():
+                    continue
                 serial, ts, tp = self.check_equivalent(path, (2, 5))
                 summary = serial.stdout.strip().splitlines()[-1]
                 print(f'\n{relative}: {summary}; serial {ts:.1f}s, --jobs 8 {tp:.1f}s ({ts / max(tp, 1e-9):.1f}x)',

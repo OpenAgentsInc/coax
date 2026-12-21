@@ -226,6 +226,9 @@ class NativeChecks(unittest.TestCase):
     def test_the_selection_of_real_verse_and_psionic_checks_agrees(self):
         sel = json.loads((ROOT / "tests/native-checks.json").read_text())
         self.assertTrue(any(f.startswith("metaverse/") for f in sel["files"]) and any(f.startswith("psionic/") for f in sel["files"]))
+        missing = [f for f in sel["files"] if not (ROOT.parent / f).exists()]
+        if missing:
+            self.skipTest(f"standalone coax checkout: sibling fixture absent ({missing[0]})")
         rec = nc.run([ROOT.parent / f for f in sel["files"]], keep=self.dir / "keep")
         bad = [(f["file"], c["name"], c["outcome"]) for f in rec["files"] for c in f["checks"]
                if c["outcome"] not in ("passed", "rejected")]
@@ -240,6 +243,8 @@ class NativeChecks(unittest.TestCase):
         self.assertEqual(rec["counts"].get("rejected", 0), sel["rejected"])
 
     def test_the_record_names_unselected_checks(self):
+        if not (ROOT.parent / "metaverse/worlds/look.coax").exists():
+            self.skipTest("standalone coax checkout: metaverse fixture absent")
         out = self.dir / "rec.json"
         sel = self.dir / "sel.json"
         sel.write_text(json.dumps({"files": ["metaverse/worlds/look.coax"], "roots": ["metaverse"]}))

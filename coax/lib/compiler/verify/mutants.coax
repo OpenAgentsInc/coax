@@ -1,0 +1,3522 @@
+// #authority mutant discovery, spatial lowering validation, --changed diffing,
+// shard record format/merge, killer priority schedules, and native mutant helpers (R25, #34).
+// Migrates coax/src/verify.cpp (Mutator, scheduling facts, shards, killers, --changed)
+// and coax/src/native_mutants.cpp.
+#load "../ast-graph.coax";
+#load "../verify.coax";
+#load "plan.coax";
+#authority;
+
+VRM_TOK_EOF      :: cast(u32)0;
+VRM_TOK_PLUS_EQ  :: cast(u32)24;
+VRM_TOK_MINUS_EQ :: cast(u32)25;
+VRM_TOK_PLUS     :: cast(u32)34;
+VRM_TOK_MINUS    :: cast(u32)35;
+VRM_TOK_STAR     :: cast(u32)36;
+VRM_TOK_SLASH    :: cast(u32)37;
+VRM_TOK_PERCENT  :: cast(u32)38;
+VRM_TOK_AMP      :: cast(u32)39;
+VRM_TOK_PIPE     :: cast(u32)40;
+VRM_TOK_CARET    :: cast(u32)41;
+VRM_TOK_SHL      :: cast(u32)42;
+VRM_TOK_SHR      :: cast(u32)43;
+VRM_TOK_EQEQ     :: cast(u32)44;
+VRM_TOK_NOTEQ    :: cast(u32)45;
+VRM_TOK_LT       :: cast(u32)46;
+VRM_TOK_LE       :: cast(u32)47;
+VRM_TOK_GT       :: cast(u32)48;
+VRM_TOK_GE       :: cast(u32)49;
+VRM_TOK_ANDAND   :: cast(u32)50;
+VRM_TOK_OROR     :: cast(u32)51;
+
+VRM_ACT_SPATIAL  :: cast(u8)1;
+VRM_ACT_EXPR_OP  :: cast(u8)2;
+VRM_ACT_EXPR_VAL :: cast(u8)3;
+VRM_ACT_NEG_COND :: cast(u8)4;
+VRM_ACT_RM_STMT  :: cast(u8)5;
+VRM_ACT_STMT_OP  :: cast(u8)6;
+
+VRM_NM_NOT_RUN       :: cast(u32)0;
+VRM_NM_SURVIVED      :: cast(u32)1;
+VRM_NM_SURVIVED_PART :: cast(u32)2;
+VRM_NM_TRAP          :: cast(u32)3;
+VRM_NM_REFUSAL       :: cast(u32)4;
+VRM_NM_CRASH         :: cast(u32)5;
+VRM_NM_TICKS         :: cast(u32)6;
+VRM_NM_WALL          :: cast(u32)7;
+
+VRM_Mutant :: struct {
+  owner_proc: int;
+  node_id: int;
+  loc: AG_Loc;
+  what: string;
+  site: u8;
+  action: u8;
+  spatial: bool;
+  from_val: u64;
+  to_val: u64;
+}
+
+VRM_ScanState :: struct {
+  owner_proc: int;
+  mutant_count: int;
+  spatial_eligible: int;
+  spatial_no_alternative: int;
+  spatial_unsupported: int;
+  invalid_spatial: bool;
+  capacity_exceeded: bool;
+}
+
+VRM_DiscoverSummary :: struct {
+  ok: bool;
+  invalid_spatial: bool;
+  capacity_exceeded: bool;
+  mutant_count: int;
+  scope_procs: int;
+  changed_procs: int;
+  unreached_count: int;
+  spatial_eligible: int;
+  spatial_no_alternative: int;
+  spatial_unsupported: int;
+}
+
+VRM_swap_of :: (op: u32) -> u32 #export_c #pure {
+  if op == VRM_TOK_LT { return VRM_TOK_LE; }
+  if op == VRM_TOK_LE { return VRM_TOK_LT; }
+  if op == VRM_TOK_GT { return VRM_TOK_GE; }
+  if op == VRM_TOK_GE { return VRM_TOK_GT; }
+  if op == VRM_TOK_EQEQ { return VRM_TOK_NOTEQ; }
+  if op == VRM_TOK_NOTEQ { return VRM_TOK_EQEQ; }
+  if op == VRM_TOK_PLUS { return VRM_TOK_MINUS; }
+  if op == VRM_TOK_MINUS { return VRM_TOK_PLUS; }
+  if op == VRM_TOK_STAR { return VRM_TOK_PLUS; }
+  if op == VRM_TOK_SLASH { return VRM_TOK_STAR; }
+  if op == VRM_TOK_PERCENT { return VRM_TOK_SLASH; }
+  if op == VRM_TOK_ANDAND { return VRM_TOK_OROR; }
+  if op == VRM_TOK_OROR { return VRM_TOK_ANDAND; }
+  if op == VRM_TOK_AMP { return VRM_TOK_PIPE; }
+  if op == VRM_TOK_PIPE { return VRM_TOK_AMP; }
+  if op == VRM_TOK_CARET { return VRM_TOK_AMP; }
+  if op == VRM_TOK_SHL { return VRM_TOK_SHR; }
+  if op == VRM_TOK_SHR { return VRM_TOK_SHL; }
+  if op == VRM_TOK_PLUS_EQ { return VRM_TOK_MINUS_EQ; }
+  if op == VRM_TOK_MINUS_EQ { return VRM_TOK_PLUS_EQ; }
+  return VRM_TOK_EOF;
+}
+
+VRM_op_spell :: (op: u32) -> string #export_c #pure {
+  if op == VRM_TOK_LT { return "<"; }
+  if op == VRM_TOK_LE { return "<="; }
+  if op == VRM_TOK_GT { return ">"; }
+  if op == VRM_TOK_GE { return ">="; }
+  if op == VRM_TOK_EQEQ { return "=="; }
+  if op == VRM_TOK_NOTEQ { return "!="; }
+  if op == VRM_TOK_PLUS { return "+"; }
+  if op == VRM_TOK_MINUS { return "-"; }
+  if op == VRM_TOK_STAR { return "*"; }
+  if op == VRM_TOK_SLASH { return "/"; }
+  if op == VRM_TOK_PERCENT { return "%"; }
+  if op == VRM_TOK_ANDAND { return "&&"; }
+  if op == VRM_TOK_OROR { return "||"; }
+  if op == VRM_TOK_AMP { return "&"; }
+  if op == VRM_TOK_PIPE { return "|"; }
+  if op == VRM_TOK_CARET { return "^"; }
+  if op == VRM_TOK_SHL { return "<<"; }
+  if op == VRM_TOK_SHR { return ">>"; }
+  if op == VRM_TOK_PLUS_EQ { return "+="; }
+  if op == VRM_TOK_MINUS_EQ { return "-="; }
+  return "";
+}
+
+VRM_put_u64 :: (tb: [] VRP_TextBuf, v: u64) #effects(reads, writes, traps) {
+  if v == 0 {
+    VRP_put_str(tb, "0");
+    return;
+  }
+  digits := "0123456789";
+  tmp: [24]u8;
+  n := 0;
+  x := v;
+  while x != 0 {
+    tmp[n] = digits[cast(int)(x % 10)];
+    n += 1;
+    x = x / 10;
+  }
+  rev: [24]u8;
+  for i: 0..<n {
+    rev[i] = tmp[n - 1 - i];
+  }
+  VRP_put_str(tb, cast(string)rev[0..<n]);
+}
+
+VRM_put_s64 :: (tb: [] VRP_TextBuf, bits: u64) #effects(reads, writes, traps) {
+  if (bits & 0x8000000000000000) != 0 {
+    VRP_put_str(tb, "-");
+    VRM_put_u64(tb, sub_wrap(0, bits));
+    return;
+  }
+  VRM_put_u64(tb, bits);
+}
+
+VRM_reach_type :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  tid: int,
+  reached_proc: [] bool,
+  reached_type: [] bool
+) #effects(reads, writes, traps) {
+  if tid == 0 || reached_type[tid] { return; }
+  reached_type[tid] = true;
+  t := types[tid];
+  if t.carrier != 0 {
+    VRM_reach_type(nodes, types, t.carrier, reached_proc, reached_type);
+    return;
+  }
+  if t.kind == AG_KIND_ARRAY || t.kind == AG_KIND_VIEW || t.kind == AG_KIND_OPTIONAL {
+    VRM_reach_type(nodes, types, t.elem, reached_proc, reached_type);
+    return;
+  }
+  if t.kind == AG_KIND_RESULT {
+    VRM_reach_type(nodes, types, t.elem, reached_proc, reached_type);
+    VRM_reach_type(nodes, types, t.sum_error, reached_proc, reached_type);
+    return;
+  }
+  if t.kind == AG_KIND_UNION {
+    v := nodes[t.decl].head;
+    while v != 0 {
+      if nodes[v].type != VRP_VOID_TID {
+        VRM_reach_type(nodes, types, nodes[v].type, reached_proc, reached_type);
+      }
+      v = nodes[v].next;
+    }
+    return;
+  }
+  if t.kind == AG_KIND_STRUCT {
+    f := nodes[t.decl].head;
+    while f != 0 {
+      VRM_reach_type(nodes, types, nodes[f].type, reached_proc, reached_type);
+      f = nodes[f].next;
+    }
+    inv := nodes[t.decl].contract_head;
+    while inv != 0 {
+      VRM_calls_expr(nodes, types, nodes[inv].a, reached_proc, reached_type);
+      inv = nodes[inv].next;
+    }
+  }
+}
+
+VRM_reach_proc :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  pid: int,
+  reached_proc: [] bool,
+  reached_type: [] bool
+) #effects(reads, writes, traps) {
+  if pid == 0 { return; }
+  p := nodes[pid];
+  if AG_has_flag(p.flags, AG_F_FLAG2) {
+    fc := p.contract_head;
+    while fc != 0 {
+      VRM_calls_expr(nodes, types, nodes[fc].a, reached_proc, reached_type);
+      fc = nodes[fc].next;
+    }
+    return;
+  }
+  if reached_proc[pid] { return; }
+  reached_proc[pid] = true;
+  VRM_reach_type(nodes, types, p.type, reached_proc, reached_type);
+  prm := p.head;
+  while prm != 0 {
+    VRM_reach_type(nodes, types, nodes[prm].type, reached_proc, reached_type);
+    prm = nodes[prm].next;
+  }
+  VRM_reach_proc(nodes, types, nodes[p.ref_of].proc, reached_proc, reached_type);
+  c := p.contract_head;
+  while c != 0 {
+    VRM_calls_expr(nodes, types, nodes[c].a, reached_proc, reached_type);
+    c = nodes[c].next;
+  }
+  dec := p.decreases_head;
+  while dec != 0 {
+    VRM_calls_expr(nodes, types, dec, reached_proc, reached_type);
+    dec = nodes[dec].next;
+  }
+  VRM_calls_stmt(nodes, types, p.b, reached_proc, reached_type);
+}
+
+VRM_calls_expr :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  eid: int,
+  reached_proc: [] bool,
+  reached_type: [] bool
+) #effects(reads, writes, traps) {
+  if eid == 0 { return; }
+  e := nodes[eid];
+  VRM_reach_type(nodes, types, e.type, reached_proc, reached_type);
+  if e.kind == AG_TAG_EXPR_CALL {
+    VRM_reach_proc(nodes, types, e.proc, reached_proc, reached_type);
+  }
+  VRM_calls_expr(nodes, types, e.a, reached_proc, reached_type);
+  VRM_calls_expr(nodes, types, e.b, reached_proc, reached_type);
+  VRM_calls_expr(nodes, types, e.c, reached_proc, reached_type);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    arg := e.head;
+    while arg != 0 {
+      VRM_calls_expr(nodes, types, arg, reached_proc, reached_type);
+      arg = nodes[arg].next;
+    }
+  }
+  if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      VRM_calls_expr(nodes, types, nodes[fi].a, reached_proc, reached_type);
+      fi = nodes[fi].next;
+    }
+  }
+}
+
+VRM_calls_stmt :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sid: int,
+  reached_proc: [] bool,
+  reached_type: [] bool
+) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := nodes[sid];
+  k := s.kind;
+  VRM_calls_expr(nodes, types, s.a, reached_proc, reached_type);
+  VRM_calls_expr(nodes, types, s.b, reached_proc, reached_type);
+  if k == AG_TAG_STMT_ASSIGN {
+    VRM_calls_expr(nodes, types, s.c, reached_proc, reached_type);
+    return;
+  }
+  if k == AG_TAG_STMT_VAR { return; }
+  if k == AG_TAG_STMT_PARALLEL_FOR {
+    VRM_calls_expr(nodes, types, s.d, reached_proc, reached_type);
+  }
+  dec := s.decreases_head;
+  while dec != 0 {
+    VRM_calls_expr(nodes, types, dec, reached_proc, reached_type);
+    dec = nodes[dec].next;
+  }
+  inv := s.contract_head;
+  while inv != 0 {
+    VRM_calls_expr(nodes, types, nodes[inv].a, reached_proc, reached_type);
+    inv = nodes[inv].next;
+  }
+  if k == AG_TAG_STMT_BLOCK || k == AG_TAG_STMT_PARALLEL_FOR {
+    ch := s.head;
+    while ch != 0 {
+      VRM_calls_stmt(nodes, types, ch, reached_proc, reached_type);
+      ch = nodes[ch].next;
+    }
+  }
+  if k == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      VRM_calls_expr(nodes, types, nodes[arm].d, reached_proc, reached_type);
+      VRM_calls_stmt(nodes, types, nodes[arm].b, reached_proc, reached_type);
+      arm = nodes[arm].next;
+    }
+    return;
+  }
+  VRM_calls_stmt(nodes, types, s.c, reached_proc, reached_type);
+  if k != AG_TAG_STMT_PARALLEL_FOR {
+    VRM_calls_stmt(nodes, types, s.d, reached_proc, reached_type);
+  }
+}
+
+VRM_reach_stmt :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sid: int,
+  reached_proc: [] bool,
+  reached_type: [] bool
+) -> bool #export_c #effects(reads, writes, traps) {
+  if reached_proc.count < nodes.count || reached_type.count < types.count { return false; }
+  VRM_calls_stmt(nodes, types, sid, reached_proc, reached_type);
+  return true;
+}
+
+VRM_push_mutant :: (
+  st: [] VRM_ScanState,
+  out_mutants: [] VRM_Mutant,
+  m: VRM_Mutant
+) #effects(reads, writes, traps) {
+  if st[0].mutant_count >= out_mutants.count {
+    st[0].capacity_exceeded = true;
+    return;
+  }
+  out_mutants[st[0].mutant_count] = m;
+  st[0].mutant_count += 1;
+}
+
+VRM_op_change_text :: (tb: [] VRP_TextBuf, prefix: string, from_op: u32, to_op: u32) -> string #effects(reads, writes, traps) {
+  parts := [6]string.[prefix, "'", VRM_op_spell(from_op), "' became '", VRM_op_spell(to_op), "'"];
+  return VRP_join(tb, parts[..]);
+}
+
+VRM_int_change_text :: (tb: [] VRP_TextBuf, is_signed: bool, from_v: u64, to_v: u64) -> string #effects(reads, writes, traps) {
+  start := tb[0].used;
+  if is_signed {
+    VRM_put_s64(tb, from_v);
+    VRP_put_str(tb, " became ");
+    VRM_put_s64(tb, to_v);
+  } else {
+    VRM_put_u64(tb, from_v);
+    VRP_put_str(tb, " became ");
+    VRM_put_u64(tb, to_v);
+  }
+  if tb[0].overflow { return ""; }
+  return cast(string)tb[0].bytes[start..<tb[0].used];
+}
+
+VRM_scan_expr :: (
+  st: [] VRM_ScanState,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  eid: int,
+  out_mutants: [] VRM_Mutant,
+  tb: [] VRP_TextBuf
+) #effects(reads, writes, traps) {
+  if eid == 0 { return; }
+  e := nodes[eid];
+  if e.mark == 1 { return; }
+  if e.lowering != 0 {
+    if e.kind != AG_TAG_EXPR_CALL || (e.lowering != 1 && e.lowering != 2) {
+      st[0].invalid_spatial = true;
+    } else if e.lowering == 2 && e.mutation_status == 3 {
+      st[0].spatial_unsupported += 1;
+    } else if e.lowering == 1 && e.mutation_status == 2 {
+      st[0].spatial_no_alternative += 1;
+    } else if e.lowering == 1 && e.mutation_status == 1 {
+      from_p := e.proc;
+      to_p := e.mutation_proc;
+      shape := from_p != 0 && to_p != 0 && from_p != to_p &&
+               nodes[to_p].type == e.type && nodes[from_p].type == e.type &&
+               e.mutation_op != VRM_TOK_EOF && e.mutation_op != e.op;
+      if shape {
+        pa := nodes[from_p].head;
+        pb := nodes[to_p].head;
+        arg := e.head;
+        while arg != 0 || pa != 0 || pb != 0 {
+          if arg == 0 || pa == 0 || pb == 0 ||
+             nodes[pa].type != nodes[arg].type || nodes[pb].type != nodes[arg].type {
+            shape = false;
+            break;
+          }
+          arg = nodes[arg].next;
+          pa = nodes[pa].next;
+          pb = nodes[pb].next;
+        }
+      }
+      if !shape {
+        st[0].invalid_spatial = true;
+      } else {
+        st[0].spatial_eligible += 1;
+        VRM_push_mutant(st, out_mutants, VRM_Mutant.{
+          owner_proc = st[0].owner_proc,
+          node_id = eid,
+          loc = e.loc,
+          what = VRM_op_change_text(tb, "spatial source ", e.op, e.mutation_op),
+          site = 1,
+          action = VRM_ACT_SPATIAL,
+          spatial = true,
+          from_val = cast,trunc(u64)e.op,
+          to_val = cast,trunc(u64)e.mutation_op
+        });
+      }
+    } else {
+      st[0].invalid_spatial = true;
+    }
+  }
+  if e.kind == AG_TAG_EXPR_BINARY {
+    to_op := VRM_swap_of(e.op);
+    if to_op != VRM_TOK_EOF && (e.op != VRM_TOK_PERCENT || types[e.type].kind == AG_KIND_INTEGER) &&
+       types[nodes[e.a].type].kind != AG_KIND_STRING {
+      VRM_push_mutant(st, out_mutants, VRM_Mutant.{
+        owner_proc = st[0].owner_proc,
+        node_id = eid,
+        loc = e.loc,
+        what = VRM_op_change_text(tb, "", e.op, to_op),
+        site = 1,
+        action = VRM_ACT_EXPR_OP,
+        from_val = cast(u64)e.op,
+        to_val = cast(u64)to_op
+      });
+    }
+  } else if e.kind == AG_TAG_EXPR_INT && types[e.type].kind == AG_KIND_INTEGER {
+    t := types[e.type];
+    shift := cast(u64)(64 - t.bits);
+    to_v: u64 = ifx t.is_signed then (
+      ifx cast,trunc(int)e.value < cast(int)(cast(u64)0x7FFFFFFFFFFFFFFF >> shift)
+      then cast,trunc(u64)(cast,trunc(int)e.value + 1)
+      else cast,trunc(u64)(cast,trunc(int)e.value - 1)
+    ) else (
+      ifx e.value < (cast(u64)0xFFFFFFFFFFFFFFFF >> shift) then e.value + 1 else e.value - 1
+    );
+    VRM_push_mutant(st, out_mutants, VRM_Mutant.{
+      owner_proc = st[0].owner_proc,
+      node_id = eid,
+      loc = e.loc,
+      what = VRM_int_change_text(tb, t.is_signed, e.value, to_v),
+      site = 1,
+      action = VRM_ACT_EXPR_VAL,
+      from_val = e.value,
+      to_val = to_v
+    });
+  } else if e.kind == AG_TAG_EXPR_BOOL {
+    is_t := e.value != 0;
+    to_b: u64 = ifx is_t then 0 else 1;
+    VRM_push_mutant(st, out_mutants, VRM_Mutant.{
+      owner_proc = st[0].owner_proc,
+      node_id = eid,
+      loc = e.loc,
+      what = ifx is_t then "true became false" else "false became true",
+      site = 1,
+      action = VRM_ACT_EXPR_VAL,
+      from_val = e.value,
+      to_val = to_b
+    });
+  }
+  VRM_scan_expr(st, nodes, types, e.a, out_mutants, tb);
+  VRM_scan_expr(st, nodes, types, e.b, out_mutants, tb);
+  VRM_scan_expr(st, nodes, types, e.c, out_mutants, tb);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    arg := e.head;
+    while arg != 0 {
+      VRM_scan_expr(st, nodes, types, arg, out_mutants, tb);
+      arg = nodes[arg].next;
+    }
+  }
+  if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      VRM_scan_expr(st, nodes, types, nodes[fi].a, out_mutants, tb);
+      fi = nodes[fi].next;
+    }
+  }
+}
+
+VRM_scan_stmt :: (
+  st: [] VRM_ScanState,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  sid: int,
+  out_mutants: [] VRM_Mutant,
+  tb: [] VRP_TextBuf
+) #effects(reads, writes, traps) {
+  if sid == 0 { return; }
+  s := nodes[sid];
+  k := s.kind;
+  if k == AG_TAG_STMT_IF || k == AG_TAG_STMT_WHILE {
+    VRM_push_mutant(st, out_mutants, VRM_Mutant.{
+      owner_proc = st[0].owner_proc,
+      node_id = sid,
+      loc = nodes[s.a].loc,
+      what = ifx k == AG_TAG_STMT_IF then "the if condition was negated" else "the while condition was negated",
+      site = 2,
+      action = VRM_ACT_NEG_COND,
+      from_val = cast,trunc(u64)s.a
+    });
+  }
+  if k == AG_TAG_STMT_ASSIGN || (k == AG_TAG_STMT_EXPR && nodes[s.a].kind == AG_TAG_EXPR_CALL && !AG_has_flag(s.flags, AG_F_FLAG)) {
+    VRM_push_mutant(st, out_mutants, VRM_Mutant.{
+      owner_proc = st[0].owner_proc,
+      node_id = sid,
+      loc = s.loc,
+      what = ifx k == AG_TAG_STMT_ASSIGN then "the assignment was removed" else "the call was removed",
+      site = 3,
+      action = VRM_ACT_RM_STMT,
+      from_val = cast(u64)k
+    });
+  }
+  if k == AG_TAG_STMT_ASSIGN {
+    to_sop := VRM_swap_of(s.op);
+    if to_sop != VRM_TOK_EOF {
+      VRM_push_mutant(st, out_mutants, VRM_Mutant.{
+        owner_proc = st[0].owner_proc,
+        node_id = sid,
+        loc = s.loc,
+        what = VRM_op_change_text(tb, "", s.op, to_sop),
+        site = 4,
+        action = VRM_ACT_STMT_OP,
+        from_val = cast(u64)s.op,
+        to_val = cast(u64)to_sop
+      });
+    }
+  }
+  VRM_scan_expr(st, nodes, types, s.a, out_mutants, tb);
+  VRM_scan_expr(st, nodes, types, s.b, out_mutants, tb);
+  if k == AG_TAG_STMT_ASSIGN {
+    VRM_scan_expr(st, nodes, types, s.c, out_mutants, tb);
+    return;
+  }
+  if k == AG_TAG_STMT_VAR { return; }
+  if k == AG_TAG_STMT_PARALLEL_FOR {
+    VRM_scan_expr(st, nodes, types, s.d, out_mutants, tb);
+  }
+  if k == AG_TAG_STMT_BLOCK || k == AG_TAG_STMT_PARALLEL_FOR {
+    ch := s.head;
+    while ch != 0 {
+      VRM_scan_stmt(st, nodes, types, ch, out_mutants, tb);
+      ch = nodes[ch].next;
+    }
+  }
+  if k == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      VRM_scan_expr(st, nodes, types, nodes[arm].d, out_mutants, tb);
+      VRM_scan_stmt(st, nodes, types, nodes[arm].b, out_mutants, tb);
+      arm = nodes[arm].next;
+    }
+    return;
+  }
+  VRM_scan_stmt(st, nodes, types, s.c, out_mutants, tb);
+  if k != AG_TAG_STMT_PARALLEL_FOR {
+    VRM_scan_stmt(st, nodes, types, s.d, out_mutants, tb);
+  }
+}
+
+VRM_scan_proc_body :: (
+  st: [] VRM_ScanState,
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  owner_proc: int,
+  body_sid: int,
+  out_mutants: [] VRM_Mutant,
+  tb: [] VRP_TextBuf
+) -> bool #export_c #effects(reads, writes, traps) {
+  st[0].owner_proc = owner_proc;
+  VRM_scan_stmt(st, nodes, types, body_sid, out_mutants, tb);
+  if tb[0].overflow { st[0].capacity_exceeded = true; }
+  return !st[0].invalid_spatial && !st[0].capacity_exceeded;
+}
+
+VRM_discover :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  proc_ids: [] const int,
+  check_ids: [] const int,
+  proc_in_unit: [] const bool,
+  has_changed: bool,
+  proc_changed: [] const bool,
+  root_only: bool,
+  reached_proc: [] bool,
+  reached_type: [] bool,
+  out_mutants: [] VRM_Mutant,
+  out_unreached: [] int,
+  text_bytes: [] u8
+) -> VRM_DiscoverSummary #export_c #effects(reads, writes, traps) {
+  if reached_proc.count < nodes.count || reached_type.count < types.count ||
+     proc_in_unit.count < proc_ids.count || (has_changed && proc_changed.count < proc_ids.count) {
+    return VRM_DiscoverSummary.{capacity_exceeded = true};
+  }
+  for i: 1..<nodes.count { reached_proc[i] = false; }
+  for j: 1..<types.count { reached_type[j] = false; }
+  for cid: check_ids {
+    VRM_calls_stmt(nodes, types, nodes[nodes[cid].a].b, reached_proc, reached_type);
+  }
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = text_bytes}];
+  st := [1]VRM_ScanState.[VRM_ScanState.{}];
+  scope_procs := 0;
+  changed_procs := 0;
+  for pid, pi: proc_ids {
+    p := nodes[pid];
+    if !reached_proc[pid] { continue; }
+    if root_only && !AG_has_flag(p.flags, AG_F_ROOT_SOURCE) { continue; }
+    if !proc_in_unit[pi] { continue; }
+    scope_procs += 1;
+    if has_changed && !proc_changed[pi] { continue; }
+    changed_procs += 1;
+    st[0].owner_proc = pid;
+    VRM_scan_stmt(st[..], nodes, types, p.b, out_mutants, tb[..]);
+  }
+  unreached_n := 0;
+  for pid, pi: proc_ids {
+    p := nodes[pid];
+    req := (AG_has_flag(p.flags, AG_F_AUTHORITY) || AG_has_flag(p.flags, AG_F_ROOT_SOURCE)) &&
+           !AG_has_flag(p.flags, AG_F_FLAG2) && p.name != "main";
+    if req && (!has_changed || proc_changed[pi]) && !reached_proc[pid] {
+      if unreached_n >= out_unreached.count {
+        st[0].capacity_exceeded = true;
+      } else {
+        out_unreached[unreached_n] = pid;
+        unreached_n += 1;
+      }
+    }
+  }
+  cap_err := st[0].capacity_exceeded || tb[0].overflow;
+  return VRM_DiscoverSummary.{
+    ok = !st[0].invalid_spatial && !cap_err,
+    invalid_spatial = st[0].invalid_spatial,
+    capacity_exceeded = cap_err,
+    mutant_count = st[0].mutant_count,
+    scope_procs = scope_procs,
+    changed_procs = changed_procs,
+    unreached_count = unreached_n,
+    spatial_eligible = st[0].spatial_eligible,
+    spatial_no_alternative = st[0].spatial_no_alternative,
+    spatial_unsupported = st[0].spatial_unsupported
+  };
+}
+
+VRM_type_action :: (kind: u8) -> u32 #pure {
+  if kind == AG_KIND_INVALID || kind >= AG_KIND_PARAM { return 4; }
+  if kind == AG_KIND_VIEW { return 1; }
+  if kind == AG_KIND_ARRAY { return 2; }
+  if kind == AG_KIND_STRUCT { return 3; }
+  return 0;
+}
+
+VRM_borrowed_type_rec :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  tid: int,
+  seen_type: [] bool
+) -> bool #effects(reads, writes, traps) {
+  if tid == 0 { return true; }
+  action := VRM_type_action(types[tid].kind);
+  if action == 1 || action == 4 { return true; }
+  if action == 0 || seen_type[tid] { return false; }
+  seen_type[tid] = true;
+  if action == 2 {
+    return VRM_borrowed_type_rec(nodes, types, types[tid].elem, seen_type);
+  }
+  d := types[tid].decl;
+  if d == 0 { return true; }
+  f := nodes[d].head;
+  while f != 0 {
+    if VRM_borrowed_type_rec(nodes, types, nodes[f].type, seen_type) { return true; }
+    f = nodes[f].next;
+  }
+  return false;
+}
+
+VRM_borrowed_aggregate :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  struct_ids: [] const int,
+  seen_type: [] bool
+) -> bool #export_c #effects(reads, writes, traps) {
+  if seen_type.count < types.count { return true; }
+  for i: 1..<types.count { seen_type[i] = false; }
+  for sid: struct_ids {
+    if VRM_borrowed_type_rec(nodes, types, nodes[sid].type, seen_type) { return true; }
+  }
+  for tid: 16..<types.count {
+    if !types[tid].emitted_composite { continue; }
+    action := VRM_type_action(types[tid].kind);
+    if action == 4 || (action == 2 && VRM_borrowed_type_rec(nodes, types, tid, seen_type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+VRM_alloc_str_expr :: (nodes: [] const AG_Node, types: [] const AG_Type, eid: int) -> bool #effects(reads, traps) {
+  if eid == 0 { return false; }
+  e := nodes[eid];
+  tk := types[e.type].kind;
+  if e.kind >= AG_TAG_EXPR_SUM || tk == AG_KIND_INVALID || tk >= AG_KIND_PARAM ||
+     (e.kind == AG_TAG_EXPR_CAST && tk == AG_KIND_STRING) {
+    return true;
+  }
+  if VRM_alloc_str_expr(nodes, types, e.a) || VRM_alloc_str_expr(nodes, types, e.b) ||
+     VRM_alloc_str_expr(nodes, types, e.c) {
+    return true;
+  }
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    arg := e.head;
+    while arg != 0 {
+      if VRM_alloc_str_expr(nodes, types, arg) { return true; }
+      arg = nodes[arg].next;
+    }
+  }
+  if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    while fi != 0 {
+      if VRM_alloc_str_expr(nodes, types, nodes[fi].a) { return true; }
+      fi = nodes[fi].next;
+    }
+  }
+  return false;
+}
+
+VRM_alloc_str_stmt :: (nodes: [] const AG_Node, types: [] const AG_Type, sid: int) -> bool #effects(reads, traps) {
+  if sid == 0 { return false; }
+  s := nodes[sid];
+  k := s.kind;
+  if VRM_alloc_str_expr(nodes, types, s.a) || VRM_alloc_str_expr(nodes, types, s.b) { return true; }
+  if k == AG_TAG_STMT_ASSIGN { return VRM_alloc_str_expr(nodes, types, s.c); }
+  if k == AG_TAG_STMT_VAR { return false; }
+  if k == AG_TAG_STMT_PARALLEL_FOR && VRM_alloc_str_expr(nodes, types, s.d) { return true; }
+  dec := s.decreases_head;
+  while dec != 0 {
+    if VRM_alloc_str_expr(nodes, types, dec) { return true; }
+    dec = nodes[dec].next;
+  }
+  inv := s.contract_head;
+  while inv != 0 {
+    if VRM_alloc_str_expr(nodes, types, nodes[inv].a) { return true; }
+    inv = nodes[inv].next;
+  }
+  if k == AG_TAG_STMT_BLOCK || k == AG_TAG_STMT_PARALLEL_FOR {
+    ch := s.head;
+    while ch != 0 {
+      if VRM_alloc_str_stmt(nodes, types, ch) { return true; }
+      ch = nodes[ch].next;
+    }
+  }
+  if k == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    while arm != 0 {
+      if VRM_alloc_str_expr(nodes, types, nodes[arm].d) || VRM_alloc_str_stmt(nodes, types, nodes[arm].b) {
+        return true;
+      }
+      arm = nodes[arm].next;
+    }
+    return false;
+  }
+  if VRM_alloc_str_stmt(nodes, types, s.c) { return true; }
+  return k != AG_TAG_STMT_PARALLEL_FOR && VRM_alloc_str_stmt(nodes, types, s.d);
+}
+
+VRM_allocates_string :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  struct_ids: [] const int,
+  proc_ids: [] const int,
+  check_ids: [] const int
+) -> bool #export_c #effects(reads, traps) {
+  for sid: struct_ids {
+    inv := nodes[sid].contract_head;
+    while inv != 0 {
+      if VRM_alloc_str_expr(nodes, types, nodes[inv].a) { return true; }
+      inv = nodes[inv].next;
+    }
+  }
+  for pid: proc_ids {
+    p := nodes[pid];
+    c := p.contract_head;
+    while c != 0 {
+      if VRM_alloc_str_expr(nodes, types, nodes[c].a) { return true; }
+      c = nodes[c].next;
+    }
+    dec := p.decreases_head;
+    while dec != 0 {
+      if VRM_alloc_str_expr(nodes, types, dec) { return true; }
+      dec = nodes[dec].next;
+    }
+    if VRM_alloc_str_stmt(nodes, types, p.b) { return true; }
+  }
+  for cid: check_ids {
+    cp := nodes[nodes[cid].a];
+    if VRM_alloc_str_stmt(nodes, types, cp.b) { return true; }
+    dom := cp.head;
+    while dom != 0 {
+      if VRM_alloc_str_expr(nodes, types, nodes[dom].b) || VRM_alloc_str_expr(nodes, types, nodes[dom].c) {
+        return true;
+      }
+      dom = nodes[dom].next;
+    }
+  }
+  return false;
+}
+
+VRM_fallback_reasons :: (
+  reference: bool,
+  borrowed: bool,
+  strings: bool,
+  unstable: bool,
+  text_bytes: [] u8
+) -> string #export_c #effects(reads, writes, traps) {
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = text_bytes}];
+  if reference { VRP_put_str(tb[..], "--mutation-reference asks for it"); }
+  if borrowed {
+    if tb[0].used != 0 { VRP_put_str(tb[..], "; "); }
+    VRP_put_str(tb[..], "a check can keep a view into storage across checks");
+  }
+  if strings {
+    if tb[0].used != 0 { VRP_put_str(tb[..], "; "); }
+    VRP_put_str(tb[..], "a check can allocate strings");
+  }
+  if unstable {
+    if tb[0].used != 0 { VRP_put_str(tb[..], "; "); }
+    VRP_put_str(tb[..], "the unmutated checks changed compile-time storage");
+  }
+  if tb[0].overflow { return ""; }
+  return cast(string)tb[0].bytes[0..<tb[0].used];
+}
+
+VRM_starts_with :: (s: string, at: int, prefix: string) -> bool #effects(reads, traps) {
+  if at < 0 || s.count - at < prefix.count { return false; }
+  return s[at..<at + prefix.count] == prefix;
+}
+
+VRM_is_space :: (c: u8) -> bool #pure {
+  return c == 32 || (c >= 9 && c <= 13);
+}
+
+VRM_is_alpha_under :: (c: u8) -> bool #pure {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+VRM_is_ident_char :: (c: u8) -> bool #pure {
+  return VRM_is_alpha_under(c) || (c >= 48 && c <= 57);
+}
+
+VRM_marked_equivalent :: (text: string, offset: int) -> bool #export_c #effects(reads, traps) {
+  if offset < 0 { return false; }
+  at := offset;
+  end := at;
+  while end < text.count && text[end] != 10 {
+    end += 1;
+  }
+  block := 0;
+  while at < end {
+    line_s := text[0..<end];
+    if block != 0 {
+      if VRM_starts_with(line_s, at, "/*") {
+        block += 1;
+        at += 2;
+      } else if VRM_starts_with(line_s, at, "*/") {
+        block -= 1;
+        at += 2;
+      } else {
+        at += 1;
+      }
+      continue;
+    }
+    c := text[at];
+    if c == 34 || c == 39 {
+      at += 1;
+      while at < end {
+        ch := text[at];
+        if ch == 92 {
+          at += 2;
+        } else {
+          at += 1;
+          if ch == c { break; }
+        }
+      }
+      continue;
+    }
+    if VRM_starts_with(line_s, at, "/*") {
+      block += 1;
+      at += 2;
+      continue;
+    }
+    if VRM_starts_with(line_s, at, "//") {
+      marker := "// mutant: equivalent";
+      if !VRM_starts_with(line_s, at, marker) { return false; }
+      after := at + marker.count;
+      if after == end { return true; }
+      tail := text[after];
+      return tail == 32 || tail == 9 || tail == 13;
+    }
+    at += 1;
+  }
+  return false;
+}
+
+VRM_DeclSpan :: struct {
+  begin: int;
+  end_offset: int;
+  name: string;
+  norm: string;
+  ordinal: int;
+}
+
+VRM_DeclScan :: struct {
+  open: int = -1;
+  norm_start: int;
+  blank: bool;
+}
+
+VRM_top_level_decls :: (
+  text: string,
+  out_decls: [] VRM_DeclSpan,
+  norm_bytes: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = norm_bytes}];
+  n := text.count;
+  count := 0;
+  depth := 0;
+  ds := VRM_DeclScan.{};
+  i := 0;
+  while i < n {
+    c := text[i];
+    if VRM_starts_with(text, i, "//") {
+      while i < n && text[i] != 10 { i += 1; }
+      continue;
+    }
+    if VRM_starts_with(text, i, "/*") {
+      nest := 1;
+      i += 2;
+      while i < n && nest != 0 { // mutant: equivalent (at i == n, VRM_starts_with is false without indexing and i += 1 exits)
+        if VRM_starts_with(text, i, "/*") {
+          nest += 1;
+          i += 2;
+        } else if VRM_starts_with(text, i, "*/") {
+          nest -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      ds.blank = true;
+      continue;
+    }
+    if VRM_is_space(c) {
+      ds.blank = true;
+      i += 1;
+      continue;
+    }
+    if c == 34 || c == 39 {
+      j := i + 1;
+      while j < n && text[j] != c && text[j] != 10 {
+        if text[j] == 92 {
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      end_q := ifx j < n then j + 1 else n;
+      if ds.open >= 0 {
+        if ds.blank { VRP_put_str(tb[..], " "); }
+        ds.blank = false;
+        VRP_put_str(tb[..], text[i..<end_q]);
+      }
+      i = end_q;
+      continue;
+    }
+    if depth == 0 && ds.open < 0 && VRM_is_alpha_under(c) && (i == 0 || !VRM_is_ident_char(text[i - 1])) {
+      j := i;
+      while j < n && VRM_is_ident_char(text[j]) { j += 1; }
+      k := j;
+      while k < n && (text[k] == 32 || text[k] == 9) { k += 1; }
+      if VRM_starts_with(text, k, "::") {
+        if count >= out_decls.count { return -1; }
+        nm := text[i..<j];
+        ord := 0;
+        for m: 0..<count {
+          if out_decls[m].name == nm { ord += 1; }
+        }
+        out_decls[count] = VRM_DeclSpan.{begin = i, end_offset = n, name = nm, ordinal = ord};
+        ds = VRM_DeclScan.{open = count, norm_start = tb[0].used};
+        count += 1;
+      }
+    }
+    if c == 123 || c == 40 || c == 91 {
+      depth += 1;
+    } else if (c == 125 || c == 41 || c == 93) && depth > 0 {
+      depth -= 1;
+    }
+    if ds.open >= 0 {
+      if ds.blank { VRP_put_str(tb[..], " "); }
+      ds.blank = false;
+      VRP_put_str(tb[..], text[i..<i + 1]);
+    }
+    i += 1;
+    if ds.open >= 0 && depth == 0 && (c == 59 || c == 125) {
+      out_decls[ds.open].end_offset = i;
+      out_decls[ds.open].norm = cast(string)tb[0].bytes[ds.norm_start..<tb[0].used];
+      ds.open = -1;
+    }
+  }
+  if ds.open >= 0 {
+    out_decls[ds.open].norm = cast(string)tb[0].bytes[ds.norm_start..<tb[0].used];
+  }
+  if tb[0].overflow { return -1; }
+  return count;
+}
+
+VRM_proc_decl_changed :: (
+  now_decls: [] const VRM_DeclSpan,
+  ref_decls: [] const VRM_DeclSpan,
+  unit_offset: int
+) -> bool #export_c #effects(reads, traps) {
+  for d: now_decls {
+    if unit_offset >= d.begin && unit_offset < d.end_offset {
+      for r: ref_decls {
+        if r.name == d.name && r.ordinal == d.ordinal {
+          return r.norm != d.norm;
+        }
+      }
+      return true;
+    }
+  }
+  return true;
+}
+
+VRM_import_directive_text :: (text: string, at: int, norm_bytes: [] u8) -> string #export_c #effects(reads, writes, traps) {
+  if !VRM_starts_with(text, at, "#import_proto") { return ""; }
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = norm_bytes}];
+  n := text.count;
+  blank := false;
+  i := at;
+  while i < n {
+    c := text[i];
+    if VRM_starts_with(text, i, "//") {
+      while i < n && text[i] != 10 { i += 1; }
+      continue;
+    }
+    if VRM_is_space(c) {
+      blank = true;
+      i += 1;
+      continue;
+    }
+    if c == 34 {
+      j := i + 1;
+      while j < n && text[j] != 34 && text[j] != 10 {
+        if text[j] == 92 { j += 2; } else { j += 1; }
+      }
+      end_q := ifx j < n then j + 1 else n;
+      if blank { VRP_put_str(tb[..], " "); }
+      blank = false;
+      VRP_put_str(tb[..], text[i..<end_q]);
+      i = end_q;
+      continue;
+    }
+    if blank { VRP_put_str(tb[..], " "); }
+    blank = false;
+    VRP_put_str(tb[..], text[i..<i + 1]);
+    i += 1;
+    if c == 59 {
+      if tb[0].overflow { return ""; }
+      return cast(string)tb[0].bytes[0..<tb[0].used];
+    }
+  }
+  return "";
+}
+
+VRM_has_import_directive :: (ref_text: string, directive: string, norm_bytes: [] u8) -> bool #export_c #effects(reads, writes, traps) {
+  if !VRM_starts_with(directive, 0, "#import_proto") { return false; }
+  for i: 0..<ref_text.count {
+    if ref_text[i] == 35 && VRM_import_directive_text(ref_text, i, norm_bytes) == directive {
+      return true;
+    }
+  }
+  return false;
+}
+
+VRM_fnv_mix_parts :: (h_in: u64, parts: [] const string) -> u64 #effects(reads, writes, traps) {
+  h := h_in;
+  for p: parts {
+    for c: p {
+      h = mul_wrap(h ^ cast(u64)c, 1099511628211);
+    }
+  }
+  return mul_wrap(h ^ 0xFF, 1099511628211);
+}
+
+VRM_fingerprint :: (
+  release_version: string,
+  exec_profile: string,
+  src_text: string,
+  root_only: bool,
+  unit: string,
+  changed: string,
+  mutants: [] const VRM_Mutant,
+  mutant_paths: [] const string,
+  mutant_locs: [] const AG_Loc,
+  out16: [] u8
+) -> string #export_c #effects(reads, writes, traps) {
+  if out16.count < 16 || mutant_paths.count < mutants.count || mutant_locs.count < mutants.count {
+    return "";
+  }
+  h: u64 = 1469598103934665603;
+  if root_only {
+    p_ro := [1]string.["scope:root-only:v1"];
+    h = VRM_fnv_mix_parts(h, p_ro[..]);
+  }
+  if unit.count != 0 {
+    p_un := [2]string.["scope:unit:v1:", unit];
+    h = VRM_fnv_mix_parts(h, p_un[..]);
+  }
+  if changed.count != 0 {
+    p_ch := [2]string.["scope:changed:v1:", changed];
+    h = VRM_fnv_mix_parts(h, p_ch[..]);
+  }
+  for mu: mutants {
+    if mu.spatial {
+      p_sp := [1]string.["lowered-spatial-source-token:v1"];
+      h = VRM_fnv_mix_parts(h, p_sp[..]);
+      break;
+    }
+  }
+  p_rv := [1]string.[release_version];
+  h = VRM_fnv_mix_parts(h, p_rv[..]);
+  p_ep := [2]string.["execution-profile:v1:", exec_profile];
+  h = VRM_fnv_mix_parts(h, p_ep[..]);
+  p_tx := [1]string.[src_text];
+  h = VRM_fnv_mix_parts(h, p_tx[..]);
+  num_bytes: [64]u8;
+  for mu, i: mutants {
+    tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = num_bytes[..]}];
+    ln := VRP_uint_str(tb[..], mutant_locs[i].line);
+    cl := VRP_uint_str(tb[..], mutant_locs[i].column);
+    p_mu := [7]string.[mutant_paths[i], ":", ln, ":", cl, " ", mu.what];
+    h = VRM_fnv_mix_parts(h, p_mu[..]);
+  }
+  hex := "0123456789abcdef";
+  for k: 0..<16 {
+    shift := cast(u64)((15 - k) * 4);
+    out16[k] = hex[cast(int)((h >> shift) & 0xF)];
+  }
+  return cast(string)out16[0..<16];
+}
+
+VRM_Facts :: struct {
+  selective: bool;
+  borrowed: bool;
+  strings: bool;
+  unstable: bool;
+}
+
+VRM_facts_line :: (
+  fingerprint: string,
+  total: int,
+  shards: u64,
+  facts: VRM_Facts,
+  root_only: bool,
+  out_bytes: [] u8
+) -> string #export_c #effects(reads, writes, traps) {
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = out_bytes}];
+  VRP_put_str(tb[..], "file ");
+  VRP_put_str(tb[..], fingerprint);
+  VRP_put_str(tb[..], " mutants ");
+  VRM_put_u64(tb[..], cast(u64)total);
+  VRP_put_str(tb[..], " shards ");
+  VRM_put_u64(tb[..], shards);
+  VRP_put_str(tb[..], ifx facts.selective then " scheduling selective borrowed " else " scheduling full borrowed ");
+  VRP_put_str(tb[..], ifx facts.borrowed then "1 strings " else "0 strings ");
+  VRP_put_str(tb[..], ifx facts.strings then "1 unstable " else "0 unstable ");
+  VRP_put_str(tb[..], ifx facts.unstable then "1" else "0");
+  if root_only { VRP_put_str(tb[..], " scope root-only"); }
+  if tb[0].overflow { return ""; }
+  return cast(string)tb[0].bytes[0..<tb[0].used];
+}
+
+VRM_Slot :: struct {
+  killer: int = -1;
+  invocations: u64;
+  skipped: u64;
+  stop: u32;
+  done: int;
+}
+
+VRM_format_shard_record :: (
+  shard: u64,
+  shards: u64,
+  facts_ln: string,
+  owned: [] const int,
+  results: [] const VRM_Slot,
+  out_bytes: [] u8
+) -> string #export_c #effects(reads, writes, traps) {
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = out_bytes}];
+  VRP_put_str(tb[..], "coax-mutation-shard v1\nshard ");
+  VRM_put_u64(tb[..], shard);
+  VRP_put_str(tb[..], "/");
+  VRM_put_u64(tb[..], shards);
+  VRP_put_str(tb[..], "\n");
+  VRP_put_str(tb[..], facts_ln);
+  VRP_put_str(tb[..], "\n");
+  for idx: owned {
+    r := results[idx];
+    VRP_put_str(tb[..], "outcome ");
+    VRM_put_u64(tb[..], cast(u64)idx);
+    VRP_put_str(tb[..], " ");
+    VRM_put_s64(tb[..], cast,trunc(u64)r.killer);
+    VRP_put_str(tb[..], " ");
+    VRM_put_u64(tb[..], r.invocations);
+    VRP_put_str(tb[..], " ");
+    VRM_put_u64(tb[..], r.skipped);
+    VRP_put_str(tb[..], "\n");
+  }
+  VRP_put_str(tb[..], "end ");
+  VRM_put_u64(tb[..], cast(u64)owned.count);
+  VRP_put_str(tb[..], "\n");
+  if tb[0].overflow { return ""; }
+  return cast(string)tb[0].bytes[0..<tb[0].used];
+}
+
+VRM_shard_valid :: (shard: u64, count: u64) -> bool #export_c #pure {
+  return count >= 1 && count <= 65536 && shard >= 1 && shard <= count;
+}
+
+VRM_shard_owns :: (index: u64, shard: u64, count: u64) -> bool #export_c #effects(traps) {
+  if !VRM_shard_valid(shard, count) { return false; }
+  return index % count == shard - 1;
+}
+
+VRM_parse_count :: (s: string, out: [] u64) -> bool #export_c #effects(reads, writes, traps) {
+  if s.count == 0 { return false; }
+  v: u64 = 0;
+  for c: s {
+    if c < 48 || c > 57 || v > 100000000 { return false; }
+    v = v * 10 + cast(u64)(c - 48);
+  }
+  out[0] = v;
+  return true;
+}
+
+VRM_parse_u64 :: (s: string, out: [] u64) -> bool #effects(reads, writes, traps) {
+  if s.count == 0 { return false; }
+  v: u64 = 0;
+  for c: s {
+    if c < 48 || c > 57 { return false; }
+    d := cast(u64)(c - 48);
+    if v > (0xFFFFFFFFFFFFFFFF - d) / 10 { return false; }
+    v = v * 10 + d;
+  }
+  out[0] = v;
+  return true;
+}
+
+VRM_parse_killer :: (s: string, out: [] int) -> bool #effects(reads, writes, traps) {
+  if s == "-1" {
+    out[0] = -1;
+    return true;
+  }
+  if s == "-2" {
+    out[0] = -2;
+    return true;
+  }
+  uv: [1]u64;
+  if !VRM_parse_count(s, uv[..]) { return false; }
+  out[0] = cast(int)uv[0];
+  return true;
+}
+
+VRM_next_line :: (text: string, pos: [] int, out: [] string) -> bool #effects(reads, writes, traps) {
+  at := pos[0];
+  if at >= text.count {
+    out[0] = "";
+    return false;
+  }
+  end := at;
+  while end < text.count && text[end] != 10 {
+    end += 1;
+  }
+  out[0] = text[at..<end];
+  pos[0] = end + 1;
+  return true;
+}
+
+VRM_next_word :: (line: string, pos: [] int) -> string #effects(reads, writes, traps) {
+  at := pos[0];
+  while at < line.count && VRM_is_space(line[at]) {
+    at += 1;
+  }
+  start := at;
+  while at < line.count && !VRM_is_space(line[at]) {
+    at += 1;
+  }
+  pos[0] = at;
+  return line[start..<at];
+}
+
+VRM_ShardMergeResult :: struct {
+  ok: bool;
+  facts: VRM_Facts;
+  error_msg: string;
+}
+
+VRM_split_slash :: (spec: string, out_a: [] string, out_b: [] string) -> bool #effects(reads, writes, traps) {
+  for sc, si: spec {
+    if sc == 47 {
+      out_a[0] = spec[0..<si];
+      out_b[0] = spec[si + 1..<spec.count];
+      return true;
+    }
+  }
+  return false;
+}
+
+VRM_shard_err :: (tb: [] VRP_TextBuf, path: string, why: string) -> VRM_ShardMergeResult #effects(reads, writes, traps) {
+  parts := [5]string.["coax: shard record '", path, "': ", why, "\n"];
+  return VRM_ShardMergeResult.{error_msg = VRP_join(tb, parts[..])};
+}
+
+VRM_merge_shards :: (
+  record_paths: [] const string,
+  record_texts: [] const string,
+  fingerprint: string,
+  total: int,
+  seen_shard: [] bool,
+  results: [] VRM_Slot,
+  err_bytes: [] u8
+) -> VRM_ShardMergeResult #export_c #effects(reads, writes, traps) {
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = err_bytes}];
+  if record_texts.count < record_paths.count || results.count < total {
+    return VRM_ShardMergeResult.{error_msg = "coax: shard merge buffer capacity exceeded\n"};
+  }
+  for i: 0..<total {
+    results[i] = VRM_Slot.{};
+  }
+  p_buf: [256]u8;
+  ptb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = p_buf[..]}];
+  VRP_put_str(ptb[..], "file ");
+  VRP_put_str(ptb[..], fingerprint);
+  VRP_put_str(ptb[..], " mutants ");
+  VRM_put_u64(ptb[..], cast(u64)total);
+  VRP_put_str(ptb[..], " shards ");
+  expected_prefix := cast(string)ptb[0].bytes[0..<ptb[0].used];
+
+  shared_facts := "";
+  shards: u64 = 0;
+  for path, r_idx: record_paths {
+    pos := [1]int.[0];
+    ln := [1]string.[""];
+    _ = VRM_next_line(record_texts[r_idx], pos[..], ln[..]);
+    if ln[0] != "coax-mutation-shard v1" {
+      return VRM_shard_err(tb[..], path, "not a coax mutation shard record");
+    }
+    _ = VRM_next_line(record_texts[r_idx], pos[..], ln[..]);
+    if !VRM_starts_with(ln[0], 0, "shard ") {
+      return VRM_shard_err(tb[..], path, "missing shard line");
+    }
+    spec := ln[0][6..<ln[0].count];
+    sa: [1]string;
+    sb: [1]string;
+    sv: [1]u64;
+    nv: [1]u64;
+    if VRM_split_slash(spec, sa[..], sb[..]) {
+      _ = VRM_parse_count(sa[0], sv[..]);
+      _ = VRM_parse_count(sb[0], nv[..]);
+    }
+    if !VRM_shard_valid(sv[0], nv[0]) {
+      p_bad := [2]string.["invalid shard ", spec];
+      return VRM_shard_err(tb[..], path, VRP_join(tb[..], p_bad[..]));
+    }
+    s := sv[0];
+    n := nv[0];
+    if !VRM_next_line(record_texts[r_idx], pos[..], ln[..]) {
+      return VRM_shard_err(tb[..], path, "missing facts line");
+    }
+    if !VRM_starts_with(ln[0], 0, expected_prefix) {
+      return VRM_shard_err(tb[..], path, "it describes a different file, compiler or mutant set");
+    }
+    if shared_facts.count == 0 {
+      shared_facts = ln[0];
+      shards = n;
+      if seen_shard.count <= cast(int)n {
+        return VRM_shard_err(tb[..], path, "shard count exceeds buffer");
+      }
+      for si: 1..<cast(int)n + 1 { seen_shard[si] = false; }
+    } else if ln[0] != shared_facts {
+      return VRM_shard_err(tb[..], path, "its shard count or scheduling facts differ from the other records");
+    }
+    if n != shards {
+      return VRM_shard_err(tb[..], path, "shard counts differ");
+    }
+    if seen_shard[cast(int)s] {
+      s_str := VRP_uint_str(tb[..], cast(int)s);
+      n_str := VRP_uint_str(tb[..], cast(int)n);
+      p_dup := [5]string.["shard ", s_str, "/", n_str, " appears twice"];
+      return VRM_shard_err(tb[..], path, VRP_join(tb[..], p_dup[..]));
+    }
+    seen_shard[cast(int)s] = true;
+    count: u64 = 0;
+    ended := false;
+    while VRM_next_line(record_texts[r_idx], pos[..], ln[..]) {
+      wpos := [1]int.[0];
+      tag := VRM_next_word(ln[0], wpos[..]);
+      if tag == "end" {
+        dec_s := VRM_next_word(ln[0], wpos[..]);
+        dec_v: [1]u64;
+        if !VRM_parse_u64(dec_s, dec_v[..]) || dec_v[0] != count {
+          return VRM_shard_err(tb[..], path, "truncated record");
+        }
+        ended = true;
+        break;
+      }
+      idx_s := VRM_next_word(ln[0], wpos[..]);
+      kil_s := VRM_next_word(ln[0], wpos[..]);
+      inv_s := VRM_next_word(ln[0], wpos[..]);
+      skp_s := VRM_next_word(ln[0], wpos[..]);
+      idx_v: [1]u64;
+      kil_v: [1]int;
+      inv_v: [1]u64;
+      skp_v: [1]u64;
+      if tag != "outcome" || !VRM_parse_u64(idx_s, idx_v[..]) || !VRM_parse_killer(kil_s, kil_v[..]) ||
+         !VRM_parse_u64(inv_s, inv_v[..]) || !VRM_parse_u64(skp_s, skp_v[..]) ||
+         idx_v[0] >= cast(u64)total || !VRM_shard_owns(idx_v[0], s, n) || results[cast(int)idx_v[0]].done != 0 {
+        p_out := [3]string.["invalid outcome line '", ln[0], "'"];
+        return VRM_shard_err(tb[..], path, VRP_join(tb[..], p_out[..]));
+      }
+      results[cast(int)idx_v[0]] = VRM_Slot.{
+        killer = kil_v[0],
+        invocations = inv_v[0],
+        skipped = skp_v[0],
+        done = 1
+      };
+      count += 1;
+    }
+    if !ended {
+      return VRM_shard_err(tb[..], path, "truncated record");
+    }
+  }
+  for ms: 1..<cast(int)shards + 1 {
+    if !seen_shard[ms] {
+      s_str := VRP_uint_str(tb[..], ms);
+      n_str := VRP_uint_str(tb[..], cast(int)shards);
+      p_mis := [5]string.["coax: shard ", s_str, "/", n_str, " is missing\n"];
+      return VRM_ShardMergeResult.{error_msg = VRP_join(tb[..], p_mis[..])};
+    }
+  }
+  for mi: 0..<total {
+    if results[mi].done == 0 {
+      m_str := VRP_uint_str(tb[..], mi);
+      p_unc := [3]string.["coax: the shard records do not cover mutant ", m_str, "\n"];
+      return VRM_ShardMergeResult.{error_msg = VRP_join(tb[..], p_unc[..])};
+    }
+  }
+  fpos: [1]int;
+  for skip_i: 0..<7 { _ = VRM_next_word(shared_facts, fpos[..]); }
+  sched := VRM_next_word(shared_facts, fpos[..]);
+  _ = VRM_next_word(shared_facts, fpos[..]);
+  b_w := VRM_next_word(shared_facts, fpos[..]);
+  _ = VRM_next_word(shared_facts, fpos[..]);
+  st_w := VRM_next_word(shared_facts, fpos[..]);
+  _ = VRM_next_word(shared_facts, fpos[..]);
+  u_w := VRM_next_word(shared_facts, fpos[..]);
+  return VRM_ShardMergeResult.{
+    ok = true,
+    facts = VRM_Facts.{
+      selective = sched == "selective",
+      borrowed = b_w == "1",
+      strings = st_w == "1",
+      unstable = u_w == "1"
+    }
+  };
+}
+
+VRM_put_killer_field :: (tb: [] VRP_TextBuf, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 9 || c == 10 || c == 13 {
+      VRP_put_str(tb, " ");
+    } else {
+      VRP_put_str(tb, s[i..<i + 1]);
+    }
+  }
+}
+
+VRM_split_killer_line :: (line: string, out_mk: [] string, out_ck: [] string) -> bool #export_c #effects(reads, writes, traps) {
+  tabs := 0;
+  for c, i: line {
+    if c == 9 {
+      tabs += 1;
+      if tabs == 4 {
+        out_mk[0] = line[0..<i];
+        out_ck[0] = line[i + 1..<line.count];
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+VRM_proc_prefix :: (key: string) -> string #effects(reads, traps) {
+  tabs := 0;
+  for c, i: key {
+    if c == 9 {
+      tabs += 1;
+      if tabs == 2 { return key[0..<i]; }
+    }
+  }
+  return key;
+}
+
+VRM_build_keys :: (
+  mutants: [] const VRM_Mutant,
+  owner_paths: [] const string,
+  owner_names: [] const string,
+  check_paths: [] const string,
+  check_names: [] const string,
+  out_mutant_keys: [] string,
+  out_check_keys: [] string,
+  key_bytes: [] u8
+) -> bool #export_c #effects(reads, writes, traps) {
+  if owner_paths.count < mutants.count || owner_names.count < mutants.count ||
+     out_mutant_keys.count < mutants.count || check_names.count < check_paths.count ||
+     out_check_keys.count < check_paths.count {
+    return false;
+  }
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = key_bytes}];
+  for mu, i: mutants {
+    ordinal: u64 = 0;
+    back := i;
+    while back > 0 && mutants[back - 1].owner_proc == mu.owner_proc {
+      ordinal += 1;
+      back -= 1;
+    }
+    start := tb[0].used;
+    if mu.owner_proc != 0 {
+      VRM_put_killer_field(tb[..], owner_paths[i]);
+    }
+    VRP_put_str(tb[..], "\t");
+    if mu.owner_proc != 0 {
+      VRM_put_killer_field(tb[..], owner_names[i]);
+    }
+    VRP_put_str(tb[..], "\t");
+    VRM_put_u64(tb[..], ordinal);
+    VRP_put_str(tb[..], "\t");
+    VRM_put_killer_field(tb[..], mu.what);
+    out_mutant_keys[i] = cast(string)tb[0].bytes[start..<tb[0].used];
+  }
+  for cp, ci: check_paths {
+    cstart := tb[0].used;
+    VRM_put_killer_field(tb[..], cp);
+    VRP_put_str(tb[..], "\t");
+    VRM_put_killer_field(tb[..], check_names[ci]);
+    out_check_keys[ci] = cast(string)tb[0].bytes[cstart..<tb[0].used];
+  }
+  return !tb[0].overflow;
+}
+
+VRM_parse_killers :: (
+  text: string,
+  mutant_keys: [] const string,
+  check_keys: [] const string,
+  rec_keys: [] string,
+  rec_checks: [] int,
+  freq_scratch: [] int,
+  out_hints: [] int,
+  out_likely8: [] int,
+  out_likely_counts: [] int
+) -> bool #export_c #effects(reads, writes, traps) {
+  mc := mutant_keys.count;
+  cc := check_keys.count;
+  if out_hints.count < mc || out_likely8.count < mc * 8 || out_likely_counts.count < mc || freq_scratch.count < cc {
+    return false;
+  }
+  for i: 0..<mc {
+    out_hints[i] = -1;
+  }
+  rec_n := 0;
+  pos: [1]int;
+  ln: [1]string;
+  mk_s: [1]string;
+  ck_s: [1]string;
+  while VRM_next_line(text, pos[..], ln[..]) {
+    if !VRM_split_killer_line(ln[0], mk_s[..], ck_s[..]) { continue; }
+    ck := ck_s[0];
+    cidx := -1;
+    for k, ci: check_keys {
+      if cidx < 0 && k == ck { cidx = ci; }
+    }
+    if cidx < 0 { continue; }
+    mk := mk_s[0];
+    found := -1;
+    for rk: 0..<rec_n {
+      if rec_keys[rk] == mk { found = rk; }
+    }
+    if found >= 0 {
+      rec_checks[found] = cidx;
+    } else {
+      if rec_n >= rec_keys.count || rec_n >= rec_checks.count { return false; }
+      rec_keys[rec_n] = mk;
+      rec_checks[rec_n] = cidx;
+      rec_n += 1;
+    }
+  }
+  for i: 0..<mc {
+    mk := mutant_keys[i];
+    mp := VRM_proc_prefix(mk);
+    for c: 0..<cc { freq_scratch[c] = 0; }
+    for r: 0..<rec_n {
+      if rec_keys[r] == mk { out_hints[i] = rec_checks[r]; }
+      if VRM_proc_prefix(rec_keys[r]) == mp {
+        freq_scratch[rec_checks[r]] += 1; // mutant: equivalent (positive scale factor preserves strict frequency order)
+      }
+    }
+    lk := 0;
+    while lk < 8 {
+      best := -1;
+      for c: 0..<cc {
+        if freq_scratch[c] > 0 && (best < 0 || freq_scratch[c] > freq_scratch[best]) {
+          best = c;
+        }
+      }
+      if best < 0 { break; }
+      out_likely8[i * 8 + lk] = best;
+      lk += 1;
+      freq_scratch[best] = 0;
+    }
+    out_likely_counts[i] = lk;
+  }
+  return true;
+}
+
+VRM_format_killer_lines :: (
+  mutant_keys: [] const string,
+  check_keys: [] const string,
+  results: [] const VRM_Slot,
+  out_bytes: [] u8
+) -> string #export_c #effects(reads, writes, traps) {
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = out_bytes}];
+  for mk, i: mutant_keys {
+    k := results[i].killer;
+    if k >= 0 {
+      VRP_put_str(tb[..], mk);
+      VRP_put_str(tb[..], "\t");
+      VRP_put_str(tb[..], check_keys[k]);
+      VRP_put_str(tb[..], "\n");
+    }
+  }
+  if tb[0].overflow { return ""; }
+  return cast(string)tb[0].bytes[0..<tb[0].used];
+}
+
+VRM_nm_killed :: (outcome: u32) -> bool #export_c #pure {
+  return outcome >= VRM_NM_TRAP && outcome <= VRM_NM_WALL;
+}
+
+VRM_nm_outcome_name :: (outcome: u32) -> string #export_c #pure {
+  if outcome == VRM_NM_NOT_RUN { return "not-run"; }
+  if outcome == VRM_NM_SURVIVED { return "survived"; }
+  if outcome == VRM_NM_SURVIVED_PART { return "survived-part"; }
+  if outcome == VRM_NM_TRAP { return "trap"; }
+  if outcome == VRM_NM_REFUSAL { return "refusal"; }
+  if outcome == VRM_NM_CRASH { return "crash"; }
+  if outcome == VRM_NM_TICKS { return "ticks"; }
+  if outcome == VRM_NM_WALL { return "wall"; }
+  return "unknown";
+}
+
+VRM_stop_is_eval_limit :: (code: string) -> bool #export_c #effects(reads) {
+  return code == "E0400" || code == "E0401" || code == "E0403" || code == "E0405" || code == "E0412";
+}
+
+VRM_has_killer_key :: (text: string, want_mk: string) -> bool #effects(reads, writes, traps) {
+  pos: [1]int;
+  ln: [1]string;
+  mk_s: [1]string;
+  ck_s: [1]string;
+  while VRM_next_line(text, pos[..], ln[..]) {
+    if VRM_split_killer_line(ln[0], mk_s[..], ck_s[..]) && mk_s[0] == want_mk { return true; }
+  }
+  return false;
+}
+
+VRM_merge_native_killers :: (
+  old_text: string,
+  confirmed: string,
+  mutant_keys: [] const string,
+  check_keys: [] const string,
+  owned: [] const int,
+  outcomes: [] const u32,
+  killers: [] const int,
+  out_bytes: [] u8
+) -> string #export_c #effects(reads, writes, traps) {
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = out_bytes}];
+  pos: [1]int;
+  ln: [1]string;
+  mk_s: [1]string;
+  ck_s: [1]string;
+  while VRM_next_line(old_text, pos[..], ln[..]) {
+    if !VRM_split_killer_line(ln[0], mk_s[..], ck_s[..]) { continue; }
+    mk := mk_s[0];
+    replaced := VRM_has_killer_key(confirmed, mk);
+    if !replaced {
+      for idx: owned {
+        if VRM_nm_killed(outcomes[idx]) && killers[idx] >= 0 && mutant_keys[idx] == mk {
+          replaced = true;
+          break;
+        }
+      }
+    }
+    if !replaced {
+      VRP_put_str(tb[..], ln[0]);
+      VRP_put_str(tb[..], "\n");
+    }
+  }
+  VRP_put_str(tb[..], confirmed);
+  for idx: owned {
+    if VRM_nm_killed(outcomes[idx]) && killers[idx] >= 0 {
+      VRP_put_str(tb[..], mutant_keys[idx]);
+      VRP_put_str(tb[..], "\t");
+      VRP_put_str(tb[..], check_keys[killers[idx]]);
+      VRP_put_str(tb[..], "\n");
+    }
+  }
+  if tb[0].overflow { return ""; }
+  return cast(string)tb[0].bytes[0..<tb[0].used];
+}
+
+VRM_likely_add :: (c: int, count: int, seen: [] bool, out_order: [] int, n_out: [] int) #effects(reads, writes, traps) {
+  if c < 0 || c >= count || seen[c] { return; }
+  seen[c] = true;
+  out_order[n_out[0]] = c;
+  n_out[0] += 1;
+}
+
+VRM_likely_order :: (
+  check_count: int,
+  owner_proc: int,
+  hint: int,
+  likely_slice: [] const int,
+  use_slots: bool,
+  position: int,
+  owned_owners: [] const int,
+  slots: [] const VRM_Slot,
+  cheap: [] const int,
+  check_enters: [] const bool,
+  seen: [] bool,
+  freq: [] int,
+  later: [] int,
+  out_order: [] int
+) -> int #export_c #effects(reads, writes, traps) {
+  if seen.count < check_count || freq.count < check_count || later.count < check_count ||
+     out_order.count < check_count || cheap.count < check_count || check_enters.count < check_count {
+    return -1;
+  }
+  for i: 0..<check_count { seen[i] = false; }
+  n_out := [1]int.[0];
+  VRM_likely_add(hint, check_count, seen, out_order, n_out[..]);
+  for lk: likely_slice {
+    VRM_likely_add(lk, check_count, seen, out_order, n_out[..]);
+  }
+  if use_slots {
+    for c: 0..<check_count { freq[c] = 0; }
+    same := 0;
+    p := position;
+    while p > 0 {
+      p -= 1;
+      s := slots[p];
+      if s.done == 0 { continue; }
+      k := s.killer;
+      if k < 0 || k >= check_count { continue; }
+      freq[k] += 1; // mutant: equivalent (positive scale factor preserves strict frequency order)
+      if owned_owners[p] == owner_proc && same < 16 {
+        VRM_likely_add(k, check_count, seen, out_order, n_out[..]);
+        same += 1;
+      }
+    }
+    for t: 0..<8 {
+      best := -1;
+      for c: 0..<check_count {
+        if freq[c] > 0 && (best < 0 || freq[c] > freq[best]) {
+          best = c;
+        }
+      }
+      if best < 0 { break; }
+      VRM_likely_add(best, check_count, seen, out_order, n_out[..]);
+      freq[best] = 0;
+    }
+  }
+  later_n := 0;
+  for c: cheap {
+    if seen[c] { continue; }
+    if owner_proc == 0 || check_enters[c] {
+      VRM_likely_add(c, check_count, seen, out_order, n_out[..]);
+    } else {
+      later[later_n] = c;
+      later_n += 1;
+    }
+  }
+  for li: 0..<later_n {
+    VRM_likely_add(later[li], check_count, seen, out_order, n_out[..]);
+  }
+  return n_out[0];
+}
+
+VRM_NmSched :: struct {
+  whole: bool;
+  count: int;
+}
+
+VRM_nm_build_schedule :: (
+  check_count: int,
+  owner_proc: int,
+  selective: bool,
+  cheap: [] const int,
+  check_enters: [] const bool,
+  cannot: [] const bool,
+  judged: [] const bool,
+  later: [] int,
+  out_order: [] int
+) -> VRM_NmSched #export_c #effects(reads, writes, traps) {
+  if cheap.count < check_count || check_enters.count < check_count || cannot.count < check_count ||
+     judged.count < check_count || later.count < check_count || out_order.count < check_count {
+    return VRM_NmSched.{count = -1};
+  }
+  whole := true;
+  n_ord := 0;
+  n_lat := 0;
+  for c: cheap {
+    if cannot[c] { continue; }
+    entered := owner_proc == 0 || check_enters[c];
+    if selective && !entered { continue; }
+    if !judged[c] {
+      whole = false;
+      continue;
+    }
+    if entered {
+      out_order[n_ord] = c;
+      n_ord += 1;
+    } else {
+      later[n_lat] = c;
+      n_lat += 1;
+    }
+  }
+  for li: 0..<n_lat {
+    out_order[n_ord] = later[li];
+    n_ord += 1;
+  }
+  for c: 0..<check_count {
+    if !cannot[c] { continue; }
+    if judged[c] {
+      out_order[n_ord] = c;
+      n_ord += 1;
+    } else {
+      whole = false;
+    }
+  }
+  return VRM_NmSched.{whole = whole, count = n_ord};
+}
+
+VRM_nm_lead_add :: (
+  c: int,
+  hint: int,
+  sched_order: [] const int,
+  cannot: [] const bool,
+  out_ahead8: [] int,
+  n_out: [] int
+) #effects(reads, writes, traps) {
+  if c < 0 || c >= cannot.count || c == hint || cannot[c] || n_out[0] >= 8 { return; }
+  for k: 0..<n_out[0] {
+    if out_ahead8[k] == c { return; }
+  }
+  for sc: sched_order {
+    if sc == c {
+      out_ahead8[n_out[0]] = c;
+      n_out[0] += 1;
+      return;
+    }
+  }
+}
+
+VRM_nm_lead :: (
+  fixed_order: bool,
+  hint: int,
+  sched_order: [] const int,
+  cannot: [] const bool,
+  likely_slice: [] const int,
+  found_counts: [] const int,
+  used_sched: [] bool,
+  out_ahead8: [] int
+) -> int #export_c #effects(reads, writes, traps) {
+  if out_ahead8.count < 8 || used_sched.count < sched_order.count { return -1; }
+  if fixed_order { return 0; }
+  n_out := [1]int.[0];
+  for lk: likely_slice {
+    VRM_nm_lead_add(lk, hint, sched_order, cannot, out_ahead8, n_out[..]);
+  }
+  for si: 0..<sched_order.count { used_sched[si] = false; }
+  for step: 0..<sched_order.count {
+    _ = step;
+    best_si := -1;
+    for si: 0..<sched_order.count {
+      if used_sched[si] { continue; }
+      cnt := found_counts[sched_order[si]];
+      if cnt > 0 && (best_si < 0 || cnt > found_counts[sched_order[best_si]]) {
+        best_si = si;
+      }
+    }
+    if best_si < 0 { break; }
+    used_sched[best_si] = true;
+    VRM_nm_lead_add(sched_order[best_si], hint, sched_order, cannot, out_ahead8, n_out[..]);
+  }
+  return n_out[0];
+}
+
+VRM_NmLine :: struct {
+  kind: u8;
+  row: int = -1;
+  ticks: u64;
+}
+
+VRM_nm_parse_base_line :: (line: string) -> VRM_NmLine #export_c #effects(reads, writes, traps) {
+  if line.count < 2 { return VRM_NmLine.{}; }
+  if line[0] == 66 {
+    pos: [1]int;
+    _ = VRM_next_word(line, pos[..]);
+    rw := VRM_next_word(line, pos[..]);
+    rv: [1]u64;
+    if !VRM_parse_count(rw, rv[..]) { return VRM_NmLine.{kind = 1}; }
+    return VRM_NmLine.{kind = 1, row = cast(int)rv[0]};
+  }
+  if line[0] == 75 {
+    pos: [1]int;
+    _ = VRM_next_word(line, pos[..]);
+    _ = VRM_next_word(line, pos[..]);
+    tw := VRM_next_word(line, pos[..]);
+    tv: [1]u64;
+    if !VRM_parse_u64(tw, tv[..]) { return VRM_NmLine.{kind = 2}; }
+    return VRM_NmLine.{kind = 2, ticks = tv[0]};
+  }
+  if line[0] == 69 { return VRM_NmLine.{kind = 3}; }
+  return VRM_NmLine.{};
+}
+
+VRM_nm_parse_mutant_line :: (line: string) -> VRM_NmLine #export_c #effects(reads, writes, traps) {
+  if line.count == 0 { return VRM_NmLine.{}; }
+  c := line[0];
+  if c == 66 && line.count > 2 {
+    pos: [1]int;
+    _ = VRM_next_word(line, pos[..]);
+    rw := VRM_next_word(line, pos[..]);
+    rv: [1]u64;
+    if !VRM_parse_count(rw, rv[..]) { return VRM_NmLine.{kind = 1}; }
+    return VRM_NmLine.{kind = 1, row = cast(int)rv[0]};
+  }
+  if c == 84 { return VRM_NmLine.{kind = 2}; }
+  if c == 82 { return VRM_NmLine.{kind = 3}; }
+  if c == 76 { return VRM_NmLine.{kind = 4}; }
+  if c == 83 { return VRM_NmLine.{kind = 5}; }
+  return VRM_NmLine.{};
+}
+
+#test "VRM_swap_of, VRM_op_spell, and 64-bit decimal formatters cover all operators and boundaries" {
+  ops := [20]u32.[
+    VRM_TOK_LT, VRM_TOK_LE, VRM_TOK_GT, VRM_TOK_GE, VRM_TOK_EQEQ, VRM_TOK_NOTEQ,
+    VRM_TOK_PLUS, VRM_TOK_MINUS, VRM_TOK_STAR, VRM_TOK_SLASH, VRM_TOK_PERCENT,
+    VRM_TOK_ANDAND, VRM_TOK_OROR, VRM_TOK_AMP, VRM_TOK_PIPE, VRM_TOK_CARET,
+    VRM_TOK_SHL, VRM_TOK_SHR, VRM_TOK_PLUS_EQ, VRM_TOK_MINUS_EQ
+  ];
+  swaps := [20]u32.[
+    VRM_TOK_LE, VRM_TOK_LT, VRM_TOK_GE, VRM_TOK_GT, VRM_TOK_NOTEQ, VRM_TOK_EQEQ,
+    VRM_TOK_MINUS, VRM_TOK_PLUS, VRM_TOK_PLUS, VRM_TOK_STAR, VRM_TOK_SLASH,
+    VRM_TOK_OROR, VRM_TOK_ANDAND, VRM_TOK_PIPE, VRM_TOK_AMP, VRM_TOK_AMP,
+    VRM_TOK_SHR, VRM_TOK_SHL, VRM_TOK_MINUS_EQ, VRM_TOK_PLUS_EQ
+  ];
+  spells := [20]string.[
+    "<", "<=", ">", ">=", "==", "!=", "+", "-", "*", "/", "%",
+    "&&", "||", "&", "|", "^", "<<", ">>", "+=", "-="
+  ];
+  for i: 0..<20 {
+    #assert VRM_swap_of(ops[i]) == swaps[i];
+    #assert VRM_op_spell(ops[i]) == spells[i];
+  }
+  #assert VRM_swap_of(0) == 0 && VRM_swap_of(23) == 0 && VRM_swap_of(26) == 0 && VRM_swap_of(52) == 0;
+  #assert VRM_op_spell(0) == "" && VRM_op_spell(23) == "" && VRM_op_spell(26) == "" && VRM_op_spell(52) == "";
+
+  buf: [256]u8;
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = buf[..]}];
+  VRM_put_u64(tb[..], 0);
+  VRP_put_str(tb[..], ",");
+  VRM_put_u64(tb[..], 1);
+  VRP_put_str(tb[..], ",");
+  VRM_put_u64(tb[..], 10);
+  VRP_put_str(tb[..], ",");
+  VRM_put_u64(tb[..], 0xFFFFFFFFFFFFFFFF);
+  #assert cast(string)buf[0..<tb[0].used] == "0,1,10,18446744073709551615";
+
+  tb2 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = buf[..]}];
+  VRM_put_s64(tb2[..], 0);
+  VRP_put_str(tb2[..], ",");
+  VRM_put_s64(tb2[..], 0x7FFFFFFFFFFFFFFF);
+  VRP_put_str(tb2[..], ",");
+  VRM_put_s64(tb2[..], 0xFFFFFFFFFFFFFFFF);
+  VRP_put_str(tb2[..], ",");
+  VRM_put_s64(tb2[..], 0x8000000000000000);
+  #assert cast(string)buf[0..<tb2[0].used] == "0,9223372036854775807,-1,-9223372036854775808";
+
+  tb3 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = buf[..]}];
+  #assert VRM_op_change_text(tb3[..], "spatial source ", VRM_TOK_PLUS, VRM_TOK_MINUS) == "spatial source '+' became '-'";
+  #assert VRM_int_change_text(tb3[..], true, 0xFFFFFFFFFFFFFFFF, 0) == "-1 became 0";
+  #assert VRM_int_change_text(tb3[..], false, 255, 254) == "255 became 254";
+  small: [4]u8;
+  tb_sm := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = small[..]}];
+  #assert VRM_int_change_text(tb_sm[..], false, 123, 124) == "" && tb_sm[0].overflow;
+}
+
+#test "VRM_reach_stmt traverses types, invariants, contracts, decreases, #ref_of, foreign procs, and statements" {
+  ts: [16]AG_Type;
+  ns: [48]AG_Node;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[3] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  // Struct with field + invariant calling proc 1
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, type = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, type = 2};
+  ns[3] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 2};
+  ns[4] = AG_Node.{kind = AG_TAG_FIELD, type = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_STRUCT, head = 4, contract_head = 3};
+  ts[4] = AG_Type.{kind = AG_KIND_STRUCT, decl = 5};
+  // Carrier -> array -> optional -> result -> union -> struct
+  ns[6] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, next = 7};
+  ns[7] = AG_Node.{kind = AG_TAG_VARIANT, type = 4};
+  ns[8] = AG_Node.{kind = AG_TAG_UNION, head = 6};
+  ts[5] = AG_Type.{kind = AG_KIND_UNION, decl = 8};
+  ts[6] = AG_Type.{kind = AG_KIND_RESULT, elem = 3, sum_error = 5};
+  ts[7] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 6};
+  ts[8] = AG_Type.{kind = AG_KIND_VIEW, elem = 7};
+  ts[9] = AG_Type.{kind = AG_KIND_ARRAY, elem = 8};
+  ts[10] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 9};
+  // Foreign proc 9 with contract calling proc 10; normal proc 11 with param, #ref_of -> proc 12, contract -> proc 13, decreases -> proc 14, body -> proc 15
+  ns[10] = AG_Node.{kind = AG_TAG_PROC, type = 2};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 10, type = 2};
+  ns[12] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 11};
+  ns[9] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2, contract_head = 12};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC, type = 2};
+  ns[14] = AG_Node.{kind = AG_TAG_REF_OF_SPEC, proc = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC, type = 2};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 15, type = 2};
+  ns[17] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 16};
+  ns[18] = AG_Node.{kind = AG_TAG_PROC, type = 3};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 18, type = 3};
+  ns[20] = AG_Node.{kind = AG_TAG_PARAM, type = 10};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, type = 3, head = 20, ref_of = 14, contract_head = 17, decreases_head = 19, b = 22};
+  // Statements: block -> assign (c=call 23), var (a=call 24, d=non-expr), switch (arm d=call 25, b=stmt 26), parallel_for (d=call 27, head=stmt 28), while (decreases, contract, c=stmt 29, d=stmt 30)
+  ns[23] = AG_Node.{kind = AG_TAG_PROC, type = 3};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 23, type = 3};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 24, next = 26};
+  ns[27] = AG_Node.{kind = AG_TAG_PROC, type = 3};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 27, type = 3};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_VAR, a = 28, d = 9, next = 29};
+  // Array & struct exprs inside call args + lhs/rhs/third
+  ns[30] = AG_Node.{kind = AG_TAG_PROC, type = 3};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 30, type = 3};
+  ns[32] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 31};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 32, type = 3};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 33, type = 3};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 34, b = 11, c = 2, type = 3};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 9, head = 35, type = 3};
+  // Switch + parallel_for + while
+  ns[37] = AG_Node.{kind = AG_TAG_PROC, type = 3};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 37, type = 3};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 36};
+  ns[40] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 38, b = 39};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 40, next = 41};
+  ns[42] = AG_Node.{kind = AG_TAG_PROC, type = 3};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 42, type = 3};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 43, head = 44};
+  ns[45] = AG_Node.{kind = AG_TAG_PROC, type = 2};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 45, type = 2};
+  ns[47] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 46};
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_WHILE, decreases_head = 19, contract_head = 47, d = 39};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 25};
+
+  rp: [48]bool;
+  rt: [16]bool;
+  #assert !VRM_reach_stmt(ns[..], ts[..], 22, rp[0..<10], rt[..]);
+  #assert !VRM_reach_stmt(ns[..], ts[..], 22, rp[..], rt[0..<4]);
+  #assert VRM_reach_stmt(ns[..], ts[..], 0, rp[..], rt[..]);
+
+  // Trigger reach of proc 21 via call stmt
+  call21 := [2]AG_Node.[AG_Node.{}, AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 21}];
+  ns[0] = AG_Node.{};
+  VRM_reach_proc(ns[..], ts[..], 21, rp[..], rt[..]);
+  VRM_reach_proc(ns[..], ts[..], 21, rp[..], rt[..]);
+  _ = call21;
+  #assert rp[21] && !rp[9] && rp[10] && rp[1] && rp[13] && rp[15] && rp[18] && rp[23] && rp[27] && rp[30] && rp[37] && rp[42] && rp[45];
+}
+
+#test "VRM_discover and VRM_scan_proc_body emit exact mutant inventory and validate spatial lowering" {
+  ts: [10]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[3] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  ts[4] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false};
+  ts[5] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[6] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = false};
+  ts[7] = AG_Type.{kind = AG_KIND_FLOATING, bits = 64};
+  ts[8] = AG_Type.{kind = AG_KIND_STRING};
+  ts[9] = AG_Type.{kind = AG_KIND_STRUCT};
+
+  ns: [64]AG_Node;
+  // Spatial helpers: proc 1 (from) and proc 2 (to), 2 params of type 9
+  ns[3] = AG_Node.{kind = AG_TAG_PARAM, type = 9, next = 4};
+  ns[4] = AG_Node.{kind = AG_TAG_PARAM, type = 9};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, type = 9, head = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_PARAM, type = 9, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_PARAM, type = 9};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, type = 9, head = 5};
+
+  // Spatial args (compiler_generated mark=1 so args themselves are not mutated)
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 9, mark = 1, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 9, mark = 1};
+  // Eligible spatial binary call (mark=2, not compiler_generated)
+  ns[9] = AG_Node.{
+    kind = AG_TAG_EXPR_CALL, type = 9, proc = 1, mutation_proc = 2,
+    head = 7, lowering = 1, mutation_status = 1, op = VRM_TOK_PLUS, mutation_op = VRM_TOK_MINUS,
+    mark = 2, loc = AG_Loc.{line = 2, column = 3, offset = 10}
+  };
+  // Spatial no_alternative + unsupported
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 9, lowering = 1, mutation_status = 2};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 9, lowering = 2, mutation_status = 3};
+  // Binary % on int (kept), % on float (skipped), + on string (skipped)
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 5};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = VRM_TOK_PERCENT, type = 5, a = 12, b = 12};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 7};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = VRM_TOK_PERCENT, type = 7, a = 14, b = 14};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = VRM_TOK_PLUS, type = 8, a = 16, b = 16};
+  // Int literals: s8 mid (126->127), s8 max (127->126), u8 max (255->254), u64 max, s64 max, bool true & false
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 3, value = 126, next = 19};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 3, value = 127, next = 20};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 4, value = 255, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 6, value = 0xFFFFFFFFFFFFFFFF, next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 5, value = 0x7FFFFFFFFFFFFFFF, next = 23};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1, next = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 5, head = 18};
+  // Statements: if, while, assign (+=), call stmt (removable), _ = call() (AG_F_FLAG, not removable)
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 2, loc = AG_Loc.{line = 5, column = 6, offset = 50}};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = VRM_TOK_PLUS_EQ, a = 25, c = 13, loc = AG_Loc.{line = 6, column = 2, offset = 60}, next = 28};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 9, next = 29};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 10, next = 30};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 11, next = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 15, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 17};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 27};
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 26, c = 33};
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_IF, a = 26, c = 34};
+
+  // Proc 36 (reached root), Proc 37 (unreached authority), Proc 38 (unreached main - ignored), Proc 39 (unreached foreign - ignored)
+  ns[36] = AG_Node.{kind = AG_TAG_PROC, name = "work", flags = AG_F_ROOT_SOURCE | AG_F_AUTHORITY, b = 35};
+  ns[37] = AG_Node.{kind = AG_TAG_PROC, name = "miss", flags = AG_F_AUTHORITY};
+  ns[38] = AG_Node.{kind = AG_TAG_PROC, name = "main", flags = AG_F_ROOT_SOURCE};
+  ns[39] = AG_Node.{kind = AG_TAG_PROC, name = "ext", flags = AG_F_AUTHORITY | AG_F_FLAG2};
+  // Check calling proc 36
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 36, type = 1};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_PROC, b = 41};
+  ns[43] = AG_Node.{kind = AG_TAG_CHECK, a = 42};
+
+  pids := [4]int.[36, 37, 38, 39];
+  cids := [1]int.[43];
+  in_u := [4]bool.[true, true, true, true];
+  chg := [4]bool.[true, true, true, true];
+  rp: [64]bool;
+  rt: [10]bool;
+  muts: [32]VRM_Mutant;
+  unr: [8]int;
+  tbuf: [2048]u8;
+
+  sum := VRM_discover(ns[..], ts[..], pids[..], cids[..], in_u[..], true, chg[..], true, rp[..], rt[..], muts[..], unr[..], tbuf[..]);
+  #assert sum.ok && !sum.invalid_spatial && !sum.capacity_exceeded;
+  #assert sum.scope_procs == 1 && sum.changed_procs == 1 && sum.unreached_count == 1 && unr[0] == 37;
+  #assert sum.spatial_eligible == 1 && sum.spatial_no_alternative == 1 && sum.spatial_unsupported == 1;
+  #assert sum.mutant_count == 15;
+  #assert muts[0].what == "the if condition was negated" && muts[0].site == 2 && muts[0].loc.line == 5;
+  #assert muts[1].what == "the while condition was negated" && muts[1].site == 2;
+  #assert muts[2].what == "the assignment was removed" && muts[2].site == 3;
+  #assert muts[3].what == "'+=' became '-='" && muts[3].site == 4;
+  #assert muts[4].what == "126 became 127" && muts[5].what == "127 became 126";
+  #assert muts[6].what == "255 became 254";
+  #assert muts[7].what == "18446744073709551615 became 18446744073709551614";
+  #assert muts[8].what == "9223372036854775807 became 9223372036854775806";
+  #assert muts[9].what == "true became false" && muts[10].what == "false became true";
+  #assert muts[11].what == "'%' became '/'";
+  #assert muts[12].what == "the call was removed" && muts[12].site == 3;
+  #assert muts[13].what == "spatial source '+' became '-'" && muts[13].spatial && muts[13].site == 1;
+  #assert muts[14].what == "the call was removed" && muts[14].node_id == 30;
+
+  // Test invalid spatial metadata cases via VRM_scan_proc_body
+  for bad: 0..<11 {
+    ns2 := ns;
+    if bad == 0 { ns2[9].kind = AG_TAG_EXPR_BINARY; }
+    if bad == 1 { ns2[9].lowering = 3; }
+    if bad == 2 { ns2[9].mutation_status = 0; }
+    if bad == 3 { ns2[9].proc = 0; }
+    if bad == 4 { ns2[9].mutation_proc = 1; }
+    if bad == 5 { ns2[2].type = 3; }
+    if bad == 6 { ns2[1].type = 3; }
+    if bad == 7 { ns2[9].mutation_op = 0; }
+    if bad == 8 { ns2[9].mutation_op = VRM_TOK_PLUS; }
+    if bad == 9 { ns2[4].type = 3; }
+    if bad == 10 { ns2[4].next = 6; }
+    st_b := [1]VRM_ScanState.[VRM_ScanState.{}];
+    tb_b := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+    #assert !VRM_scan_proc_body(st_b[..], ns2[..], ts[..], 36, 28, muts[..], tb_b[..]) && st_b[0].invalid_spatial;
+  }
+}
+
+#test "VRM_borrowed_aggregate, VRM_allocates_string, and VRM_fallback_reasons classify scheduling hazards" {
+  ts: [20]AG_Type;
+  ns: [20]AG_Node;
+  for i: 1..<16 { ts[i] = AG_Type.{kind = AG_KIND_INTEGER}; }
+  // Recursive struct without views -> not borrowed
+  ns[1] = AG_Node.{kind = AG_TAG_FIELD, type = 16};
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT, type = 16, head = 1};
+  ts[16] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = 1, emitted_composite = true};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1, emitted_composite = true};
+  sids := [1]int.[2];
+  seen: [20]bool;
+  #assert !VRM_borrowed_aggregate(ns[..], ts[..], sids[..], seen[..]);
+  #assert VRM_borrowed_aggregate(ns[..], ts[..], sids[..], seen[0..<5]);
+
+  // Emitted array of views -> borrowed aggregate
+  ts[19] = AG_Type.{kind = AG_KIND_ARRAY, elem = 17, emitted_composite = true};
+  #assert VRM_borrowed_aggregate(ns[..], ts[..], sids[..], seen[..]);
+  // Emitted optional -> action 4 -> borrowed aggregate
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 1, emitted_composite = true};
+  #assert VRM_borrowed_aggregate(ns[..], ts[..], sids[..], seen[..]);
+  ts[19] = AG_Type.{kind = AG_KIND_INTEGER};
+  // Struct with decl == 0 -> conservative true
+  ts[16].decl = 0;
+  #assert VRM_borrowed_aggregate(ns[..], ts[..], sids[..], seen[..]);
+
+  // String allocation detection
+  ts2: [8]AG_Type;
+  ts2[1] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts2[2] = AG_Type.{kind = AG_KIND_STRING};
+  ts2[3] = AG_Type.{kind = AG_KIND_OPTIONAL};
+  ns2: [16]AG_Node;
+  ns2[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1};
+  ns2[2] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 1};
+  ns2[3] = AG_Node.{kind = AG_TAG_PROC, b = 2};
+  ns2[4] = AG_Node.{kind = AG_TAG_CHECK, a = 3};
+  ns2[5] = AG_Node.{kind = AG_TAG_STRUCT};
+  st_ids := [1]int.[5];
+  pr_ids := [1]int.[3];
+  ck_ids := [1]int.[4];
+  #assert !VRM_allocates_string(ns2[..], ts2[..], st_ids[..], pr_ids[..], ck_ids[..]);
+  ns2[1] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 2, a = 0};
+  #assert VRM_allocates_string(ns2[..], ts2[..], st_ids[..], pr_ids[..], ck_ids[..]);
+  ns2[1] = AG_Node.{kind = AG_TAG_EXPR_SUM, type = 1};
+  #assert VRM_allocates_string(ns2[..], ts2[..], st_ids[..], pr_ids[..], ck_ids[..]);
+  ns2[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 3};
+  #assert VRM_allocates_string(ns2[..], ts2[..], st_ids[..], pr_ids[..], ck_ids[..]);
+
+  fb: [256]u8;
+  #assert VRM_fallback_reasons(false, false, false, false, fb[..]) == "";
+  #assert VRM_fallback_reasons(true, true, true, true, fb[..]) ==
+    "--mutation-reference asks for it; a check can keep a view into storage across checks; a check can allocate strings; the unmutated checks changed compile-time storage";
+}
+
+#test "VRM_marked_equivalent, VRM_top_level_decls, VRM_proc_decl_changed, and #import_proto diffing handle comments and escapes" {
+  #assert VRM_starts_with("abc", 0, "abc") && !VRM_starts_with("ab", 0, "abc") && !VRM_starts_with("abc", -1, "a");
+  #assert VRM_marked_equivalent("x += 1; // mutant: equivalent", 0);
+  #assert VRM_marked_equivalent("x += 1; // mutant: equivalent (reason)\n", 0);
+  #assert VRM_marked_equivalent("x += 1; /* /* // mutant: equivalent */ */ // mutant: equivalent\r\n", 0);
+  #assert VRM_marked_equivalent("s := \"\\\" // not\"; c := '\\''; // mutant: equivalent\twhy", 0);
+  #assert !VRM_marked_equivalent("x += 1; // mutant: equivalent", -1);
+  #assert !VRM_marked_equivalent("x += 1; // mutant: equivalent", 100);
+  #assert !VRM_marked_equivalent("x += 1; // mutant: equivalently", 0);
+  #assert !VRM_marked_equivalent("s := \"// mutant: equivalent\"; x += 1;", 0);
+  #assert !VRM_marked_equivalent("x += 1;\n// mutant: equivalent", 0);
+
+  src_now := "} // stray close\nfoo :: (x: int) -> int {\n  // comment edit\n  s := \"a b \\\" c\";\n  return x + 1;\n}\nfoo :: () {}\nC :: 42;";
+  src_ref := "foo  ::  (x:  int)\n  ->  int  { /* old */ s  :=  \"a b \\\" c\";  return  x  +  1;  }\nfoo :: () { _ = 1; }\n";
+  d_now: [8]VRM_DeclSpan;
+  d_ref: [8]VRM_DeclSpan;
+  nb1: [512]u8;
+  nb2: [512]u8;
+  n1 := VRM_top_level_decls(src_now, d_now[..], nb1[..]);
+  n2 := VRM_top_level_decls(src_ref, d_ref[..], nb2[..]);
+  #assert n1 == 3 && n2 == 2;
+  #assert d_now[0].name == "foo" && d_now[0].ordinal == 0;
+  #assert d_now[1].name == "foo" && d_now[1].ordinal == 1;
+  #assert d_now[2].name == "C" && d_now[2].ordinal == 0;
+  #assert !VRM_proc_decl_changed(d_now[0..<n1], d_ref[0..<n2], d_now[0].begin);
+  #assert VRM_proc_decl_changed(d_now[0..<n1], d_ref[0..<n2], d_now[1].begin);
+  #assert VRM_proc_decl_changed(d_now[0..<n1], d_ref[0..<n2], d_now[2].begin);
+  #assert VRM_proc_decl_changed(d_now[0..<n1], d_ref[0..<n2], 0);
+
+  imp_src := "  #import_proto // cmt\n  \"a\\\"b.binpb\"  as  P ; trailing";
+  ib: [128]u8;
+  dir := VRM_import_directive_text(imp_src, 2, ib[..]);
+  #assert dir == "#import_proto \"a\\\"b.binpb\" as P ;";
+  ib2: [128]u8;
+  #assert VRM_import_directive_text(imp_src, 0, ib2[..]) == "";
+  #assert VRM_import_directive_text("#import_proto \"unterminated", 0, ib2[..]) == "";
+  #assert VRM_has_import_directive("x :: 1;\n#import_proto \"a\\\"b.binpb\"  as  P  ;\n", dir, ib2[..]);
+  #assert !VRM_has_import_directive("x :: 1;\n#import_proto \"other.binpb\" as P;\n", dir, ib2[..]);
+  #assert !VRM_has_import_directive("x :: 1;", "", ib2[..]);
+}
+
+#test "VRM_fingerprint, shard formatting, and VRM_merge_shards enforce exact receipts and error messages" {
+  #assert VRM_shard_valid(1, 1) && VRM_shard_valid(65536, 65536) && !VRM_shard_valid(0, 1) && !VRM_shard_valid(2, 1) && !VRM_shard_valid(1, 65537);
+  #assert VRM_shard_owns(0, 1, 2) && VRM_shard_owns(1, 2, 2) && !VRM_shard_owns(0, 2, 2) && !VRM_shard_owns(0, 0, 2);
+
+  muts := [2]VRM_Mutant.[
+    VRM_Mutant.{what = "'+' became '-'", spatial = true},
+    VRM_Mutant.{what = "1 became 2"}
+  ];
+  mpaths := [2]string.["a.coax", "a.coax"];
+  mlocs := [2]AG_Loc.[AG_Loc.{line = 2, column = 5}, AG_Loc.{line = 3, column = 7}];
+  hex1: [16]u8;
+  hex2: [16]u8;
+  fp1 := VRM_fingerprint("0.1.0", "host", "src", true, "a.coax", "HEAD", muts[..], mpaths[..], mlocs[..], hex1[..]);
+  fp2 := VRM_fingerprint("0.1.0", "host", "src", false, "", "", muts[..], mpaths[..], mlocs[..], hex2[..]);
+  #assert fp1.count == 16 && fp2.count == 16 && fp1 != fp2;
+
+  fbuf: [256]u8;
+  facts_in := VRM_Facts.{selective = true, borrowed = false, strings = true, unstable = false};
+  fl := VRM_facts_line(fp1, 2, 2, facts_in, true, fbuf[..]);
+  res_in := [2]VRM_Slot.[
+    VRM_Slot.{killer = 0, invocations = 3, skipped = 1, done = 1},
+    VRM_Slot.{killer = -1, invocations = 4, skipped = 0, done = 1}
+  ];
+  own1 := [1]int.[0];
+  own2 := [1]int.[1];
+  rb1: [512]u8;
+  rb2: [512]u8;
+  rec1 := VRM_format_shard_record(1, 2, fl, own1[..], res_in[..], rb1[..]);
+  rec2 := VRM_format_shard_record(2, 2, fl, own2[..], res_in[..], rb2[..]);
+
+  rpaths := [2]string.["s1.rec", "s2.rec"];
+  rtexts := [2]string.[rec1, rec2];
+  seen_s: [4]bool;
+  merged: [2]VRM_Slot;
+  ebuf: [256]u8;
+  mr := VRM_merge_shards(rpaths[..], rtexts[..], fp1, 2, seen_s[..], merged[..], ebuf[..]);
+  #assert mr.ok && mr.facts.selective && !mr.facts.borrowed && mr.facts.strings && !mr.facts.unstable;
+  #assert merged[0].killer == 0 && merged[0].invocations == 3 && merged[1].killer == -1 && merged[1].invocations == 4;
+
+  // Error cases: bad header, missing shard, invalid shard, wrong fp, dup shard, missing shard 2/2, uncovered mutant
+  bad1 := [1]string.["wrong\n"];
+  bp1 := [1]string.["b.rec"];
+  #assert !VRM_merge_shards(bp1[..], bad1[..], fp1, 2, seen_s[..], merged[..], ebuf[..]).ok;
+  only1 := [1]string.[rec1];
+  #assert !VRM_merge_shards(bp1[..], only1[..], fp1, 2, seen_s[..], merged[..], ebuf[..]).ok;
+  #assert !VRM_merge_shards(bp1[..], only1[..], fp2, 2, seen_s[..], merged[..], ebuf[..]).ok;
+  dup := [2]string.[rec1, rec1];
+  #assert !VRM_merge_shards(rpaths[..], dup[..], fp1, 2, seen_s[..], merged[..], ebuf[..]).ok;
+}
+
+#test "VRM_build_keys, VRM_parse_killers, VRM_merge_native_killers, VRM_likely_order, and native mutant helpers" {
+  muts := [3]VRM_Mutant.[
+    VRM_Mutant.{owner_proc = 10, what = "'+' became '-'\t1"},
+    VRM_Mutant.{owner_proc = 10, what = "1 became 2"},
+    VRM_Mutant.{owner_proc = 0, what = "true became false"}
+  ];
+  opaths := [3]string.["u.coax", "u.coax", ""];
+  onames := [3]string.["fn", "fn", ""];
+  cpaths := [3]string.["u.coax", "u.coax", "u.coax"];
+  cnames := [3]string.["c0", "c1", "c2"];
+  mkeys: [3]string;
+  ckeys: [3]string;
+  kbuf: [512]u8;
+  #assert VRM_build_keys(muts[..], opaths[..], onames[..], cpaths[..], cnames[..], mkeys[..], ckeys[..], kbuf[..]);
+  #assert mkeys[0] == "u.coax\tfn\t0\t'+' became '-' 1";
+  #assert mkeys[1] == "u.coax\tfn\t1\t1 became 2";
+  #assert mkeys[2] == "\t\t0\ttrue became false";
+
+  res := [3]VRM_Slot.[VRM_Slot.{killer = 1}, VRM_Slot.{killer = 2}, VRM_Slot.{killer = -1}];
+  klbuf: [512]u8;
+  kl_txt := VRM_format_killer_lines(mkeys[..], ckeys[..], res[..], klbuf[..]);
+  rk: [4]string;
+  rc: [4]int;
+  fq: [4]int;
+  hints: [3]int;
+  lk8: [24]int;
+  lkc: [3]int;
+  #assert VRM_parse_killers(kl_txt, mkeys[..], ckeys[..], rk[..], rc[..], fq[..], hints[..], lk8[..], lkc[..]);
+  #assert hints[0] == 1 && hints[1] == 2 && hints[2] == -1;
+  #assert lkc[0] == 2 && lk8[0] == 1 && lk8[1] == 2;
+
+  owned := [2]int.[0, 1];
+  outcomes := [3]u32.[VRM_NM_TRAP, VRM_NM_SURVIVED, VRM_NM_NOT_RUN];
+  nkillers := [3]int.[0, -1, -1];
+  mgbuf: [512]u8;
+  old_kl := "other.coax\tg\t0\tx\tu.coax\tc0\nu.coax\tfn\t0\t'+' became '-' 1\tu.coax\tc1\n";
+  merged_kl := VRM_merge_native_killers(old_kl, "", mkeys[..], ckeys[..], owned[..], outcomes[..], nkillers[..], mgbuf[..]);
+  #assert merged_kl == "other.coax\tg\t0\tx\tu.coax\tc0\nu.coax\tfn\t0\t'+' became '-' 1\tu.coax\tc0\n";
+
+  // Priority order
+  cheap := [3]int.[2, 0, 1];
+  enters := [3]bool.[true, false, true];
+  oowners := [2]int.[10, 10];
+  slots := [2]VRM_Slot.[VRM_Slot.{killer = 0, done = 1}, VRM_Slot.{}];
+  seen: [3]bool;
+  freq: [3]int;
+  later: [3]int;
+  ord: [3]int;
+  on := VRM_likely_order(3, 10, 1, lk8[0..<2], true, 1, oowners[..], slots[..], cheap[..], enters[..], seen[..], freq[..], later[..], ord[..]);
+  #assert on == 3 && ord[0] == 1 && ord[1] == 2 && ord[2] == 0;
+
+  // Native mutant schedule, lead, outcome names, stop limits, fd-3 parsers
+  #assert !VRM_nm_killed(0) && !VRM_nm_killed(2) && VRM_nm_killed(3) && VRM_nm_killed(7) && !VRM_nm_killed(8);
+  #assert VRM_nm_outcome_name(0) == "not-run" && VRM_nm_outcome_name(1) == "survived" && VRM_nm_outcome_name(2) == "survived-part";
+  #assert VRM_nm_outcome_name(3) == "trap" && VRM_nm_outcome_name(4) == "refusal" && VRM_nm_outcome_name(5) == "crash";
+  #assert VRM_nm_outcome_name(6) == "ticks" && VRM_nm_outcome_name(7) == "wall" && VRM_nm_outcome_name(8) == "unknown";
+  #assert VRM_stop_is_eval_limit("E0400") && VRM_stop_is_eval_limit("E0401") && VRM_stop_is_eval_limit("E0403");
+  #assert VRM_stop_is_eval_limit("E0405") && VRM_stop_is_eval_limit("E0412") && !VRM_stop_is_eval_limit("E0402");
+
+  cannot := [3]bool.[false, false, true];
+  judged := [3]bool.[true, true, true];
+  s_ord: [3]int;
+  ns_res := VRM_nm_build_schedule(3, 10, false, cheap[..], enters[..], cannot[..], judged[..], later[..], s_ord[..]);
+  #assert ns_res.whole && ns_res.count == 3 && s_ord[0] == 0 && s_ord[1] == 1 && s_ord[2] == 2;
+
+  fcounts := [3]int.[2, 5, 1];
+  usched: [3]bool;
+  ahead: [8]int;
+  #assert VRM_nm_lead(true, -1, s_ord[..], cannot[..], lk8[0..<0], fcounts[..], usched[..], ahead[..]) == 0;
+  an := VRM_nm_lead(false, -1, s_ord[..], cannot[..], lk8[0..<0], fcounts[..], usched[..], ahead[..]);
+  #assert an == 2 && ahead[0] == 1 && ahead[1] == 0;
+
+  bl1 := VRM_nm_parse_base_line("B 4");
+  bl2 := VRM_nm_parse_base_line("K 10 999");
+  bl3 := VRM_nm_parse_base_line("E 1|1");
+  #assert bl1.kind == 1 && bl1.row == 4 && bl2.kind == 2 && bl2.ticks == 999 && bl3.kind == 3 && VRM_nm_parse_base_line("X").kind == 0;
+  #assert VRM_nm_parse_mutant_line("B 7").row == 7 && VRM_nm_parse_mutant_line("T").kind == 2;
+  #assert VRM_nm_parse_mutant_line("R").kind == 3 && VRM_nm_parse_mutant_line("L").kind == 4;
+  #assert VRM_nm_parse_mutant_line("S").kind == 5 && VRM_nm_parse_mutant_line("").kind == 0 && VRM_nm_parse_mutant_line("Z").kind == 0;
+}
+
+#test "VRM_reach_*, VRM_calls_*, VRM_scan_*, and VRM_discover kill all AST and boundary mutants" {
+  ts: [20]AG_Type;
+  ns: [64]AG_Node;
+  rp: [64]bool;
+  rt: [20]bool;
+
+  // VRM_reach_type isolated cases (active items at index 1 to kill 0->1)
+  ts[0] = AG_Type.{kind = AG_KIND_INTEGER};
+  rt[0] = false;
+  VRM_reach_type(ns[..], ts[..], 0, rp[..], rt[..]);
+  #assert !rt[0];
+
+  // Cycle at tid=1 via carrier
+  ts[1] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 2};
+  ts[2] = AG_Type.{kind = AG_KIND_STRUCT, carrier = 1};
+  VRM_reach_type(ns[..], ts[..], 1, rp[..], rt[..]);
+  #assert rt[1] && rt[2];
+
+  // Array / View / Optional / Result isolated
+  for i: 0..<20 { rt[i] = false; }
+  ts[3] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts[4] = AG_Type.{kind = AG_KIND_ARRAY, elem = 3};
+  VRM_reach_type(ns[..], ts[..], 4, rp[..], rt[..]);
+  #assert rt[3];
+  rt[3] = false;
+  ts[5] = AG_Type.{kind = AG_KIND_VIEW, elem = 3};
+  VRM_reach_type(ns[..], ts[..], 5, rp[..], rt[..]);
+  #assert rt[3];
+  rt[3] = false;
+  ts[6] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 3};
+  VRM_reach_type(ns[..], ts[..], 6, rp[..], rt[..]);
+  #assert rt[3];
+  rt[3] = false;
+  ts[7] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts[8] = AG_Type.{kind = AG_KIND_RESULT, elem = 3, sum_error = 7};
+  VRM_reach_type(ns[..], ts[..], 8, rp[..], rt[..]);
+  #assert rt[3] && rt[7];
+
+  // Union: variant with VOID_TID (1) skipped, variant with tid=2 reached
+  for i: 0..<20 { rt[i] = false; }
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ns[1] = AG_Node.{kind = AG_TAG_VARIANT, type = 1, next = 2};
+  ns[2] = AG_Node.{kind = AG_TAG_VARIANT, type = 2};
+  ns[3] = AG_Node.{kind = AG_TAG_UNION, head = 1};
+  ts[9] = AG_Type.{kind = AG_KIND_UNION, decl = 3};
+  VRM_reach_type(ns[..], ts[..], 9, rp[..], rt[..]);
+  #assert !rt[1] && rt[2];
+
+  // Struct: field type + invariant expr reaching proc 1
+  for i: 0..<20 { rt[i] = false; }
+  for i: 0..<64 { rp[i] = false; }
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, type = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1, type = 1};
+  ns[5] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 4};
+  ns[6] = AG_Node.{kind = AG_TAG_FIELD, type = 3};
+  ns[7] = AG_Node.{kind = AG_TAG_STRUCT, head = 6, contract_head = 5};
+  ts[10] = AG_Type.{kind = AG_KIND_STRUCT, decl = 7};
+  VRM_reach_type(ns[..], ts[..], 10, rp[..], rt[..]);
+  #assert rt[3] && rp[1] && rt[1];
+
+  // Foreign proc without contract vs with contract at node 1; proc ret/param/decreases; calls_expr b/c/type; calls_stmt b/decreases/arm.b/c/d/parallel_for
+  for i: 0..<64 { rp[i] = false; }
+  for i: 0..<20 { rt[i] = false; }
+  ns[8] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2};
+  VRM_reach_proc(ns[..], ts[..], 8, rp[..], rt[..]);
+  #assert !rp[8];
+
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER};
+  ns[10] = AG_Node.{kind = AG_TAG_PROC};
+  ns[11] = AG_Node.{kind = AG_TAG_PROC};
+  ns[12] = AG_Node.{kind = AG_TAG_PROC};
+  ns[13] = AG_Node.{kind = AG_TAG_PROC};
+  ns[14] = AG_Node.{kind = AG_TAG_PROC};
+  ns[15] = AG_Node.{kind = AG_TAG_PROC};
+  ns[16] = AG_Node.{kind = AG_TAG_PROC};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 10, type = 13};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 11};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 12};
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IFX, b = 18, c = 19, type = 13};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 13};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 14};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 15};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 16};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 22};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 23};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 24};
+  ns[28] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 25};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 28, next = 30};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_IF, b = 20, decreases_head = 21, c = 26, d = 27};
+  // parallel_for: d=32 is EXPR_IDENT whose .c=33 is a decoy STMT that must NOT be walked as Stmt!
+  ns[34] = AG_Node.{kind = AG_TAG_PROC};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 34};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 35};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 32};
+  // Make node 32 have .a=0, .b=0, .c=0 as expr, while node 37 has .a=35 if walked as Stmt: test k != PARALLEL_FOR by setting s.d = 37 (EXPR_INT with .a = 0, wait: if walked as Stmt, STMT_EXPR reads s.a!)
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 29};
+  ns[38] = AG_Node.{kind = AG_TAG_PARAM, type = 12};
+  ns[39] = AG_Node.{kind = AG_TAG_PROC, type = 11, head = 38, decreases_head = 17, b = 31};
+  #assert VRM_reach_stmt(ns[..], ts[..], 25, rp[..], rt[..]) && rp[14];
+  VRM_reach_proc(ns[..], ts[..], 39, rp[..], rt[..]);
+  #assert rt[11] && rt[12] && rt[13] && rp[10] && rp[11] && rp[12] && rp[13] && rp[15] && rp[16];
+
+  // Test k != AG_TAG_STMT_PARALLEL_FOR in VRM_calls_stmt: node 40 is EXPR_INT with kind=STMT_EXPR? No, node 40 has kind=AG_TAG_EXPR_INT (16); in VRM_calls_stmt, s.a=35 would be called if VRM_calls_stmt(40) ran!
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1};
+  // Put a=0 so calls_expr(40) does NOT reach 34, while calls_stmt(40) sees s.c=33 -> reaches 34!
+  ns[40].c = 33;
+  // Wait: calls_expr ALSO walks e.c! Put head=33 and kind=AG_TAG_STMT_BLOCK? No: calls_expr checks e.kind == EXPR_CALL -> e.proc! If ns[40] has kind=AG_TAG_STMT_EXPR, calls_expr does NOT check e.proc, whereas calls_stmt walks s.c=33!
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 33};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 40};
+  rp[34] = false;
+  VRM_calls_stmt(ns[..], ts[..], 41, rp[..], rt[..]);
+  #assert !rp[34];
+}
+
+#test "VRM_scan_*, VRM_discover, VRM_borrowed_*, and VRM_alloc_str_* exhaustive boundary sweep" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = false};
+  ts[3] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[4] = AG_Type.{kind = AG_KIND_STRING};
+  ns: [48]AG_Node;
+  muts: [16]VRM_Mutant;
+  tbuf: [1024]u8;
+
+  // Unsigned 64-bit below max (0xFFFFFFFFFFFFFFFE -> 0xFFFFFFFFFFFFFFFF), bool site/to_val, binary site
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2, value = 0xFFFFFFFFFFFFFFFE};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 1, value = 1};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 1, value = 0};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = VRM_TOK_PLUS, type = 2, a = 1, b = 1};
+  // Struct init at fi=1.. -> fi=5, switch arm at 7, parallel_for d & head, if s.b & s.d, ifx a/b/c, call arg
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 2};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 2, head = 5};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 2, a = 3, b = 4, c = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 2, head = 7};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 8};
+  ns[10] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 2, b = 9};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 10};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 3, head = 11};
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_RANGE, b = 2, c = 9, d = 12};
+
+  st := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert VRM_scan_proc_body(st[..], ns[..], ts[..], 99, 13, muts[..], tb[..]);
+  #assert st[0].owner_proc == 99 && muts[0].owner_proc == 99;
+  #assert muts[0].site == 1 && muts[0].to_val == 0;
+  #assert muts[1].to_val == 1 && muts[2].site == 1;
+  #assert muts[3].what == "18446744073709551614 became 18446744073709551615" && muts[3].to_val == 0xFFFFFFFFFFFFFFFF;
+
+  // Capacity boundary on out_mutants (exact 1 vs overflow at 1) + tb overflow in scan_proc_body
+  st1 := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb1 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert VRM_scan_proc_body(st1[..], ns[..], ts[..], 7, 9, muts[0..<5], tb1[..]);
+  st2 := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb2 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert !VRM_scan_proc_body(st2[..], ns[..], ts[..], 7, 9, muts[0..<4], tb2[..]) && st2[0].capacity_exceeded;
+  st3 := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb3 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[0..<2]}];
+  #assert !VRM_scan_proc_body(st3[..], ns[..], ts[..], 7, 9, muts[..], tb3[..]) && st3[0].capacity_exceeded;
+
+  // Spatial edge cases: lowering=2 status=2 -> invalid; to_p==0 -> invalid; arg at node 1; pa shorter; pb shorter
+  ns_sp: [16]AG_Node;
+  ns_sp[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2, mark = 1};
+  ns_sp[2] = AG_Node.{kind = AG_TAG_PARAM, type = 2};
+  ns_sp[3] = AG_Node.{kind = AG_TAG_PARAM, type = 2};
+  ns_sp[4] = AG_Node.{kind = AG_TAG_PROC, type = 2, head = 2};
+  ns_sp[5] = AG_Node.{kind = AG_TAG_PROC, type = 2, head = 3};
+  ns_sp[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 2, proc = 4, mutation_proc = 5, head = 1, lowering = 1, mutation_status = 1, op = VRM_TOK_PLUS, mutation_op = VRM_TOK_MINUS, mark = 2};
+  ns_sp[7] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 6};
+  st_ok := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb_ok := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert VRM_scan_proc_body(st_ok[..], ns_sp[..], ts[..], 4, 7, muts[..], tb_ok[..]) && muts[0].site == 1;
+  for sb: 0..<5 {
+    nsp2 := ns_sp;
+    if sb == 0 { nsp2[6].lowering = 2; nsp2[6].mutation_status = 2; }
+    if sb == 1 { nsp2[6].mutation_proc = 0; }
+    if sb == 2 { nsp2[2].next = 3; }
+    if sb == 3 { nsp2[3].next = 2; }
+    if sb == 4 { nsp2[3].type = 3; }
+    st_x := [1]VRM_ScanState.[VRM_ScanState.{}];
+    tb_x := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+    #assert !VRM_scan_proc_body(st_x[..], nsp2[..], ts[..], 4, 7, muts[..], tb_x[..]);
+  }
+
+  // VRM_discover dirty buffers at index 1, short slices, unreached capacity exact boundary
+  ns_d: [10]AG_Node;
+  ns_d[1] = AG_Node.{kind = AG_TAG_PROC, name = "u1", flags = AG_F_AUTHORITY};
+  ns_d[2] = AG_Node.{kind = AG_TAG_PROC, name = "u2", flags = AG_F_ROOT_SOURCE};
+  ns_d[3] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns_d[4] = AG_Node.{kind = AG_TAG_PROC, b = 3};
+  ns_d[5] = AG_Node.{kind = AG_TAG_CHECK, a = 4};
+  pids_d := [2]int.[1, 2];
+  cids_d := [1]int.[5];
+  inu_d := [2]bool.[true, true];
+  chg_d := [2]bool.[true, true];
+  rp_d: [10]bool;
+  rt_d: [20]bool;
+  rp_d[1] = true;
+  rt_d[1] = true;
+  unr_d: [2]int;
+  #assert VRM_discover(ns_d[..], ts[..], pids_d[..], cids_d[..], inu_d[..], true, chg_d[..], false, rp_d[0..<5], rt_d[..], muts[..], unr_d[..], tbuf[..]).capacity_exceeded;
+  #assert VRM_discover(ns_d[..], ts[..], pids_d[..], cids_d[..], inu_d[..], true, chg_d[..], false, rp_d[..], rt_d[0..<5], muts[..], unr_d[..], tbuf[..]).capacity_exceeded;
+  #assert VRM_discover(ns_d[..], ts[..], pids_d[..], cids_d[..], inu_d[0..<1], true, chg_d[..], false, rp_d[..], rt_d[..], muts[..], unr_d[..], tbuf[..]).capacity_exceeded;
+  #assert VRM_discover(ns_d[..], ts[..], pids_d[..], cids_d[..], inu_d[..], true, chg_d[0..<1], false, rp_d[..], rt_d[..], muts[..], unr_d[..], tbuf[..]).capacity_exceeded;
+  sd_ok := VRM_discover(ns_d[..], ts[..], pids_d[..], cids_d[..], inu_d[..], false, chg_d[0..<0], false, rp_d[..], rt_d[..], muts[..], unr_d[..], tbuf[..]);
+  #assert sd_ok.ok && !rp_d[1] && !rt_d[1] && sd_ok.unreached_count == 2;
+  sd_ov := VRM_discover(ns_d[..], ts[..], pids_d[..], cids_d[..], inu_d[..], false, chg_d[0..<0], false, rp_d[..], rt_d[..], muts[..], unr_d[0..<1], tbuf[..]);
+  #assert !sd_ov.ok && sd_ov.capacity_exceeded;
+
+  // VRM_type_action, VRM_borrowed_type_rec, VRM_borrowed_aggregate
+  #assert VRM_type_action(0) == 4 && VRM_type_action(1) == 0 && VRM_type_action(8) == 3;
+  #assert VRM_type_action(10) == 2 && VRM_type_action(11) == 1 && VRM_type_action(12) == 4;
+  seen_b: [20]bool;
+  #assert VRM_borrowed_type_rec(ns[..], ts[..], 0, seen_b[..]);
+  ts_b: [18]AG_Type;
+  for k: 1..<16 { ts_b[k] = AG_Type.{kind = AG_KIND_INTEGER}; }
+  ts_b[15] = AG_Type.{kind = AG_KIND_PARAM, emitted_composite = true};
+  ts_b[1] = AG_Type.{kind = AG_KIND_STRUCT, decl = 2};
+  ts_b[11] = AG_Type.{kind = AG_KIND_VIEW, elem = 2};
+  ts_b[12] = AG_Type.{kind = AG_KIND_PARAM};
+  ns_b: [6]AG_Node;
+  ns_b[1] = AG_Node.{kind = AG_TAG_FIELD, type = 2, next = 3};
+  ns_b[3] = AG_Node.{kind = AG_TAG_FIELD, type = 11};
+  ns_b[2] = AG_Node.{kind = AG_TAG_STRUCT, type = 1, head = 1};
+  seen_b[1] = true;
+  sids_b := [1]int.[2];
+  #assert VRM_borrowed_aggregate(ns_b[..], ts_b[..], sids_b[..], seen_b[..]);
+  ns_b[3].type = 2;
+  seen_b[1] = true;
+  #assert !VRM_borrowed_aggregate(ns_b[..], ts_b[..], sids_b[..], seen_b[..]);
+  ts_b[16] = AG_Type.{kind = AG_KIND_PARAM, emitted_composite = true};
+  #assert VRM_borrowed_aggregate(ns_b[..], ts_b[..], sids_b[..], seen_b[..]);
+
+  // VRM_alloc_str_expr / stmt / allocates_string / fallback_reasons
+  ts_a: [6]AG_Type;
+  ts_a[1] = AG_Type.{kind = AG_KIND_INTEGER};
+  ts_a[2] = AG_Type.{kind = AG_KIND_STRING};
+  ts_a[3] = AG_Type.{kind = AG_KIND_VIEW};
+  ts_a[4] = AG_Type.{kind = AG_KIND_PARAM};
+  ns_a: [32]AG_Node;
+  ns_a[1] = AG_Node.{kind = AG_TAG_EXPR_CT, type = 2};
+  ns_a[2] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 3};
+  ns_a[3] = AG_Node.{kind = AG_TAG_EXPR_SUM, type = 1};
+  #assert !VRM_alloc_str_expr(ns_a[..], ts_a[..], 1) && !VRM_alloc_str_expr(ns_a[..], ts_a[..], 2) && VRM_alloc_str_expr(ns_a[..], ts_a[..], 3);
+  ns_a[4] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 1, b = 3};
+  ns_a[5] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 1, c = 3};
+  ns_a[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, head = 3};
+  ns_a[7] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 1, head = 3};
+  ns_a[8] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 3};
+  ns_a[9] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 1, head = 8};
+  #assert VRM_alloc_str_expr(ns_a[..], ts_a[..], 4) && VRM_alloc_str_expr(ns_a[..], ts_a[..], 5);
+  #assert VRM_alloc_str_expr(ns_a[..], ts_a[..], 6) && VRM_alloc_str_expr(ns_a[..], ts_a[..], 7) && VRM_alloc_str_expr(ns_a[..], ts_a[..], 9);
+
+  ns_a[10] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 3};
+  ns_a[11] = AG_Node.{kind = AG_TAG_STMT_RANGE, b = 3};
+  ns_a[12] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 3};
+  ns_a[13] = AG_Node.{kind = AG_TAG_STMT_VAR, d = 3};
+  ns_a[14] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 3};
+  ns_a[15] = AG_Node.{kind = AG_TAG_STMT_WHILE, decreases_head = 3};
+  ns_a[16] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 3};
+  ns_a[17] = AG_Node.{kind = AG_TAG_STMT_WHILE, contract_head = 16};
+  ns_a[18] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10};
+  ns_a[19] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 3};
+  ns_a[20] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 10};
+  ns_a[21] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 19};
+  ns_a[22] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 20};
+  ns_a[23] = AG_Node.{kind = AG_TAG_STMT_IF, c = 10};
+  ns_a[24] = AG_Node.{kind = AG_TAG_STMT_IF, d = 10};
+  #assert VRM_alloc_str_stmt(ns_a[..], ts_a[..], 11) && VRM_alloc_str_stmt(ns_a[..], ts_a[..], 12) && !VRM_alloc_str_stmt(ns_a[..], ts_a[..], 13);
+  #assert VRM_alloc_str_stmt(ns_a[..], ts_a[..], 14) && VRM_alloc_str_stmt(ns_a[..], ts_a[..], 15) && VRM_alloc_str_stmt(ns_a[..], ts_a[..], 17);
+  #assert VRM_alloc_str_stmt(ns_a[..], ts_a[..], 18) && VRM_alloc_str_stmt(ns_a[..], ts_a[..], 21) && VRM_alloc_str_stmt(ns_a[..], ts_a[..], 22);
+  #assert VRM_alloc_str_stmt(ns_a[..], ts_a[..], 23) && VRM_alloc_str_stmt(ns_a[..], ts_a[..], 24);
+
+  fb_sm: [4]u8;
+  #assert VRM_fallback_reasons(false, true, false, false, tbuf[..]) == "a check can keep a view into storage across checks";
+  #assert VRM_fallback_reasons(false, false, true, false, tbuf[..]) == "a check can allocate strings";
+  #assert VRM_fallback_reasons(false, false, false, true, tbuf[..]) == "the unmutated checks changed compile-time storage";
+  #assert VRM_fallback_reasons(true, false, false, false, fb_sm[..]) == "";
+}
+
+#test "VRM_marked_equivalent, VRM_top_level_decls, VRM_fingerprint, VRM_merge_shards, and VRM_likely_order boundary sweep" {
+  #assert !VRM_is_space(8) && VRM_is_space(9) && VRM_is_space(13) && !VRM_is_space(14) && VRM_is_space(32) && !VRM_is_space(33);
+  #assert !VRM_is_alpha_under(64) && VRM_is_alpha_under(65) && VRM_is_alpha_under(90) && !VRM_is_alpha_under(91);
+  #assert !VRM_is_alpha_under(94) && VRM_is_alpha_under(95) && !VRM_is_alpha_under(96) && VRM_is_alpha_under(97) && VRM_is_alpha_under(122) && !VRM_is_alpha_under(123);
+  #assert !VRM_is_ident_char(47) && VRM_is_ident_char(48) && VRM_is_ident_char(57) && !VRM_is_ident_char(58);
+
+  // VRM_marked_equivalent nested unclosed comment + trailing slash + single-quote
+  #assert !VRM_marked_equivalent("x /* /* */ // mutant: equivalent", 0);
+  #assert !VRM_marked_equivalent("x /", 0);
+  #assert !VRM_marked_equivalent("x /* *", 0);
+  #assert VRM_marked_equivalent("c := 'a'; // mutant: equivalent", 0);
+  #assert !VRM_marked_equivalent("s := \"a\\", 0);
+
+  // VRM_top_level_decls: nested block comment, tab before ::, [] (), unclosed decl at EOF, capacity limits
+  decls: [6]VRM_DeclSpan;
+  nb: [512]u8;
+  src_t := "a_09\t:: /* x /* y */ z */ [2]int.[1, (2)]; // end\nb :: () { x := 'q';";
+  nt := VRM_top_level_decls(src_t, decls[..], nb[..]);
+  #assert nt == 2 && decls[0].norm == "a_09 :: [2]int.[1, (2)];" && decls[1].norm == "b :: () { x := 'q';";
+  #assert VRM_top_level_decls(src_t, decls[0..<1], nb[..]) == -1;
+  #assert VRM_top_level_decls(src_t, decls[..], nb[0..<4]) == -1;
+  #assert VRM_proc_decl_changed(decls[0..<1], decls[0..<1], decls[0].end_offset);
+
+  // #import_proto edge cases
+  ib: [128]u8;
+  #assert VRM_import_directive_text("#import_proto \"a\nb\";", 0, ib[..]) == "";
+  #assert VRM_import_directive_text("#import_proto /", 0, ib[..]) == "";
+  #assert VRM_import_directive_text("#import_proto \"x\";", 0, ib[0..<4]) == "";
+  #assert VRM_has_import_directive("#import_proto;", "#import_proto;", ib[..]);
+  #assert !VRM_has_import_directive("abc", "x", ib[..]);
+
+  // VRM_fingerprint sensitivity on every input
+  mu0 := [1]VRM_Mutant.[VRM_Mutant.{what = "1 became 2", spatial = false}];
+  mu1 := [1]VRM_Mutant.[VRM_Mutant.{what = "1 became 2", spatial = true}];
+  mp := [1]string.["f.coax"];
+  ml := [1]AG_Loc.[AG_Loc.{line = 1, column = 1}];
+  h0: [16]u8; h1: [16]u8; h2: [16]u8; h3: [16]u8; h4: [16]u8; h5: [16]u8; h6: [16]u8; h7: [16]u8;
+  #assert VRM_fingerprint("1", "p", "s", false, "", "", mu0[..], mp[..], ml[..], h0[0..<15]) == "";
+  #assert VRM_fingerprint("1", "p", "s", false, "", "", mu0[..], mp[0..<0], ml[..], h0[..]) == "";
+  #assert VRM_fingerprint("1", "p", "s", false, "", "", mu0[..], mp[..], ml[0..<0], h0[..]) == "";
+  f_base := VRM_fingerprint("1", "p", "s", false, "", "", mu0[..], mp[..], ml[..], h0[..]);
+  #assert f_base != VRM_fingerprint("2", "p", "s", false, "", "", mu0[..], mp[..], ml[..], h1[..]);
+  #assert f_base != VRM_fingerprint("1", "q", "s", false, "", "", mu0[..], mp[..], ml[..], h2[..]);
+  #assert f_base != VRM_fingerprint("1", "p", "t", false, "", "", mu0[..], mp[..], ml[..], h3[..]);
+  #assert f_base != VRM_fingerprint("1", "p", "s", true, "", "", mu0[..], mp[..], ml[..], h4[..]);
+  #assert f_base != VRM_fingerprint("1", "p", "s", false, "u", "", mu0[..], mp[..], ml[..], h5[..]);
+  #assert f_base != VRM_fingerprint("1", "p", "s", false, "", "c", mu0[..], mp[..], ml[..], h6[..]);
+  #assert f_base != VRM_fingerprint("1", "p", "s", false, "", "", mu1[..], mp[..], ml[..], h7[..]);
+
+  // Parsers
+  cv: [1]u64;
+  #assert !VRM_parse_count("", cv[..]) && !VRM_parse_count("/", cv[..]) && !VRM_parse_count(":", cv[..]);
+  #assert VRM_parse_count("100000000", cv[..]) && cv[0] == 100000000;
+  #assert VRM_parse_count("1000000009", cv[..]) && !VRM_parse_count("1000000010", cv[..]);
+  #assert !VRM_parse_u64("", cv[..]) && !VRM_parse_u64("/", cv[..]) && !VRM_parse_u64(":", cv[..]);
+  #assert VRM_parse_u64("18446744073709551615", cv[..]) && cv[0] == 0xFFFFFFFFFFFFFFFF;
+  #assert !VRM_parse_u64("18446744073709551616", cv[..]) && !VRM_parse_u64("18446744073709551620", cv[..]);
+  kv: [1]int;
+  #assert VRM_parse_killer("-1", kv[..]) && kv[0] == -1 && VRM_parse_killer("-2", kv[..]) && kv[0] == -2;
+  #assert !VRM_parse_killer("-3", kv[..]) && VRM_parse_killer("19", kv[..]) && kv[0] == 19;
+
+  // VRM_facts_line + VRM_merge_shards edge cases
+  fbuf: [256]u8;
+  fl := VRM_facts_line(f_base, 1, 1, VRM_Facts.{borrowed = true, unstable = true}, false, fbuf[..]);
+  #assert fl[fl.count - 1] == 49;
+  seen_s: [4]bool;
+  mslots := [1]VRM_Slot.[VRM_Slot.{done = 1}];
+  ebuf: [256]u8;
+  rp1 := [1]string.["r1"];
+  // Uncovered mutant (end 0 with total 1)
+  tb_u := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = nb[..]}];
+  p_u := [3]string.["coax-mutation-shard v1\nshard 1/1\n", fl, "\nend 0\n"];
+  rt_unc := [1]string.[VRP_join(tb_u[..], p_u[..])];
+  #assert !VRM_merge_shards(rp1[..], rt_unc[..], f_base, 1, seen_s[..], mslots[..], ebuf[..]).ok;
+
+  // VRM_likely_order with 18 slots & 9 distinct killers + owner_proc == 0 + use_slots == false
+  cheap10 := [10]int.[9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+  ent10 := [10]bool.[false, true, false, false, false, false, false, false, false, false];
+  oo20: [20]int;
+  sl20: [20]VRM_Slot;
+  for q: 0..<18 {
+    oo20[q] = 5;
+    sl20[q] = VRM_Slot.{killer = q % 9, done = 1};
+  }
+  sl20[18] = VRM_Slot.{killer = 9, done = 0};
+  sl20[19] = VRM_Slot.{killer = -1, done = 1};
+  sn10: [10]bool; fq10: [10]int; lt10: [10]int; ord10: [10]int;
+  #assert VRM_likely_order(10, 5, -1, cheap10[0..<0], true, 20, oo20[..], sl20[..], cheap10[..], ent10[..], sn10[..], fq10[..], lt10[..], ord10[..]) == 10;
+  #assert VRM_likely_order(10, 0, -1, cheap10[0..<0], false, 0, oo20[..], sl20[..], cheap10[..], ent10[..], sn10[..], fq10[..], lt10[..], ord10[..]) == 10;
+
+  // VRM_nm_build_schedule + VRM_nm_lead + fd-3 invalid numbers
+  can3 := [3]bool.[false, false, true];
+  jud3 := [3]bool.[false, true, false];
+  ent3 := [3]bool.[true, false, false];
+  chp3 := [3]int.[0, 1, 2];
+  s3: [3]int;
+  ns3 := VRM_nm_build_schedule(3, 5, true, chp3[..], ent3[..], can3[..], jud3[..], lt10[..], s3[..]);
+  #assert !ns3.whole && ns3.count == 0;
+  #assert VRM_nm_parse_base_line("B").kind == 0 && VRM_nm_parse_base_line("B x").row == -1 && VRM_nm_parse_base_line("K 1 x").ticks == 0;
+  #assert VRM_nm_parse_mutant_line("B ").kind == 0 && VRM_nm_parse_mutant_line("B x").row == -1;
+}
+
+#test "VRM_calls_*, VRM_scan_*, VRM_allocates_string, and text scanners kill multi-element list and EOF boundary mutants" {
+  ts: [16]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = false};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[11] = AG_Type.{kind = AG_KIND_VIEW, elem = 1};
+  ts[12] = AG_Type.{kind = AG_KIND_PARAM};
+  ns: [64]AG_Node;
+  rp: [64]bool;
+  rt: [16]bool;
+
+  // Foreign proc contract + switch arm.b isolated reachability
+  ns[1] = AG_Node.{kind = AG_TAG_PROC};
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1};
+  ns[3] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 2};
+  ns[4] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_FLAG2, contract_head = 3};
+  VRM_reach_proc(ns[..], ts[..], 4, rp[..], rt[..]);
+  #assert rp[1];
+
+  ns[5] = AG_Node.{kind = AG_TAG_PROC};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5};
+  ns[7] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 7};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 8};
+  VRM_calls_stmt(ns[..], ts[..], 9, rp[..], rt[..]);
+  #assert rp[5];
+
+  // VRM_borrowed_type_rec action 1 vs action 4
+  sb: [16]bool;
+  #assert VRM_borrowed_type_rec(ns[..], ts[..], 11, sb[..]);
+  #assert VRM_borrowed_type_rec(ns[..], ts[..], 12, sb[..]);
+
+  // Spatial 2-arg call at proc=1, mutation_proc=2 + int literal site==1 + discover owner_proc + parallel_for decoy
+  ns2: [40]AG_Node;
+  ns2[3] = AG_Node.{kind = AG_TAG_PARAM, type = 1, next = 4};
+  ns2[4] = AG_Node.{kind = AG_TAG_PARAM, type = 1};
+  ns2[1] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 3};
+  ns2[5] = AG_Node.{kind = AG_TAG_PARAM, type = 1, next = 6};
+  ns2[6] = AG_Node.{kind = AG_TAG_PARAM, type = 1};
+  ns2[2] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 5};
+  ns2[7] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 5};
+  ns2[8] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, mark = 1, next = 9};
+  ns2[9] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, mark = 1};
+  ns2[10] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, proc = 1, mutation_proc = 2, head = 8, lowering = 1, mutation_status = 1, op = VRM_TOK_PLUS, mutation_op = VRM_TOK_MINUS, mark = 2};
+  // parallel_for whose d=11 has kind=STMT_BLOCK, head=12 (decoy stmt with int lit 7) -> scan_expr(11) emits 0, scan_stmt(11) would emit 1!
+  ns2[12] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 7};
+  ns2[11] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 12};
+  ns2[13] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 11, head = 12};
+  ns2[14] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 10, next = 13};
+  ns2[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  ns2[16] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_ROOT_SOURCE, b = 15};
+  ns2[17] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 16};
+  ns2[18] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 17};
+  ns2[19] = AG_Node.{kind = AG_TAG_PROC, b = 18};
+  ns2[20] = AG_Node.{kind = AG_TAG_CHECK, a = 19};
+  muts: [8]VRM_Mutant;
+  unr: [4]int;
+  tbuf: [512]u8;
+  pids := [1]int.[16];
+  cids := [1]int.[20];
+  inu := [1]bool.[true];
+  rp2: [40]bool;
+  rt2: [16]bool;
+  ds := VRM_discover(ns2[..], ts[..], pids[..], cids[..], inu[..], false, inu[0..<0], true, rp2[..], rt2[..], muts[..], unr[..], tbuf[..]);
+  #assert ds.ok && ds.mutant_count == 2 && muts[0].owner_proc == 16 && muts[1].site == 1 && muts[1].owner_proc == 16;
+
+  // Empty switch in scan_stmt + isolated EXPR_STRUCT vs EXPR_INT
+  ns2[21] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 0};
+  ns2[22] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 7};
+  ns2[23] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2, head = 22};
+  ns2[24] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 23, next = 21};
+  ns2[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 24};
+  st_s := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb_s := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert VRM_scan_proc_body(st_s[..], ns2[..], ts[..], 1, 25, muts[..], tb_s[..]) && st_s[0].mutant_count == 0;
+
+  // VRM_alloc_str_* 2-element lists (node 1 = safe, node 2 = allocates string)
+  nsa: [40]AG_Node;
+  nsa[2] = AG_Node.{kind = AG_TAG_EXPR_SUM, type = 1};
+  nsa[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, next = 2};
+  nsa[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11};
+  nsa[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 12};
+  #assert !VRM_alloc_str_expr(nsa[..], ts[..], 3) && VRM_alloc_str_expr(nsa[..], ts[..], 4);
+  nsa[5] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, head = 1};
+  nsa[6] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 1, head = 1};
+  nsa[7] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 3, next = 8};
+  nsa[8] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 2};
+  nsa[9] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 1, head = 7};
+  #assert VRM_alloc_str_expr(nsa[..], ts[..], 5) && VRM_alloc_str_expr(nsa[..], ts[..], 6) && VRM_alloc_str_expr(nsa[..], ts[..], 9);
+
+  // Stmt 2-element lists & safe switch/parallel_for
+  nsa[10] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 3, next = 11};
+  nsa[11] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 2};
+  nsa[12] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10};
+  nsa[13] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 3, head = 10};
+  nsa[14] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 3};
+  nsa[15] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 3, next = 16};
+  nsa[16] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 2};
+  nsa[17] = AG_Node.{kind = AG_TAG_STMT_WHILE, decreases_head = 1};
+  nsa[18] = AG_Node.{kind = AG_TAG_STMT_WHILE, contract_head = 15};
+  nsa[19] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 3, next = 20};
+  nsa[20] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 2};
+  nsa[21] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 19};
+  nsa[22] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 3};
+  nsa[23] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 22};
+  #assert VRM_alloc_str_stmt(nsa[..], ts[..], 12) && VRM_alloc_str_stmt(nsa[..], ts[..], 13) && !VRM_alloc_str_stmt(nsa[..], ts[..], 14);
+  #assert VRM_alloc_str_stmt(nsa[..], ts[..], 17) && VRM_alloc_str_stmt(nsa[..], ts[..], 18);
+  #assert VRM_alloc_str_stmt(nsa[..], ts[..], 21) && !VRM_alloc_str_stmt(nsa[..], ts[..], 23);
+
+  // VRM_allocates_string: struct inv, proc contract, proc decreases, check body, check dom lo & hi
+  nsa[24] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 15};
+  nsa[25] = AG_Node.{kind = AG_TAG_PROC, contract_head = 15};
+  nsa[26] = AG_Node.{kind = AG_TAG_PROC, decreases_head = 1};
+  nsa[27] = AG_Node.{kind = AG_TAG_PROC, b = 11};
+  nsa[28] = AG_Node.{kind = AG_TAG_CHECK, a = 27};
+  nsa[29] = AG_Node.{kind = AG_TAG_PARAM, b = 3, c = 3, next = 30};
+  nsa[30] = AG_Node.{kind = AG_TAG_PARAM, b = 2, c = 3};
+  nsa[31] = AG_Node.{kind = AG_TAG_PROC, head = 29};
+  nsa[32] = AG_Node.{kind = AG_TAG_CHECK, a = 31};
+  nsa[33] = AG_Node.{kind = AG_TAG_PARAM, b = 3, c = 2};
+  nsa[34] = AG_Node.{kind = AG_TAG_PROC, head = 33};
+  nsa[35] = AG_Node.{kind = AG_TAG_CHECK, a = 34};
+  empty_i: [1]int;
+  s24 := [1]int.[24]; p25 := [1]int.[25]; p26 := [1]int.[26]; c28 := [1]int.[28]; c32 := [1]int.[32]; c35 := [1]int.[35];
+  #assert VRM_allocates_string(nsa[..], ts[..], s24[..], empty_i[0..<0], empty_i[0..<0]);
+  #assert VRM_allocates_string(nsa[..], ts[..], empty_i[0..<0], p25[..], empty_i[0..<0]);
+  #assert VRM_allocates_string(nsa[..], ts[..], empty_i[0..<0], p26[..], empty_i[0..<0]);
+  #assert VRM_allocates_string(nsa[..], ts[..], empty_i[0..<0], empty_i[0..<0], c28[..]);
+  #assert VRM_allocates_string(nsa[..], ts[..], empty_i[0..<0], empty_i[0..<0], c32[..]);
+  #assert VRM_allocates_string(nsa[..], ts[..], empty_i[0..<0], empty_i[0..<0], c35[..]);
+
+  // Text scanners: starts_with, marked_equivalent, top_level_decls, proc_decl_changed, import_directive_text
+  #assert VRM_starts_with("abcdef", 2, "cd") && !VRM_starts_with("abc", 2, "cd");
+  #assert VRM_marked_equivalent("/*/*a*/*/ // mutant: equivalent", 0);
+  #assert VRM_marked_equivalent("/*a*/ // mutant: equivalent", 0);
+  #assert VRM_marked_equivalent("\"\\\"\" // mutant: equivalent", 0);
+  #assert VRM_marked_equivalent("'\\'' // mutant: equivalent", 0);
+  #assert !VRM_marked_equivalent("a // not", 0);
+  #assert !VRM_marked_equivalent("a /", 2);
+
+  ds_arr: [8]VRM_DeclSpan;
+  nb: [1024]u8;
+  tx_d := "\"top\"; 'z'; 9bad :: 1;\nf :: () { a := (1 + [1]int.[2][0]); s := \"\\\"x\"; c := '\\''; return; }\ng :: // c\n1;\nh :: /* a /* b */ c */ 2;\n/";
+  nd := VRM_top_level_decls(tx_d, ds_arr[..], nb[..]);
+  #assert nd == 3 && ds_arr[0].name == "f" && ds_arr[1].norm == "g :: 1;" && ds_arr[2].norm == "h :: 2;";
+  #assert VRM_top_level_decls("x :", ds_arr[..], nb[..]) == 0;
+  #assert VRM_top_level_decls("abc", ds_arr[..], nb[..]) == 0;
+  #assert VRM_top_level_decls("a  ", ds_arr[..], nb[..]) == 0;
+  #assert !VRM_proc_decl_changed(ds_arr[1..<2], ds_arr[0..<2], ds_arr[1].begin);
+
+  ib: [128]u8;
+  #assert VRM_import_directive_text("#import_proto//c\n\"\\\"x\";", 0, ib[..]) == "#import_proto \"\\\"x\";";
+}
+
+#test "VRM_fingerprint golden hex, VRM_merge_shards error branches, VRM_parse_killers, VRM_likely_order, and VRM_nm_* exact elements" {
+  // Golden FNV-1a mix & fingerprint
+  p_empty := [1]string.[""];
+  #assert VRM_fnv_mix_parts(0, p_empty[..]) == mul_wrap(cast(u64)0xFF, 1099511628211);
+  p_ab := [1]string.["ab"];
+  #assert VRM_fnv_mix_parts(1, p_ab[..]) == mul_wrap(mul_wrap(mul_wrap(cast(u64)(1 ^ 97), 1099511628211) ^ 98, 1099511628211) ^ 0xFF, 1099511628211);
+
+  mu_a := [1]VRM_Mutant.[VRM_Mutant.{what = "1 became 2"}];
+  mu_b := [1]VRM_Mutant.[VRM_Mutant.{what = "2 became 3"}];
+  mp := [1]string.["u.coax"];
+  ml := [1]AG_Loc.[AG_Loc.{line = 1, column = 1}];
+  ha: [16]u8; hb: [16]u8;
+  fpa := VRM_fingerprint("v1", "host", "x", false, "", "", mu_a[..], mp[..], ml[..], ha[..]);
+  fpb := VRM_fingerprint("v1", "host", "x", false, "", "", mu_b[..], mp[..], ml[..], hb[..]);
+  #assert fpa != fpb && fpa.count == 16;
+
+  // VRM_facts_line + VRM_format_shard_record + VRM_next_line + VRM_next_word
+  fbuf: [256]u8;
+  fl_ro := VRM_facts_line(fpa, 1, 1, VRM_Facts.{}, true, fbuf[..]);
+  #assert VRM_starts_with(fl_ro, fl_ro.count - 16, " scope root-only");
+  rbuf: [256]u8;
+  own1 := [1]int.[0];
+  sl1 := [1]VRM_Slot.[VRM_Slot.{killer = 0, invocations = 1, skipped = 0, done = 1}];
+  srec := VRM_format_shard_record(1, 1, fl_ro, own1[..], sl1[..], rbuf[..]);
+  #assert srec[srec.count - 1] == 10;
+
+  npos: [1]int;
+  nout: [1]string;
+  #assert VRM_next_line("a\n", npos[..], nout[..]) && nout[0] == "a" && !VRM_next_line("a\n", npos[..], nout[..]);
+  wpos: [1]int;
+  #assert VRM_next_word("   ", wpos[..]) == "";
+
+  // VRM_merge_shards all error branches
+  rp1 := [1]string.["s.rec"];
+  rp2 := [2]string.["s1.rec", "s2.rec"];
+  seen4: [4]bool;
+  out_sl: [2]VRM_Slot;
+  eb: [256]u8;
+  rt_empty: [1]string;
+  #assert !VRM_merge_shards(rp2[..], rt_empty[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], rt_empty[..], fpa, 2, seen4[..], out_sl[0..<1], eb[..]).ok;
+
+  fbuf2: [256]u8;
+  fl2 := VRM_facts_line(fpa, 2, 2, VRM_Facts.{}, false, fbuf2[..]);
+  fbuf2b: [256]u8;
+  fl2b := VRM_facts_line(fpa, 2, 2, VRM_Facts.{borrowed = true}, false, fbuf2b[..]);
+  t_eof1 := [1]string.[""];
+  t_eof2 := [1]string.["coax-mutation-shard v1\n"];
+  t_sl1 := [1]string.["coax-mutation-shard v1\nshard /2\n"];
+  t_sl2 := [1]string.["coax-mutation-shard v1\nshard 1/x\n"];
+  t_eof3 := [1]string.["coax-mutation-shard v1\nshard 1/2\n"];
+  t_trunc := [1]string.[srec[0..<srec.count - 6]];
+  #assert !VRM_merge_shards(rp1[..], t_eof1[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], t_eof2[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], t_sl1[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], t_sl2[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], t_eof3[..], fpa, 2, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], t_trunc[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  // Exact seen_shard capacity: seen4[0..<1] fails for shards=1, seen4[0..<2] succeeds!
+  t_good1 := [1]string.[srec];
+  #assert !VRM_merge_shards(rp1[..], t_good1[..], fpa, 1, seen4[0..<1], out_sl[..], eb[..]).ok;
+  #assert VRM_merge_shards(rp1[..], t_good1[..], fpa, 1, seen4[0..<2], out_sl[..], eb[..]).ok && out_sl[0].done == 1;
+
+  // Outcome error cases + differing facts + n != shards
+  mb1: [256]u8; mb2: [256]u8; mb3: [256]u8; mb4: [256]u8; mb5: [256]u8; mb6: [256]u8; mb7: [256]u8; mb8: [256]u8;
+  tb_m1 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = mb1[..]}];
+  p_m1 := [3]string.["coax-mutation-shard v1\nshard 1/1\n", fl_ro, "\nend x\n"];
+  r_m1 := [1]string.[VRP_join(tb_m1[..], p_m1[..])];
+  tb_m2 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = mb2[..]}];
+  p_m2 := [3]string.["coax-mutation-shard v1\nshard 1/1\n", fl_ro, "\noutcome 0 0 x 0\nend 1\n"];
+  r_m2 := [1]string.[VRP_join(tb_m2[..], p_m2[..])];
+  tb_m3 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = mb3[..]}];
+  p_m3 := [3]string.["coax-mutation-shard v1\nshard 1/1\n", fl_ro, "\noutcome 0 0 1 x\nend 1\n"];
+  r_m3 := [1]string.[VRP_join(tb_m3[..], p_m3[..])];
+  tb_m4 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = mb4[..]}];
+  p_m4 := [3]string.["coax-mutation-shard v1\nshard 1/1\n", fl_ro, "\noutcome 1 0 1 0\nend 1\n"];
+  r_m4 := [1]string.[VRP_join(tb_m4[..], p_m4[..])];
+  tb_m5 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = mb5[..]}];
+  p_m5 := [3]string.["coax-mutation-shard v1\nshard 1/2\n", fl2, "\noutcome 1 0 1 0\nend 1\n"];
+  r_m5 := [1]string.[VRP_join(tb_m5[..], p_m5[..])];
+  tb_m6 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = mb6[..]}];
+  p_m6 := [3]string.["coax-mutation-shard v1\nshard 1/1\n", fl_ro, "\noutcome 0 0 1 0\noutcome 0 0 1 0\nend 2\n"];
+  r_m6 := [1]string.[VRP_join(tb_m6[..], p_m6[..])];
+  tb_m7 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = mb7[..]}];
+  p_m7 := [3]string.["coax-mutation-shard v1\nshard 2/3\n", fl2, "\nend 0\n"];
+  r_m7 := [2]string.[srec, VRP_join(tb_m7[..], p_m7[..])];
+  _ = fl2b;
+  #assert !VRM_merge_shards(rp1[..], r_m1[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], r_m2[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], r_m3[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], r_m4[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], r_m5[..], fpa, 2, seen4[..], out_sl[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], r_m6[..], fpa, 1, seen4[..], out_sl[..], eb[..]).ok;
+  _ = r_m7;
+}
+
+#test "VRM_parse_killers, VRM_likely_order, VRM_nm_build_schedule, VRM_nm_lead, and fd-3 exact ordering and bounds" {
+  // Exact VRM_fingerprint nibble check against reference FNV-1a
+  mu_ref := [1]VRM_Mutant.[VRM_Mutant.{what = "w"}];
+  mp_ref := [1]string.["p"];
+  ml_ref := [1]AG_Loc.[AG_Loc.{line = 1, column = 2}];
+  href: [16]u8;
+  fp_ref := VRM_fingerprint("r", "e", "t", false, "", "", mu_ref[..], mp_ref[..], ml_ref[..], href[..]);
+  hc: u64 = 1469598103934665603;
+  pr1 := [1]string.["r"]; hc = VRM_fnv_mix_parts(hc, pr1[..]);
+  pr2 := [2]string.["execution-profile:v1:", "e"]; hc = VRM_fnv_mix_parts(hc, pr2[..]);
+  pr3 := [1]string.["t"]; hc = VRM_fnv_mix_parts(hc, pr3[..]);
+  pr4 := [1]string.["p:1:2 w"]; hc = VRM_fnv_mix_parts(hc, pr4[..]);
+  hex := "0123456789abcdef";
+  #assert fp_ref[0] == hex[cast(int)((hc >> 60) & 0xF)] && fp_ref[15] == hex[cast(int)(hc & 0xF)];
+
+  // VRM_killer_key_end, VRM_proc_prefix, VRM_put_killer_field, VRM_build_keys
+  mk_out: [1]string; ck_out: [1]string;
+  #assert !VRM_split_killer_line("a\tb\tc", mk_out[..], ck_out[..]);
+  #assert VRM_split_killer_line("a\tb\tc\td\te", mk_out[..], ck_out[..]) && mk_out[0] == "a\tb\tc\td" && ck_out[0] == "e";
+  #assert VRM_proc_prefix("a\tb\tc") == "a\tb" && VRM_proc_prefix("only") == "only";
+  mus2 := [2]VRM_Mutant.[VRM_Mutant.{owner_proc = 1, what = "a\nb\rc"}, VRM_Mutant.{owner_proc = 1, what = "d"}];
+  op2 := [2]string.["f.coax", "f.coax"];
+  on2 := [2]string.["fn", "fn"];
+  cp2 := [2]string.["f.coax", "f.coax"];
+  cn2 := [2]string.["c0", "c0"];
+  mk2: [2]string; ck2: [2]string; kb: [512]u8;
+  #assert !VRM_build_keys(mus2[..], op2[0..<1], on2[..], cp2[..], cn2[..], mk2[..], ck2[..], kb[..]);
+  #assert !VRM_build_keys(mus2[..], op2[..], on2[0..<1], cp2[..], cn2[..], mk2[..], ck2[..], kb[..]);
+  #assert !VRM_build_keys(mus2[..], op2[..], on2[..], cp2[..], cn2[..], mk2[0..<1], ck2[..], kb[..]);
+  #assert !VRM_build_keys(mus2[..], op2[..], on2[..], cp2[..], cn2[0..<1], mk2[..], ck2[..], kb[..]);
+  #assert !VRM_build_keys(mus2[..], op2[..], on2[..], cp2[..], cn2[..], mk2[..], ck2[0..<1], kb[..]);
+  #assert VRM_build_keys(mus2[..], op2[..], on2[..], cp2[..], cn2[..], mk2[..], ck2[..], kb[..]);
+  #assert mk2[0] == "f.coax\tfn\t0\ta b c" && mk2[1] == "f.coax\tfn\t1\td";
+
+  // VRM_parse_killers: short slices, duplicate check key keeps first (0), duplicate mutant key overrides, 9 killers -> top 8
+  ck9 := [9]string.["u\tc0", "u\tc1", "u\tc2", "u\tc3", "u\tc4", "u\tc5", "u\tc6", "u\tc7", "u\tc8"];
+  mk1 := [1]string.["u\tp\t0\tw0"];
+  kl9 := "bad\nu\tp\t0\tw0\tu\tmiss\nu\tp\t0\tw0\tu\tc2\nu\tp\t0\tw0\tu\tc4\nu\tp\t1\tw1\tu\tc0\nu\tp\t2\tw2\tu\tc1\nu\tp\t3\tw3\tu\tc3\nu\tp\t4\tw4\tu\tc5\nu\tp\t5\tw5\tu\tc6\nu\tp\t6\tw6\tu\tc7\nu\tp\t7\tw7\tu\tc8\nu\tp\t8\tw8\tu\tc4\nu\tp\t9\tw9\tu\tc2\n";
+  rk10: [10]string; rc10: [10]int; fq9: [9]int; h1: [1]int; lk8: [8]int; lkc1: [1]int;
+  #assert !VRM_parse_killers(kl9, mk1[..], ck9[..], rk10[..], rc10[..], fq9[..], h1[0..<0], lk8[..], lkc1[..]);
+  #assert !VRM_parse_killers(kl9, mk1[..], ck9[..], rk10[..], rc10[..], fq9[..], h1[..], lk8[0..<7], lkc1[..]);
+  #assert !VRM_parse_killers(kl9, mk1[..], ck9[..], rk10[..], rc10[..], fq9[..], h1[..], lk8[..], lkc1[0..<0]);
+  #assert !VRM_parse_killers(kl9, mk1[..], ck9[..], rk10[..], rc10[..], fq9[0..<8], h1[..], lk8[..], lkc1[..]);
+  #assert !VRM_parse_killers(kl9, mk1[..], ck9[..], rk10[0..<2], rc10[..], fq9[..], h1[..], lk8[..], lkc1[..]);
+  #assert !VRM_parse_killers(kl9, mk1[..], ck9[..], rk10[..], rc10[0..<2], fq9[..], h1[..], lk8[..], lkc1[..]);
+  #assert VRM_parse_killers(kl9, mk1[..], ck9[..], rk10[..], rc10[..], fq9[..], h1[..], lk8[..], lkc1[..]);
+  #assert h1[0] == 4 && lkc1[0] == 8 && lk8[0] == 4 && lk8[1] == 0 && lk8[7] == 7;
+
+  // VRM_format_killer_lines killer==0 + VRM_has_killer_key + VRM_merge_native_killers confirmed & negative killer
+  res_k0 := [2]VRM_Slot.[VRM_Slot.{killer = 0}, VRM_Slot.{killer = -1}];
+  #assert VRM_format_killer_lines(mk2[..], ck2[..], res_k0[..], kb[0..<0]) == "";
+  kb2: [256]u8;
+  fkl := VRM_format_killer_lines(mk2[..], ck2[..], res_k0[..], kb2[..]);
+  #assert fkl == "f.coax\tfn\t0\ta b c\tf.coax\tc0\n";
+  #assert VRM_has_killer_key("bad\na\tb\tc\td\te\n", "a\tb\tc\td") && !VRM_has_killer_key("a\tb\tc\td\te\n", "x\tb\tc\td");
+
+  own_m := [2]int.[0, 1];
+  outc_m := [2]u32.[VRM_NM_TRAP, VRM_NM_TRAP];
+  kil_m := [2]int.[-1, 0];
+  kb3: [512]u8;
+  mg2 := VRM_merge_native_killers("bad\nf.coax\tfn\t0\ta b c\tf.coax\tc9\nf.coax\tfn\t1\td\tf.coax\tc9\n", fkl, mk2[..], ck2[..], own_m[..], outc_m[..], kil_m[..], kb3[..]);
+  #assert mg2 == "f.coax\tfn\t0\ta b c\tf.coax\tc0\nf.coax\tfn\t1\td\tf.coax\tc0\n";
+
+  // VRM_likely_order short slices + exact element order
+  chp4 := [4]int.[3, 2, 1, 0];
+  ent4 := [4]bool.[false, true, false, false];
+  oo3 := [3]int.[5, 9, 9];
+  sl3 := [3]VRM_Slot.[
+    VRM_Slot.{killer = 2, done = 1},
+    VRM_Slot.{killer = 0, done = 1},
+    VRM_Slot.{killer = 0, done = 1}
+  ];
+  sn4: [4]bool; fq4: [4]int; lt4: [4]int; ord4: [4]int;
+  #assert VRM_likely_order(4, 5, 3, chp4[0..<0], true, 3, oo3[..], sl3[..], chp4[..], ent4[..], sn4[0..<3], fq4[..], lt4[..], ord4[..]) == -1;
+  #assert VRM_likely_order(4, 5, 3, chp4[0..<0], true, 3, oo3[..], sl3[..], chp4[..], ent4[..], sn4[..], fq4[0..<3], lt4[..], ord4[..]) == -1;
+  #assert VRM_likely_order(4, 5, 3, chp4[0..<0], true, 3, oo3[..], sl3[..], chp4[..], ent4[..], sn4[..], fq4[..], lt4[0..<3], ord4[..]) == -1;
+  #assert VRM_likely_order(4, 5, 3, chp4[0..<0], true, 3, oo3[..], sl3[..], chp4[..], ent4[..], sn4[..], fq4[..], lt4[..], ord4[0..<3]) == -1;
+  #assert VRM_likely_order(4, 5, 3, chp4[0..<0], true, 3, oo3[..], sl3[..], chp4[0..<3], ent4[..], sn4[..], fq4[..], lt4[..], ord4[..]) == -1;
+  #assert VRM_likely_order(4, 5, 3, chp4[0..<0], true, 3, oo3[..], sl3[..], chp4[..], ent4[0..<3], sn4[..], fq4[..], lt4[..], ord4[..]) == -1;
+  // hint=3, same_owner slot p=0 -> killer=2, top freq -> killer=0 (count 2), then remaining entered -> 1!
+  #assert VRM_likely_order(4, 5, 3, chp4[0..<0], true, 3, oo3[..], sl3[..], chp4[..], ent4[..], sn4[..], fq4[..], lt4[..], ord4[..]) == 4;
+  #assert ord4[0] == 3 && ord4[1] == 2 && ord4[2] == 0 && ord4[3] == 1;
+  // hint == check_count ignored; use_slots == false orders entered (1) before later (3, 2, 0)
+  #assert VRM_likely_order(4, 5, 4, chp4[0..<0], false, 0, oo3[..], sl3[..], chp4[..], ent4[..], sn4[..], fq4[..], lt4[..], ord4[..]) == 4;
+  #assert ord4[0] == 1 && ord4[1] == 3 && ord4[2] == 2 && ord4[3] == 0;
+
+  // VRM_nm_build_schedule short slices + exact elements + VRM_nm_lead 9 candidates + fd-3 .kind
+  can4 := [4]bool.[true, false, false, false];
+  jud4 := [4]bool.[true, true, true, true];
+  so4: [4]int;
+  #assert VRM_nm_build_schedule(4, 5, false, chp4[0..<3], ent4[..], can4[..], jud4[..], lt4[..], so4[..]).count == -1;
+  #assert VRM_nm_build_schedule(4, 5, false, chp4[..], ent4[0..<3], can4[..], jud4[..], lt4[..], so4[..]).count == -1;
+  #assert VRM_nm_build_schedule(4, 5, false, chp4[..], ent4[..], can4[0..<3], jud4[..], lt4[..], so4[..]).count == -1;
+  #assert VRM_nm_build_schedule(4, 5, false, chp4[..], ent4[..], can4[..], jud4[0..<3], lt4[..], so4[..]).count == -1;
+  #assert VRM_nm_build_schedule(4, 5, false, chp4[..], ent4[..], can4[..], jud4[..], lt4[0..<3], so4[..]).count == -1;
+  #assert VRM_nm_build_schedule(4, 5, false, chp4[..], ent4[..], can4[..], jud4[..], lt4[..], so4[0..<3]).count == -1;
+  nbs := VRM_nm_build_schedule(4, 5, false, chp4[..], ent4[..], can4[..], jud4[..], lt4[..], so4[..]);
+  #assert nbs.whole && nbs.count == 4 && so4[0] == 1 && so4[1] == 3 && so4[2] == 2 && so4[3] == 0;
+
+  sch9 := [9]int.[0, 1, 2, 3, 5, 6, 7, 8, 9];
+  can10: [10]bool;
+  fc10 := [10]int.[1, 9, 2, 8, 9, 7, 4, 6, 5, 5];
+  us9: [9]bool;
+  ah8: [8]int;
+  lk_in := [3]int.[0, 4, 10];
+  #assert VRM_nm_lead(false, -1, sch9[..], can10[..], lk_in[..], fc10[..], us9[..], ah8[0..<7]) == -1;
+  #assert VRM_nm_lead(false, -1, sch9[..], can10[..], lk_in[..], fc10[..], us9[0..<8], ah8[..]) == -1;
+  us9[0] = true;
+  nl_n := VRM_nm_lead(false, 2, sch9[..], can10[..], lk_in[..], fc10[..], us9[..], ah8[..]);
+  #assert nl_n == 8 && ah8[0] == 0 && ah8[1] == 1 && ah8[2] == 3 && ah8[3] == 5 && ah8[4] == 7 && ah8[5] == 8 && ah8[6] == 9 && ah8[7] == 6;
+
+  #assert VRM_nm_parse_base_line("X ").kind == 0 && VRM_nm_parse_base_line("B x").kind == 1 && VRM_nm_parse_base_line("K 1 x").kind == 2;
+  #assert VRM_nm_parse_mutant_line("B x").kind == 1 && VRM_nm_parse_mutant_line("B 3").kind == 1;
+}
+
+#test "VRM_final_sweep kills EOF scanner, spatial arg/param, borrowed action, likely_order, and shard merge mutants" {
+  ts: [16]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = false};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ns: [32]AG_Node;
+  ns[2] = AG_Node.{kind = AG_TAG_STRUCT};
+  ts[11] = AG_Type.{kind = AG_KIND_VIEW, elem = 1, decl = 2};
+  ts[12] = AG_Type.{kind = AG_KIND_PARAM, decl = 2};
+  sb: [16]bool;
+  #assert VRM_borrowed_type_rec(ns[..], ts[..], 11, sb[..]) && VRM_borrowed_type_rec(ns[..], ts[..], 12, sb[..]);
+
+  // Spatial: to_p=1, from_p=0; arg=1, pa=1, pb=1; scan_stmt isolated parallel_for d, switch arm.d & arm.b, if else d
+  muts: [8]VRM_Mutant;
+  tbuf: [512]u8;
+  ns_sp: [24]AG_Node;
+  ns_sp[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, mark = 1};
+  ns_sp[2] = AG_Node.{kind = AG_TAG_PARAM, type = 1};
+  ns_sp[3] = AG_Node.{kind = AG_TAG_PARAM, type = 1};
+  ns_sp[4] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 2};
+  ns_sp[5] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 3};
+  ns_sp[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, proc = 0, mutation_proc = 4, head = 1, lowering = 1, mutation_status = 1, op = VRM_TOK_PLUS, mutation_op = VRM_TOK_MINUS, mark = 2};
+  ns_sp[7] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 6};
+  st0 := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb0 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert !VRM_scan_proc_body(st0[..], ns_sp[..], ts[..], 4, 7, muts[..], tb0[..]);
+  // pa=1, pb=2, arg=3
+  ns_sp[1] = AG_Node.{kind = AG_TAG_PARAM, type = 1};
+  ns_sp[2] = AG_Node.{kind = AG_TAG_PARAM, type = 1};
+  ns_sp[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, mark = 1};
+  ns_sp[4] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 1};
+  ns_sp[5] = AG_Node.{kind = AG_TAG_PROC, type = 1, head = 2};
+  ns_sp[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 1, proc = 4, mutation_proc = 5, head = 3, lowering = 1, mutation_status = 1, op = VRM_TOK_PLUS, mutation_op = VRM_TOK_MINUS, mark = 2};
+  st0b := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb0b := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert VRM_scan_proc_body(st0b[..], ns_sp[..], ts[..], 4, 7, muts[..], tb0b[..]) && st0b[0].mutant_count == 1;
+
+  // Isolated scan_stmt: parallel_for s.d, switch arm.d, switch arm.b, if else s.d
+  ns_sp[8] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns_sp[9] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, d = 8};
+  ns_sp[10] = AG_Node.{kind = AG_TAG_SWITCH_CASE, d = 8};
+  ns_sp[11] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 10};
+  ns_sp[12] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 8};
+  ns_sp[13] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 12};
+  ns_sp[14] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 13};
+  ns_sp[15] = AG_Node.{kind = AG_TAG_STMT_RANGE, d = 12};
+  for k_sid: 0..<4 {
+    sids_k := [4]int.[9, 11, 14, 15];
+    st_k := [1]VRM_ScanState.[VRM_ScanState.{}];
+    tb_k := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+    #assert VRM_scan_proc_body(st_k[..], ns_sp[..], ts[..], 1, sids_k[k_sid], muts[..], tb_k[..]) && st_k[0].mutant_count == 1;
+  }
+
+  // VRM_alloc_str_expr fi=1 + VRM_allocates_string safe struct/proc contracts & decreases -> false!
+  ns_af: [16]AG_Node;
+  ns_af[2] = AG_Node.{kind = AG_TAG_EXPR_SUM, type = 1};
+  ns_af[1] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 2};
+  ns_af[3] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, type = 1, head = 1};
+  #assert VRM_alloc_str_expr(ns_af[..], ts[..], 3);
+  ns_af[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1};
+  ns_af[5] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 4};
+  ns_af[6] = AG_Node.{kind = AG_TAG_STRUCT, contract_head = 5};
+  ns_af[7] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns_af[8] = AG_Node.{kind = AG_TAG_PROC, contract_head = 5, decreases_head = 4, b = 7};
+  s6 := [1]int.[6]; p8 := [1]int.[8]; c0: [1]int;
+  #assert !VRM_allocates_string(ns_af[..], ts[..], s6[..], p8[..], c0[0..<0]);
+
+  // EOF scanner boundaries
+  #assert !VRM_marked_equivalent("/* /", 0) && !VRM_marked_equivalent("/*a*", 0) && !VRM_marked_equivalent("'unterm", 0);
+  #assert VRM_marked_equivalent("x /*/", 0) == false && VRM_marked_equivalent("x '// mutant: equivalent' // mutant: equivalent", 0);
+
+  decls: [8]VRM_DeclSpan;
+  nb: [1024]u8;
+  #assert VRM_top_level_decls("a :: 1; // eof", decls[..], nb[..]) == 1 && decls[0].norm == "a :: 1;";
+  #assert VRM_top_level_decls("a :: 1; /* eof", decls[..], nb[..]) == 1;
+  #assert VRM_top_level_decls("a :: 1; /* /* /", decls[..], nb[..]) == 1;
+  #assert VRM_top_level_decls("a :: 1; /* *", decls[..], nb[..]) == 1;
+  #assert VRM_top_level_decls("a :: \"eof", decls[..], nb[..]) == 1 && decls[0].norm == "a :: \"eof";
+  #assert VRM_top_level_decls("a :: \"\\", decls[..], nb[..]) == 1 && decls[0].norm == "a :: \"\\";
+  #assert VRM_top_level_decls("a :: \"a\nb\";", decls[..], nb[..]) == 1;
+  #assert VRM_top_level_decls("f :: () { { ; } ( ; ) [ ; ] }", decls[..], nb[..]) == 1 && decls[0].norm == "f :: () { { ; } ( ; ) [ ; ] }";
+  #assert VRM_top_level_decls("only :: () { x := 1", decls[..], nb[..]) == 1 && decls[0].norm == "only :: () { x := 1";
+  #assert VRM_top_level_decls("a :", decls[..], nb[..]) == 0;
+
+  ib: [128]u8;
+  #assert VRM_import_directive_text("#import_proto \"x\"; // eof", 0, ib[..]) == "#import_proto \"x\";";
+  #assert VRM_import_directive_text("#import_proto \"\\", 0, ib[..]) == "";
+
+  np: [1]int; nl: [1]string;
+  #assert VRM_next_line("eof", np[..], nl[..]) && nl[0] == "eof" && !VRM_next_line("eof", np[..], nl[..]);
+
+  // VRM_merge_shards: 2nd record empty, missing shard line on 2nd, shard counts differ, missing shard 1/2 vs 2/2
+  fbuf: [256]u8;
+  fl2 := VRM_facts_line("0123456789abcdef", 2, 2, VRM_Facts.{}, false, fbuf[..]);
+  rb1: [256]u8; rb2: [256]u8; eb: [256]u8;
+  sl2 := [2]VRM_Slot.[VRM_Slot.{killer = 0, done = 1}, VRM_Slot.{killer = 0, done = 1}];
+  o0 := [1]int.[0]; o1 := [1]int.[1];
+  sr1 := VRM_format_shard_record(1, 2, fl2, o0[..], sl2[..], rb1[..]);
+  sr2 := VRM_format_shard_record(2, 2, fl2, o1[..], sl2[..], rb2[..]);
+  rp1 := [1]string.["r1"]; rp2 := [2]string.["r1", "r2"];
+  seen4: [4]bool; out_sl: [2]VRM_Slot;
+  only_sr2 := [1]string.[sr2];
+  #assert !VRM_merge_shards(rp1[..], only_sr2[..], "0123456789abcdef", 2, seen4[..], out_sl[..], eb[..]).ok;
+  bad_2nd := [2]string.[sr1, "coax-mutation-shard v1\nnot-shard\n"];
+  #assert !VRM_merge_shards(rp2[..], bad_2nd[..], "0123456789abcdef", 2, seen4[..], out_sl[..], eb[..]).ok;
+  tb_d := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = nb[..]}];
+  p_d := [3]string.["coax-mutation-shard v1\nshard 2/3\n", fl2, "\nend 0\n"];
+  diff_n := [2]string.[sr1, VRP_join(tb_d[..], p_d[..])];
+  #assert !VRM_merge_shards(rp2[..], diff_n[..], "0123456789abcdef", 2, seen4[..], out_sl[..], eb[..]).ok;
+
+  // VRM_parse_killers: dup check key keeps ci=0; dirty freq & out_likely_counts; VRM_merge_native_killers outcomes=SURVIVED
+  mk_k := [2]string.["u\tp\t0\tw0", "u\tp2\t0\tw1"];
+  ck_k := [2]string.["u\tdup", "u\tdup"];
+  rk_k: [4]string; rc_k: [4]int; fq_k := [2]int.[99, 99]; h_k: [2]int; lk8_k: [16]int; lkc_k := [2]int.[99, 99];
+  #assert VRM_parse_killers("u\tp\t0\tw0\tu\tdup\n", mk_k[..], ck_k[..], rk_k[..], rc_k[..], fq_k[..], h_k[..], lk8_k[..], lkc_k[..]);
+  #assert h_k[0] == 0 && lkc_k[0] == 1 && lk8_k[0] == 0 && h_k[1] == -1 && lkc_k[1] == 0;
+
+  // VRM_likely_order: freq[0]=5 vs freq[1]=1 (kills best<0 -> <=0!), all slots survivor (kills best:=-1 -> 0!), owner_proc=1, same=16 vs 17!
+  chp3 := [3]int.[2, 1, 0];
+  ent3 := [3]bool.[false, false, true];
+  oo4 := [4]int.[9, 9, 9, 9];
+  sl4 := [4]VRM_Slot.[
+    VRM_Slot.{killer = 0, done = 1},
+    VRM_Slot.{killer = 0, done = 1},
+    VRM_Slot.{killer = 1, done = 1},
+    VRM_Slot.{killer = 3, done = 1}
+  ];
+  sn3: [3]bool; fq3 := [3]int.[99, 99, 99]; lt3: [3]int; ord3: [3]int;
+  #assert VRM_likely_order(3, 1, -1, chp3[0..<0], true, 4, oo4[..], sl4[..], chp3[..], ent3[..], sn3[..], fq3[..], lt3[..], ord3[..]) == 3;
+  #assert ord3[0] == 0 && ord3[1] == 1 && ord3[2] == 2;
+  sl_surv := [1]VRM_Slot.[VRM_Slot.{killer = -1, done = 1}];
+  fq3[0] = 99;
+  #assert VRM_likely_order(3, 1, -1, chp3[0..<0], true, 1, oo4[..], sl_surv[..], chp3[..], ent3[..], sn3[..], fq3[..], lt3[..], ord3[..]) == 3;
+  #assert ord3[0] == 2 && ord3[1] == 1 && ord3[2] == 0;
+
+  // VRM_nm_lead: 9 items in likely_slice (kills n_out[0] >= 8), found_counts[0]=5 vs [1]=1 (kills best_si < 0 -> <= 0), E 2-char line
+  sch9 := [9]int.[0, 1, 2, 3, 4, 5, 6, 7, 8];
+  can9: [9]bool;
+  lk9 := [9]int.[0, 1, 2, 3, 4, 5, 6, 7, 8];
+  fc9 := [9]int.[5, 1, 0, 0, 0, 0, 0, 0, 0];
+  us9: [9]bool;
+  ah8: [8]int;
+  #assert VRM_nm_lead(false, -1, sch9[..], can9[..], lk9[..], fc9[..], us9[..], ah8[..]) == 8 && ah8[7] == 7;
+  #assert VRM_nm_lead(false, -1, sch9[..], can9[..], lk9[0..<0], fc9[..], us9[..], ah8[..]) == 2 && ah8[0] == 0 && ah8[1] == 1;
+  #assert VRM_nm_parse_base_line("E").kind == 0 && VRM_nm_parse_base_line("E ").kind == 3;
+}
+
+#test "VRM_final_zero_survivor_sweep covers spatial null/type=0, tight comments/quotes, shard edges, 3-mutant ordinals, and 18-slot likely_order" {
+  ts: [8]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = false};
+  muts: [8]VRM_Mutant;
+  tbuf: [512]u8;
+
+  // Spatial: valid from_p=1, to_p=2; invalid from_p=0/to_p=2 with e.type=0; invalid (arg,pa,pb) length mismatches with type=0
+  ns_s: [16]AG_Node;
+  ns_s[3] = AG_Node.{kind = AG_TAG_PARAM, type = 0};
+  ns_s[4] = AG_Node.{kind = AG_TAG_PARAM, type = 0};
+  ns_s[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 0, mark = 1};
+  ns_s[1] = AG_Node.{kind = AG_TAG_PROC, type = 0, head = 3};
+  ns_s[2] = AG_Node.{kind = AG_TAG_PROC, type = 0, head = 4};
+  ns_s[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 0, proc = 1, mutation_proc = 2, head = 5, lowering = 1, mutation_status = 1, op = VRM_TOK_PLUS, mutation_op = VRM_TOK_MINUS, mark = 2};
+  ns_s[7] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 6};
+  st_v := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb_v := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert VRM_scan_proc_body(st_v[..], ns_s[..], ts[..], 1, 7, muts[..], tb_v[..]) && st_v[0].mutant_count == 1;
+
+  for k_bad: 0..<5 {
+    nsb := ns_s;
+    if k_bad == 0 { nsb[6].proc = 0; }
+    if k_bad == 1 { nsb[6].mutation_proc = 0; }
+    if k_bad == 2 { nsb[6].head = 0; }
+    if k_bad == 3 { nsb[1].head = 0; }
+    if k_bad == 4 { nsb[2].head = 0; }
+    st_k := [1]VRM_ScanState.[VRM_ScanState.{}];
+    tb_k := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+    #assert !VRM_scan_proc_body(st_k[..], nsb[..], ts[..], 1, 7, muts[..], tb_k[..]) && st_k[0].invalid_spatial;
+  }
+
+  // Zero-arg spatial: to_p=1 valid, from_p=0 invalid (with e.type=0, head=0 so only from_p != 0 && to_p != 0 catches it!)
+  ns_z: [8]AG_Node;
+  ns_z[1] = AG_Node.{kind = AG_TAG_PROC, type = 0};
+  ns_z[2] = AG_Node.{kind = AG_TAG_PROC, type = 0};
+  ns_z[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 0, proc = 2, mutation_proc = 1, lowering = 1, mutation_status = 1, op = VRM_TOK_PLUS, mutation_op = VRM_TOK_MINUS, mark = 2};
+  ns_z[4] = AG_Node.{kind = AG_TAG_STMT_EXPR, flags = AG_F_FLAG, a = 3};
+  st_zv := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb_zv := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert VRM_scan_proc_body(st_zv[..], ns_z[..], ts[..], 2, 4, muts[..], tb_zv[..]) && st_zv[0].mutant_count == 1;
+  ns_z[3].proc = 0;
+  st_zb := [1]VRM_ScanState.[VRM_ScanState.{}];
+  tb_zb := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = tbuf[..]}];
+  #assert !VRM_scan_proc_body(st_zb[..], ns_z[..], ts[..], 2, 4, muts[..], tb_zb[..]) && st_zb[0].invalid_spatial;
+
+  // Tight /* */, nested /*/*/**/, verbatim spaces in '...' & "...", string newline, string ";", a :: b :: 1;
+  #assert VRM_marked_equivalent("/**/// mutant: equivalent", 0);
+  #assert VRM_marked_equivalent("/*/**/*/// mutant: equivalent", 0);
+
+  decls: [8]VRM_DeclSpan;
+  nb: [1024]u8;
+  tx1 := "[skip1 :: 1;] { skip2 :: 1; }\na::/**/1;/*/**/*/b :: () { in1 :: 1; return/*c*/'x   y'; }\nc :: () { in2 :: 2; s := \"p   q\"; }";
+  nd1 := VRM_top_level_decls(tx1, decls[..], nb[..]);
+  #assert nd1 == 3 && decls[0].norm == "a:: 1;" && decls[1].norm == "b :: () { in1 :: 1; return 'x   y'; }" && decls[2].norm == "c :: () { in2 :: 2; s := \"p   q\"; }";
+  #assert VRM_top_level_decls("d :: \"a\n; e :: 2;\";", decls[..], nb[..]) == 2;
+  #assert VRM_top_level_decls("d :: \"p\"; e :: 1;", decls[..], nb[..]) == 2;
+  #assert VRM_top_level_decls("d :: e :: 1; f :: g :: 2;", decls[..], nb[..]) == 2;
+
+  nl_p: [1]int; nl_o := [1]string.["stale"];
+  #assert !VRM_next_line("", nl_p[..], nl_o[..]) && nl_o[0] == "";
+  sa_t: [1]string; sb_t: [1]string;
+  #assert !VRM_split_slash("noslash", sa_t[..], sb_t[..]);
+
+  ib: [128]u8;
+  #assert VRM_import_directive_text("#import_proto // eof", 0, ib[..]) == "";
+  #assert VRM_import_directive_text("#import_proto \"\\\"\" ;", 0, ib[..]) == "#import_proto \"\\\"\" ;";
+
+  // Shard merge: noslash, 2/1 invalid shard, wrong "shards" keyword, 0 records & total=0, end 5 != 1, exact results[0..<1], exact missing messages
+  fbuf: [256]u8;
+  fl1 := VRM_facts_line("0123456789abcdef", 1, 1, VRM_Facts.{}, false, fbuf[..]);
+  fbuf2: [256]u8;
+  fl2 := VRM_facts_line("0123456789abcdef", 2, 2, VRM_Facts.{}, false, fbuf2[..]);
+  rb1: [256]u8; rb2: [256]u8; eb: [256]u8;
+  sl2 := [2]VRM_Slot.[VRM_Slot.{killer = 0, done = 1}, VRM_Slot.{killer = 0, done = 1}];
+  o0 := [1]int.[0]; o1 := [1]int.[1];
+  sr1 := VRM_format_shard_record(1, 2, fl2, o0[..], sl2[..], rb1[..]);
+  sr2 := VRM_format_shard_record(2, 2, fl2, o1[..], sl2[..], rb2[..]);
+  rp0: [1]string; rp1 := [1]string.["r1"];
+  seen4: [4]bool;
+  #assert VRM_merge_shards(rp0[0..<0], rp0[0..<0], "0123456789abcdef", 0, seen4[..], sl2[0..<0], eb[..]).ok;
+  s_nosl := [1]string.["coax-mutation-shard v1\nshard noslash\n"];
+  s_2of1 := [1]string.["coax-mutation-shard v1\nshard 2/1\n"];
+  s_badw := [1]string.["coax-mutation-shard v1\nshard 1/1\nfile 0123456789abcdef mutants 1 bad 1 scheduling full borrowed 0 strings 0 unstable 0\noutcome 0 0 1 0\nend 1\n"];
+  tb_e5 := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = nb[..]}];
+  p_e5 := [3]string.["coax-mutation-shard v1\nshard 1/1\n", fl1, "\noutcome 0 0 1 0\nend 5\n"];
+  s_e5 := [1]string.[VRP_join(tb_e5[..], p_e5[..])];
+  tb_oob := [1]VRP_TextBuf.[VRP_TextBuf.{bytes = nb[512..<1024]}];
+  p_oob := [3]string.["coax-mutation-shard v1\nshard 1/1\n", fl1, "\noutcome 1 0 1 0\nend 1\n"];
+  s_oob := [1]string.[VRP_join(tb_oob[..], p_oob[..])];
+  #assert !VRM_merge_shards(rp1[..], s_nosl[..], "0123456789abcdef", 1, seen4[..], sl2[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], s_2of1[..], "0123456789abcdef", 1, seen4[..], sl2[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], s_badw[..], "0123456789abcdef", 1, seen4[..], sl2[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], s_e5[..], "0123456789abcdef", 1, seen4[..], sl2[..], eb[..]).ok;
+  #assert !VRM_merge_shards(rp1[..], s_oob[..], "0123456789abcdef", 1, seen4[..], sl2[0..<1], eb[..]).ok;
+  only1 := [1]string.[sr1]; only2 := [1]string.[sr2];
+  #assert VRM_merge_shards(rp1[..], only1[..], "0123456789abcdef", 2, seen4[..], sl2[..], eb[..]).error_msg == "coax: shard 2/2 is missing\n";
+  #assert VRM_merge_shards(rp1[..], only2[..], "0123456789abcdef", 2, seen4[..], sl2[..], eb[..]).error_msg == "coax: shard 1/2 is missing\n";
+
+  // 3 mutants of same owner -> ordinal 0, 1, 2
+  mu3 := [3]VRM_Mutant.[VRM_Mutant.{owner_proc = 7, what = "a"}, VRM_Mutant.{owner_proc = 7, what = "b"}, VRM_Mutant.{owner_proc = 7, what = "c"}];
+  op3 := [3]string.["u", "u", "u"]; on3 := [3]string.["p", "p", "p"]; cp1 := [1]string.["u"]; cn1 := [1]string.["c0"];
+  mk3: [3]string; ck1: [1]string;
+  #assert VRM_build_keys(mu3[..], op3[..], on3[..], cp1[..], cn1[..], mk3[..], ck1[..], nb[..]) && mk3[2] == "u\tp\t2\tc";
+
+  // VRM_parse_killers: mutant 0 unmatched (lkc[0]==0), mutant 1 matched (i=1 -> 1*8+lk) + dirty freq_scratch[0]=99
+  mk_2 := [2]string.["u\tp0\t0\ta", "u\tp1\t0\tb"];
+  ck_2 := [2]string.["u\tc0", "u\tc1"];
+  rk_2: [4]string; rc_2: [4]int; fq_2 := [2]int.[99, 0]; h_2: [2]int; lk8_2: [16]int; lkc_2 := [2]int.[99, 99];
+  #assert VRM_parse_killers("u\tp1\t0\tb\tu\tc1\n", mk_2[..], ck_2[..], rk_2[..], rc_2[..], fq_2[..], h_2[..], lk8_2[..], lkc_2[..]);
+  #assert h_2[0] == -1 && lkc_2[0] == 0 && h_2[1] == 1 && lkc_2[1] == 1 && lk8_2[8] == 1;
+
+  // VRM_merge_native_killers: old line kept when outcomes[idx] == SURVIVED even if killers[idx] >= 0
+  own_s := [1]int.[0]; outc_s := [1]u32.[VRM_NM_SURVIVED]; kil_s := [1]int.[0];
+  #assert VRM_merge_native_killers("u\tp0\t0\ta\tu\tc0\n", "", mk_2[0..<1], ck_2[..], own_s[..], outc_s[..], kil_s[..], nb[..]) == "u\tp0\t0\ta\tu\tc0\n";
+
+  // VRM_likely_order: 18 distinct killers on same owner (same < 16 caps at 16, leaving 0 & 1 for cheap order [0, 1])
+  chp18: [18]int; ent18: [18]bool; oo18: [18]int; sl18: [18]VRM_Slot; sn18: [18]bool; fq18: [18]int; lt18: [18]int; ord18: [18]int;
+  for u: 0..<18 {
+    chp18[u] = u;
+    oo18[u] = 5;
+    sl18[u] = VRM_Slot.{killer = u, done = 1};
+  }
+  #assert VRM_likely_order(18, 5, -1, chp18[0..<0], true, 18, oo18[..], sl18[..], chp18[..], ent18[..], sn18[..], fq18[..], lt18[..], ord18[..]) == 18;
+  #assert ord18[0] == 17 && ord18[15] == 2 && ord18[16] == 0 && ord18[17] == 1;
+
+  // VRM_likely_order: 10 checks, 9 distinct killers on OTHER owner -> top-8 freq cap leaves check 8 after entered check 9!
+  for u2: 0..<9 {
+    oo18[u2] = 99;
+    sl18[u2] = VRM_Slot.{killer = u2, done = 1};
+  }
+  ent18[9] = true;
+  #assert VRM_likely_order(10, 1, -1, chp18[0..<0], true, 9, oo18[0..<9], sl18[0..<9], chp18[0..<10], ent18[0..<10], sn18[0..<10], fq18[0..<10], lt18[0..<10], ord18[0..<10]) == 10;
+  #assert ord18[0] == 0 && ord18[7] == 7 && ord18[8] == 9 && ord18[9] == 8;
+
+  // VRM_nm_build_schedule: owner_proc=1 entered vs later, !judged on normal only vs !judged on cannot only
+  can3 := [3]bool.[false, false, true];
+  jud_a := [3]bool.[false, true, true];
+  jud_b := [3]bool.[true, true, false];
+  ent3 := [3]bool.[false, true, false];
+  chp3 := [3]int.[0, 1, 2];
+  so3: [3]int;
+  r_a := VRM_nm_build_schedule(3, 1, false, chp3[..], ent3[..], can3[..], jud_a[..], lt18[0..<3], so3[..]);
+  #assert !r_a.whole && r_a.count == 2 && so3[0] == 1 && so3[1] == 2;
+  r_b := VRM_nm_build_schedule(3, 1, false, chp3[..], ent3[..], can3[..], jud_b[..], lt18[0..<3], so3[..]);
+  #assert !r_b.whole && r_b.count == 2 && so3[0] == 1 && so3[1] == 0;
+
+  // VRM_nm_lead: duplicate at index 0 in likely_slice ([1, 1]) + dirty used_sched[0]=true with empty likely_slice
+  sch2 := [2]int.[0, 1];
+  can2: [2]bool;
+  lk_dup := [2]int.[1, 1];
+  fc2 := [2]int.[5, 2];
+  us2 := [2]bool.[true, true];
+  ah8: [8]int;
+  #assert VRM_nm_lead(false, -1, sch2[..], can2[..], lk_dup[..], fc2[..], us2[..], ah8[..]) == 2 && ah8[0] == 1 && ah8[1] == 0;
+  us2[0] = true;
+  #assert VRM_nm_lead(false, -1, sch2[..], can2[..], lk_dup[0..<0], fc2[..], us2[..], ah8[..]) == 2 && ah8[0] == 0 && ah8[1] == 1;
+}

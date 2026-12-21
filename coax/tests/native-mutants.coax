@@ -328,7 +328,11 @@ tool_main :: () -> int #export_c #effects(all) {
   given := args_count(a[..]) - 1;
   if given > 10 { given = 10; }
   if given > 0 { for i: 0..<given { bad += unit(compiler, dir, names[i], args_at(a[..], i + 1), true, s[..]); } }
-  else { for i: 0..<REAL.count { bad += unit(compiler, dir, names[i], REAL[i], true, s[..]); } }
+  else {
+    real_ran := 0;
+    for i: 0..<REAL.count { if fs_kind(REAL[i]) == FS_FILE { real_ran += 1; bad += unit(compiler, dir, names[i], REAL[i], true, s[..]); } }
+    bad += check(real_ran > 0, "at least one real #authority unit in this checkout ran");
+  }
 
   // A check within budget as native code and over it in the evaluator (#13602): the baseline
   // passes, and its mutants, one that loops forever among them, die within ten times its steps.
@@ -367,7 +371,7 @@ tool_main :: () -> int #export_c #effects(all) {
   bad += check(has(t0, "mutation-outcome 3 2") && has(t0, "mutation-chunks 10 mutants in 32 chunks,"),
                "the mutant two checks kill keeps the earlier one as its killer when the later one, the heaviest, runs first");
   if given > 0 { for i: 0..<given { bad += same_for_every_jobs(compiler, dir, names[i], args_at(a[..], i + 1)); } }
-  else { for i: 0..<REAL.count { bad += same_for_every_jobs(compiler, dir, names[i], REAL[i]); } }
+  else { for i: 0..<REAL.count { if fs_kind(REAL[i]) == FS_FILE { bad += same_for_every_jobs(compiler, dir, names[i], REAL[i]); } } }
 
   // An interrupted --native --killers run starts again from the native kills.
   r = run(compiler, dir, "resume tests/native-mutants/resume.coax --library", out[..]);
