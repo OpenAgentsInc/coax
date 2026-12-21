@@ -227,6 +227,7 @@ Current compiler: **coax0 0.53.0**. Status inventory schema: **1**.
 | `E0614` | reexport in an export list | An export list names only its module's own declarations; alias.Name is a reexport, which is not supported. |
 | `E0615` | export outside a logical module | #export belongs to a unit under a logical module. Claim one with #module, or load the file from a unit that does. |
 | `E0616` | emitted code calls a check unit | A unit reached only through #load "FILE.coax" #test; is a check unit: its procedures are checked and counted for coverage and never emitted, and neither is a procedure that calls one. main and an #export_c procedure are always emitted, so they may not reach one. Load the file without #test, or move the procedure. |
+| `E0617` | package #foreign declaration is not permitted by coax.toml | Non-@coax packages loaded via #load "@pkg/..." cannot declare #foreign C procedures unless coax.toml grants allow_foreign = true under [packages.pkg] (or inline in [packages]). When foreign_symbols = ["sym", ...] is configured, only those exact C symbol names may be declared #foreign in @pkg. |
 
 ## E07xx: device code
 

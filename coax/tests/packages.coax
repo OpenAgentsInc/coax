@@ -203,6 +203,170 @@ tool_main :: () -> int #export_c #effects(all) {
   t = cast(string) out[0..<r.out_n];
   bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0601]"), "malformed coax.toml [packages] entry emits E0601", t);
 
+  // 10. Per-package #foreign & foreign_symbols allowlists (R8/R11, #35)
+  if !pkg_mkdir(root, "pkg_ffi") || !pkg_mkdir(root, "pkg_coax_mock") ||
+     !pkg_mkdir(root, "pkg_mid_clean") || !pkg_mkdir(root, "ffi_app") {
+    tool_errln("packages: ffi mkdir failed");
+    return 2;
+  }
+  _ = pkg_write(root, "pkg_ffi/only_up.coax",
+                "toupper :: (c: s32) -> s32 #foreign #effects(foreign);\nffi_up :: (c: s32) -> s32 #effects(foreign) { return toupper(c); }\n");
+  _ = pkg_write(root, "pkg_ffi/both.coax",
+                "toupper :: (c: s32) -> s32 #foreign #effects(foreign);\ntolower :: (c: s32) -> s32 #foreign #effects(foreign);\n");
+  _ = pkg_write(root, "pkg_ffi/inner_foreign.coax",
+                "toupper :: (c: s32) -> s32 #foreign #effects(foreign);\n");
+  _ = pkg_write(root, "pkg_ffi/outer_rel.coax",
+                "#load \"inner_foreign.coax\";\nouter_up :: (c: s32) -> s32 #effects(foreign) { return toupper(c); }\n");
+  _ = pkg_write(root, "pkg_coax_mock/sys.coax",
+                "toupper :: (c: s32) -> s32 #foreign #effects(foreign);\ncoax_up :: (c: s32) -> s32 #effects(foreign) { return toupper(c); }\n");
+  _ = pkg_write(root, "pkg_mid_clean/use_coax.coax",
+                "#load \"@coax/sys.coax\";\nmid_up :: (c: s32) -> s32 #effects(foreign) { return coax_up(c); }\n");
+
+  _ = pkg_write(root, "ffi_app/use_up.coax",
+                "#import \"Basic\";\n#load \"@ffi/only_up.coax\";\nmain :: () { print(\"ffi=%\\n\", ffi_up(97)); }\n");
+  _ = pkg_write(root, "ffi_app/use_both.coax",
+                "#load \"@ffi/both.coax\";\nmain :: () {}\n");
+  _ = pkg_write(root, "ffi_app/use_rel.coax",
+                "#load \"@ffi/outer_rel.coax\";\nmain :: () {}\n");
+  _ = pkg_write(root, "ffi_app/use_coax_via_mid.coax",
+                "#import \"Basic\";\n#load \"@mid/use_coax.coax\";\nmain :: () { print(\"coax_mid=%\\n\", mid_up(98)); }\n");
+
+  // 10a. coax explain E0617 works
+  av_exp := [3] string.[compiler, "explain", "E0617"];
+  r = pkg_run(av_exp[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status == 0 && pkg_has(t, "E0617") && pkg_has(t, "foreign_symbols"), "coax explain E0617 documents package foreign policy", t);
+
+  // 10b. CLI --pkg without coax.toml refuses #foreign in non-@coax package with E0617
+  p_ffi: [FS_PATH_MAX] u8; d_ffi := fs_join(root, "pkg_ffi", p_ffi[..]);
+  f_ffi_b: [FS_PATH_MAX] u8; f_ffi := pkg_cat("ffi=", d_ffi, f_ffi_b[..]);
+  e = fs_join(root, "ffi_app/use_up.coax", ep[..]);
+  av10b := [5] string.[compiler, "check", "--pkg", f_ffi, e];
+  r = pkg_run(av10b[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0617]") && pkg_has(t, "@ffi") && pkg_has(t, "allow_foreign = true"),
+                   "CLI --pkg refuses #foreign in non-@coax package by default (E0617)", t);
+
+  // 10c. [packages] shorthand refuses #foreign across text, --json, and --diagnostics json, including transitive relative #load
+  _ = pkg_write(root, "ffi_app/coax.toml", "[packages]\nffi = \"../pkg_ffi\"\n");
+  av10c := [3] string.[compiler, "check", e];
+  r = pkg_run(av10c[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0617]") && pkg_has(t, "fix:"),
+                   "[packages] shorthand refuses #foreign by default with fix hint", t);
+
+  av10cj := [4] string.[compiler, "check", "--json", e];
+  r = pkg_run(av10cj[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "\"code\": \"E0617\"") && pkg_has(t, "only_up.coax"),
+                   "--json emits E0617 on declaring package unit", t);
+
+  av10cd := [5] string.[compiler, "check", "--diagnostics", "json", e];
+  r = pkg_run(av10cd[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "\"schema\":\"coax.diagnostic.v1\"") && pkg_has(t, "\"code\":\"E0617\"") && pkg_has(t, "\"fixes\""),
+                   "--diagnostics json emits coax.diagnostic.v1 with E0617 and fixes", t);
+
+  ep2: [FS_PATH_MAX] u8;
+  e_rel := fs_join(root, "ffi_app/use_rel.coax", ep2[..]);
+  av10cr := [3] string.[compiler, "check", e_rel];
+  r = pkg_run(av10cr[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0617]") && pkg_has(t, "inner_foreign.coax"),
+                   "transitive relative #load inside @pkg inherits #foreign denial", t);
+
+  // 10d. [packages.ffi] allow_foreign = true admits #foreign and runs end-to-end
+  _ = pkg_write(root, "ffi_app/coax.toml", "[packages.ffi]\npath = \"../pkg_ffi\"\nallow_foreign = true\n");
+  av10d := [3] string.[compiler, "run", e];
+  r = pkg_run(av10d[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status == 0 && pkg_has(t, "ffi=65"),
+                   "[packages.ffi] allow_foreign = true admits #foreign and runs", t);
+
+  // 10e. [packages.ffi] foreign_symbols = ["toupper"] admits toupper and refuses unlisted tolower (E0617)
+  _ = pkg_write(root, "ffi_app/coax.toml",
+                "[packages.ffi]\npath = \"../pkg_ffi\"\nallow_foreign = true\nforeign_symbols = [\n  \"toupper\",\n]\n");
+  r = pkg_run(av10d[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status == 0 && pkg_has(t, "ffi=65"),
+                   "[packages.ffi] foreign_symbols = [\"toupper\"] admits pinned symbol", t);
+
+  ep3: [FS_PATH_MAX] u8;
+  e_both := fs_join(root, "ffi_app/use_both.coax", ep3[..]);
+  av10eb := [3] string.[compiler, "check", e_both];
+  r = pkg_run(av10eb[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0617]") && pkg_has(t, "'tolower'") && pkg_has(t, "foreign_symbols"),
+                   "[packages.ffi] foreign_symbols = [\"toupper\"] refuses unlisted 'tolower' with E0617", t);
+
+  // 10f. Inline table under [packages] supports path + allow_foreign + foreign_symbols
+  _ = pkg_write(root, "ffi_app/coax.toml",
+                "[packages]\nffi = { path = \"../pkg_ffi\", allow_foreign = true, foreign_symbols = [\"toupper\"] }\n");
+  av10f := [3] string.[compiler, "check", e];
+  r = pkg_run(av10f[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status == 0, "inline table under [packages] admits pinned symbol", t);
+
+  r = pkg_run(av10eb[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0617]") && pkg_has(t, "'tolower'"),
+                   "inline table under [packages] refuses unlisted symbol", t);
+
+  // 10g. Toggling allow_foreign = false invalidates resident cache and refuses previously passing unit
+  _ = pkg_write(root, "ffi_app/coax.toml",
+                "[packages]\nffi = { path = \"../pkg_ffi\", allow_foreign = false, foreign_symbols = [\"toupper\"] }\n");
+  r = pkg_run(av10f[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0617]"),
+                   "toggling allow_foreign = false in coax.toml invalidates cache and refuses", t);
+
+  // 10h. @coax retains #foreign by default (even when loaded from non-foreign @mid), unless restricted in coax.toml
+  _ = pkg_write(root, "ffi_app/coax.toml",
+                "[packages]\ncoax = \"../pkg_coax_mock\"\nmid = \"../pkg_mid_clean\"\n");
+  ep4: [FS_PATH_MAX] u8;
+  e_cmid := fs_join(root, "ffi_app/use_coax_via_mid.coax", ep4[..]);
+  av10h := [3] string.[compiler, "run", e_cmid];
+  r = pkg_run(av10h[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status == 0 && pkg_has(t, "coax_mid=66"),
+                   "first-party @coax retains #foreign by default even when loaded by @mid", t);
+
+  _ = pkg_write(root, "ffi_app/coax.toml",
+                "[packages]\nmid = \"../pkg_mid_clean\"\n\n[packages.coax]\npath = \"../pkg_coax_mock\"\nallow_foreign = false\n");
+  av10h2 := [3] string.[compiler, "check", e_cmid];
+  r = pkg_run(av10h2[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0617]") && pkg_has(t, "@coax"),
+                   "explicit allow_foreign = false on [packages.coax] refuses #foreign", t);
+
+  _ = pkg_write(root, "ffi_app/coax.toml",
+                "[packages]\nmid = \"../pkg_mid_clean\"\n\n[packages.coax]\npath = \"../pkg_coax_mock\"\nforeign_symbols = [\"tolower\"]\n");
+  r = pkg_run(av10h2[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0617]") && pkg_has(t, "'toupper'"),
+                   "explicit foreign_symbols on [packages.coax] restricts @coax symbols", t);
+
+  // 10i. Malformed [packages.<name>] manifests emit E0601
+  _ = pkg_write(root, "ffi_app/coax.toml", "[packages.ffi]\nallow_foreign = true\n");
+  r = pkg_run(av10f[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0601]") && pkg_has(t, "path"),
+                   "[packages.ffi] without path emits E0601", t);
+
+  _ = pkg_write(root, "ffi_app/coax.toml",
+                "[packages.ffi]\npath = \"../pkg_ffi\"\nallow_foreign = true\nforeign_symbols = [\"9bad\"]\n");
+  r = pkg_run(av10f[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0601]") && pkg_has(t, "foreign_symbols"),
+                   "invalid C identifier in foreign_symbols emits E0601", t);
+
+  _ = pkg_write(root, "ffi_app/coax.toml",
+                "[packages]\nffi = \"../pkg_ffi\"\n[packages.ffi]\npath = \"../pkg_ffi\"\n");
+  r = pkg_run(av10f[..], out[..]);
+  t = cast(string) out[0..<r.out_n];
+  bad += pkg_check(r.status != 0 && pkg_has(t, "error[E0601]") && pkg_has(t, "duplicate"),
+                   "duplicate package across [packages] and [packages.ffi] emits E0601", t);
+
   if bad == 0 { print("packages: ok\n"); return 0; }
   print("packages: % failed\n", bad);
   return 1;

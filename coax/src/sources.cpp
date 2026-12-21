@@ -107,13 +107,7 @@ static bool source_unit_syntax(const Source *source,const std::vector<Token> &to
 static std::vector<std::pair<std::string, std::string>> g_cli_packages;
 
 static bool package_name_valid(const std::string &name) {
-  if (name.empty() || name.size() > 64) return false;
-  if (!(name[0] >= 'a' && name[0] <= 'z')) return false;
-  for (char c : name) {
-    const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
-    if (!ok) return false;
-  }
-  return true;
+  return SU_pkg_name_valid({name.data(), (int64_t)name.size()});
 }
 
 static bool parse_package_flag(const std::string &spec, std::string *name_out, std::string *dir_out) {
@@ -132,50 +126,173 @@ static bool parse_package_flag(const std::string &spec, std::string *name_out, s
   return true;
 }
 
-static std::string pkg_trim(const std::string &s) {
-  size_t a = 0, b = s.size();
-  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) a++;
-  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) b--;
-  return s.substr(a, b - a);
-}
+namespace {
+struct PkgTomlScanner {
+  const std::string &text;
+  size_t pos = 0;
+  int32_t line = 1;
 
-static std::string pkg_strip_comment(const std::string &line) {
-  bool in_str = false;
-  for (size_t i = 0; i < line.size(); i++) {
-    if (line[i] == '"' && (i == 0 || line[i - 1] != '\\')) {
-      in_str = !in_str;
-    } else if (line[i] == '\\' && in_str && i + 1 < line.size()) {
-      i++;
-    } else if (line[i] == '#' && !in_str) {
-      return line.substr(0, i);
+  void skip_ws(bool allow_newlines) {
+    while (pos < text.size()) {
+      const char c = text[pos];
+      if (c == ' ' || c == '\t' || c == '\r') {
+        pos++;
+      } else if (c == '\n' && allow_newlines) {
+        pos++;
+        line++;
+      } else if (c == '#') {
+        while (pos < text.size() && text[pos] != '\n') pos++;
+      } else {
+        break;
+      }
     }
   }
-  return line;
-}
 
-static bool pkg_unescape_toml_string(const std::string &raw, std::string *out) {
-  if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"') return false;
-  std::string result;
-  for (size_t i = 1; i + 1 < raw.size(); i++) {
-    char c = raw[i];
-    if (c == '\\') {
-      if (i + 2 >= raw.size()) return false;
-      char next = raw[++i];
-      if (next == '\\' || next == '"') result.push_back(next);
-      else return false;
-    } else if (c == '"') {
+  bool at_eol() {
+    skip_ws(false);
+    if (pos >= text.size()) return true;
+    if (text[pos] == '\n') {
+      pos++;
+      line++;
+      return true;
+    }
+    return false;
+  }
+
+  bool parse_string(std::string *out, bool allow_empty = true) {
+    if (pos >= text.size() || (text[pos] != '"' && text[pos] != '\'')) return false;
+    if (pos + 2 < text.size() && text[pos + 1] == text[pos] && text[pos + 2] == text[pos]) return false;
+    const char quote = text[pos++];
+    std::string res;
+    bool closed = false;
+    while (pos < text.size()) {
+      const char c = text[pos++];
+      if (c == '\n' || c == '\r' || c == '\0') return false;
+      if (c == quote) {
+        closed = true;
+        break;
+      }
+      if (quote == '"' && c == '\\') {
+        if (pos >= text.size()) return false;
+        const char next = text[pos++];
+        if (next == '\\' || next == '"') res.push_back(next);
+        else if (next == 'n') res.push_back('\n');
+        else if (next == 'r') res.push_back('\r');
+        else if (next == 't') res.push_back('\t');
+        else return false;
+      } else {
+        res.push_back(c);
+      }
+    }
+    if (!closed) return false;
+    if (!allow_empty && res.empty()) return false;
+    *out = std::move(res);
+    return true;
+  }
+
+  bool parse_key_seg(std::string *out) {
+    skip_ws(false);
+    if (pos >= text.size()) return false;
+    if (text[pos] == '"' || text[pos] == '\'') return parse_string(out, false);
+    const size_t start = pos;
+    while (pos < text.size()) {
+      const char c = text[pos];
+      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_';
+      if (!ok) break;
+      pos++;
+    }
+    if (pos == start) return false;
+    *out = text.substr(start, pos - start);
+    return true;
+  }
+
+  bool parse_dotted_key(std::vector<std::string> *segs) {
+    segs->clear();
+    std::string seg;
+    if (!parse_key_seg(&seg)) return false;
+    segs->push_back(std::move(seg));
+    for (;;) {
+      skip_ws(false);
+      if (pos >= text.size() || text[pos] != '.') break;
+      pos++;
+      if (!parse_key_seg(&seg)) return false;
+      segs->push_back(std::move(seg));
+    }
+    return true;
+  }
+
+  bool skip_other_value(int depth = 0) {
+    if (depth > 32) return false;
+    skip_ws(false);
+    if (pos >= text.size()) return false;
+    const char c = text[pos];
+    if ((c == '"' || c == '\'') && pos + 2 < text.size() && text[pos + 1] == c && text[pos + 2] == c) {
+      pos += 3;
+      while (pos + 2 < text.size()) {
+        if (text[pos] == '\n') { pos++; line++; continue; }
+        if (text[pos] == '\\' && c == '"') {
+          pos++;
+          if (pos < text.size() && text[pos] == '\n') line++;
+          if (pos < text.size()) pos++;
+          continue;
+        }
+        if (text[pos] == c && text[pos + 1] == c && text[pos + 2] == c) {
+          pos += 3;
+          return true;
+        }
+        pos++;
+      }
       return false;
-    } else {
-      result.push_back(c);
     }
+    if (c == '"' || c == '\'') {
+      std::string dummy;
+      return parse_string(&dummy, true);
+    }
+    if (c == '[') {
+      pos++;
+      for (;;) {
+        skip_ws(true);
+        if (pos >= text.size()) return false;
+        if (text[pos] == ']') { pos++; return true; }
+        if (!skip_other_value(depth + 1)) return false;
+        skip_ws(true);
+        if (pos < text.size() && text[pos] == ',') { pos++; continue; }
+        if (pos < text.size() && text[pos] == ']') { pos++; return true; }
+        return false;
+      }
+    }
+    if (c == '{') {
+      pos++;
+      for (;;) {
+        skip_ws(true);
+        if (pos >= text.size()) return false;
+        if (text[pos] == '}') { pos++; return true; }
+        std::vector<std::string> k;
+        if (!parse_dotted_key(&k)) return false;
+        skip_ws(false);
+        if (pos >= text.size() || text[pos] != '=') return false;
+        pos++;
+        if (!skip_other_value(depth + 1)) return false;
+        skip_ws(true);
+        if (pos < text.size() && text[pos] == ',') { pos++; continue; }
+        if (pos < text.size() && text[pos] == '}') { pos++; return true; }
+        return false;
+      }
+    }
+    const size_t start = pos;
+    while (pos < text.size()) {
+      const char ch = text[pos];
+      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '#' || ch == ',' || ch == ']' || ch == '}') break;
+      pos++;
+    }
+    return pos > start;
   }
-  if (result.empty()) return false;
-  *out = std::move(result);
-  return true;
-}
+};
+}  // namespace
 
 static bool load_coax_toml_packages(const std::filesystem::path &entry_canonical, const Source *diag_src,
-                                    std::unordered_map<std::string, std::string> *pkgs) {
+                                    std::unordered_map<std::string, PackageConfig> *pkgs) {
   std::filesystem::path dir = entry_canonical.parent_path();
   std::filesystem::path toml_path;
   while (!dir.empty()) {
@@ -213,49 +330,247 @@ static bool load_coax_toml_packages(const std::filesystem::path &entry_canonical
   }
   serve_watch_file(real_path.string(), text, false);
   const std::filesystem::path base_dir = real_path.parent_path();
-  bool in_packages = false;
-  int32_t line_no = 0;
-  size_t pos = 0;
-  while (pos <= text.size()) {
-    size_t nl = text.find('\n', pos);
-    std::string raw_line = (nl == std::string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
-    line_no++;
-    std::string line = pkg_trim(pkg_strip_comment(raw_line));
-    if (!line.empty()) {
-      if (line.front() == '[') {
-        if (line.back() != ']') {
-          error_at(diag_src, {1, 1, 0}, "E0601", "malformed section header in '" + toml_path.string() + "' at line " + std::to_string(line_no));
-          return false;
-        }
-        std::string section = pkg_trim(line.substr(1, line.size() - 2));
-        in_packages = (section == "packages");
-      } else if (in_packages) {
-        const size_t eq = line.find('=');
-        if (eq == std::string::npos) {
-          error_at(diag_src, {1, 1, 0}, "E0601", "expected 'name = \"dir\"' under [packages] in '" + toml_path.string() + "' at line " + std::to_string(line_no));
-          return false;
-        }
-        std::string key = pkg_trim(line.substr(0, eq));
-        if (key.size() >= 2 && key.front() == '"' && key.back() == '"') key = key.substr(1, key.size() - 2);
-        std::string val_raw = pkg_trim(line.substr(eq + 1));
-        std::string val;
-        if (!package_name_valid(key) || !pkg_unescape_toml_string(val_raw, &val)) {
-          error_at(diag_src, {1, 1, 0}, "E0601", "invalid package entry under [packages] in '" + toml_path.string() + "' at line " + std::to_string(line_no));
-          return false;
-        }
-        std::filesystem::path resolved(val);
-        if (resolved.is_relative()) resolved = base_dir / resolved;
-        (*pkgs)[key] = resolved.lexically_normal().string();
+
+  struct PendingPkg {
+    std::string name;
+    int32_t header_line = 1;
+    bool has_path = false;
+    std::string path;
+    bool has_allow = false;
+    bool allow_foreign = false;
+    bool has_syms = false;
+    std::vector<std::string> raw_syms;
+  };
+
+  auto fail_toml = [&](int32_t ln, const std::string &why) {
+    error_at(diag_src, {1, 1, 0}, "E0601",
+             why + " in '" + toml_path.string() + "' at line " + std::to_string(ln));
+    return false;
+  };
+
+  auto commit_pkg = [&](const PendingPkg &p, int32_t ln) -> bool {
+    if (!package_name_valid(p.name)) return fail_toml(ln, "invalid package name '" + p.name + "'");
+    if (pkgs->count(p.name)) return fail_toml(ln, "duplicate package '" + p.name + "'");
+    if (pkgs->size() >= (size_t)SU_pkg_limit()) {
+      return fail_toml(ln, "too many packages (limit " + std::to_string(SU_pkg_limit()) + ")");
+    }
+    if (!p.has_path || p.path.empty()) {
+      return fail_toml(ln, "package '" + p.name + "' is missing required non-empty 'path = \"...\"'");
+    }
+    PackageConfig pc;
+    pc.name = p.name;
+    std::filesystem::path resolved(p.path);
+    if (resolved.is_relative()) resolved = base_dir / resolved;
+    pc.dir = resolved.lexically_normal().string();
+    pc.allow_foreign = SU_pkg_effective_allow_foreign({p.name.data(), (int64_t)p.name.size()}, p.has_allow, p.allow_foreign);
+    pc.has_foreign_symbols = p.has_syms;
+    if (p.has_syms) {
+      std::vector<coax_string> raw_cs;
+      raw_cs.reserve(p.raw_syms.size());
+      for (const std::string &s : p.raw_syms) raw_cs.push_back({s.data(), (int64_t)s.size()});
+      std::vector<coax_string> norm_cs(p.raw_syms.size());
+      const int64_t n_norm = SU_pkg_normalize_symbols(
+          {raw_cs.data(), (int64_t)raw_cs.size()},
+          {norm_cs.data(), (int64_t)norm_cs.size()});
+      if (n_norm < 0) {
+        return fail_toml(ln, "invalid C symbol in foreign_symbols for package '" + p.name + "'");
+      }
+      pc.foreign_symbols.reserve((size_t)n_norm);
+      for (int64_t i = 0; i < n_norm; i++) {
+        pc.foreign_symbols.emplace_back(norm_cs[(size_t)i].data, (size_t)norm_cs[(size_t)i].count);
       }
     }
-    if (nl == std::string::npos) break;
-    pos = nl + 1;
+    pkgs->emplace(p.name, std::move(pc));
+    return true;
+  };
+
+  PkgTomlScanner sc{text};
+  auto parse_pkg_field = [&](PendingPkg *p) -> bool {
+    const int32_t fline = sc.line;
+    std::string field;
+    if (!sc.parse_key_seg(&field)) return fail_toml(fline, "expected key in package configuration for '" + p->name + "'");
+    sc.skip_ws(false);
+    if (sc.pos >= text.size() || text[sc.pos] != '=') {
+      return fail_toml(fline, "expected '=' after '" + field + "' for package '" + p->name + "'");
+    }
+    sc.pos++;
+    sc.skip_ws(false);
+    if (field == "path") {
+      if (p->has_path) return fail_toml(fline, "duplicate 'path' key for package '" + p->name + "'");
+      if (!sc.parse_string(&p->path, false)) {
+        return fail_toml(fline, "'path' for package '" + p->name + "' must be a non-empty string");
+      }
+      p->has_path = true;
+      return true;
+    }
+    if (field == "allow_foreign") {
+      if (p->has_allow) return fail_toml(fline, "duplicate 'allow_foreign' key for package '" + p->name + "'");
+      std::string btok;
+      if (sc.pos >= text.size() || text[sc.pos] == '"' || text[sc.pos] == '\'' || !sc.parse_key_seg(&btok) ||
+          (btok != "true" && btok != "false")) {
+        return fail_toml(fline, "'allow_foreign' for package '" + p->name + "' must be true or false");
+      }
+      p->allow_foreign = (btok == "true");
+      p->has_allow = true;
+      return true;
+    }
+    if (field == "foreign_symbols") {
+      if (p->has_syms) return fail_toml(fline, "duplicate 'foreign_symbols' key for package '" + p->name + "'");
+      if (sc.pos >= text.size() || text[sc.pos] != '[') {
+        return fail_toml(fline, "'foreign_symbols' for package '" + p->name + "' must be a string array [...]");
+      }
+      sc.pos++;
+      for (;;) {
+        sc.skip_ws(true);
+        if (sc.pos >= text.size()) return fail_toml(sc.line, "unclosed 'foreign_symbols' array for package '" + p->name + "'");
+        if (text[sc.pos] == ']') { sc.pos++; break; }
+        const int32_t sline = sc.line;
+        std::string sym;
+        if (!sc.parse_string(&sym, true)) {
+          return fail_toml(sline, "entries in 'foreign_symbols' for package '" + p->name + "' must be strings");
+        }
+        if (p->raw_syms.size() >= (size_t)SU_foreign_sym_limit()) {
+          return fail_toml(sline, "too many foreign_symbols for package '" + p->name + "'");
+        }
+        p->raw_syms.push_back(std::move(sym));
+        sc.skip_ws(true);
+        if (sc.pos < text.size() && text[sc.pos] == ',') { sc.pos++; continue; }
+        if (sc.pos < text.size() && text[sc.pos] == ']') { sc.pos++; break; }
+        return fail_toml(sc.line, "expected ',' or ']' in 'foreign_symbols' for package '" + p->name + "'");
+      }
+      p->has_syms = true;
+      return true;
+    }
+    return fail_toml(fline, "unknown key '" + field + "' for package '" + p->name + "' (expected path, allow_foreign, or foreign_symbols)");
+  };
+
+  enum class SectionMode { Other, PackagesTable, NamedPackage };
+  SectionMode mode = SectionMode::Other;
+  bool seen_packages_table = false;
+  PendingPkg active_pkg;
+
+  auto flush_active_pkg = [&]() -> bool {
+    if (mode != SectionMode::NamedPackage) return true;
+    const bool ok = commit_pkg(active_pkg, active_pkg.header_line);
+    active_pkg = PendingPkg{};
+    mode = SectionMode::Other;
+    return ok;
+  };
+
+  for (;;) {
+    sc.skip_ws(true);
+    if (sc.pos >= text.size()) break;
+    const int32_t stmt_line = sc.line;
+    if (text[sc.pos] == '[') {
+      if (!flush_active_pkg()) return false;
+      const bool array_table = (sc.pos + 1 < text.size() && text[sc.pos + 1] == '[');
+      sc.pos += array_table ? 2 : 1;
+      std::vector<std::string> segs;
+      if (!sc.parse_dotted_key(&segs)) return fail_toml(stmt_line, "malformed section header");
+      sc.skip_ws(false);
+      if (array_table) {
+        if (sc.pos + 1 >= text.size() || text[sc.pos] != ']' || text[sc.pos + 1] != ']') {
+          return fail_toml(stmt_line, "malformed section header");
+        }
+        sc.pos += 2;
+      } else {
+        if (sc.pos >= text.size() || text[sc.pos] != ']') {
+          return fail_toml(stmt_line, "malformed section header");
+        }
+        sc.pos++;
+      }
+      if (!sc.at_eol()) return fail_toml(stmt_line, "malformed section header");
+      if (segs[0] == "packages") {
+        if (array_table) return fail_toml(stmt_line, "[[packages]] array-of-tables is not supported");
+        if (segs.size() == 1) {
+          if (seen_packages_table) return fail_toml(stmt_line, "duplicate [packages] section");
+          seen_packages_table = true;
+          mode = SectionMode::PackagesTable;
+        } else if (segs.size() == 2) {
+          if (!package_name_valid(segs[1])) {
+            return fail_toml(stmt_line, "invalid package name '" + segs[1] + "' in [packages.<name>]");
+          }
+          if (pkgs->count(segs[1])) {
+            return fail_toml(stmt_line, "duplicate package '" + segs[1] + "'");
+          }
+          mode = SectionMode::NamedPackage;
+          active_pkg = PendingPkg{};
+          active_pkg.name = segs[1];
+          active_pkg.header_line = stmt_line;
+        } else {
+          return fail_toml(stmt_line, "unexpected nested section under [packages]");
+        }
+      } else {
+        mode = SectionMode::Other;
+      }
+      continue;
+    }
+
+    if (mode == SectionMode::Other) {
+      std::vector<std::string> ignored_key;
+      if (!sc.parse_dotted_key(&ignored_key)) return fail_toml(stmt_line, "malformed key");
+      sc.skip_ws(false);
+      if (sc.pos >= text.size() || text[sc.pos] != '=') return fail_toml(stmt_line, "expected '='");
+      sc.pos++;
+      if (!sc.skip_other_value() || !sc.at_eol()) return fail_toml(stmt_line, "malformed value");
+      continue;
+    }
+
+    if (mode == SectionMode::PackagesTable) {
+      std::string key;
+      if (!sc.parse_key_seg(&key)) {
+        return fail_toml(stmt_line, "invalid package entry under [packages]");
+      }
+      sc.skip_ws(false);
+      if (sc.pos >= text.size() || text[sc.pos] != '=') {
+        return fail_toml(stmt_line, "expected 'name = \"dir\"' or inline table under [packages]");
+      }
+      sc.pos++;
+      sc.skip_ws(false);
+      if (!package_name_valid(key)) {
+        return fail_toml(stmt_line, "invalid package entry under [packages]");
+      }
+      if (sc.pos < text.size() && (text[sc.pos] == '"' || text[sc.pos] == '\'')) {
+        PendingPkg p;
+        p.name = key;
+        p.header_line = stmt_line;
+        if (!sc.parse_string(&p.path, false) || !sc.at_eol()) {
+          return fail_toml(stmt_line, "invalid package entry under [packages]");
+        }
+        p.has_path = true;
+        if (!commit_pkg(p, stmt_line)) return false;
+      } else if (sc.pos < text.size() && text[sc.pos] == '{') {
+        sc.pos++;
+        PendingPkg p;
+        p.name = key;
+        p.header_line = stmt_line;
+        for (;;) {
+          sc.skip_ws(true);
+          if (sc.pos >= text.size()) return fail_toml(sc.line, "unclosed inline table for package '" + key + "'");
+          if (text[sc.pos] == '}') { sc.pos++; break; }
+          if (!parse_pkg_field(&p)) return false;
+          sc.skip_ws(true);
+          if (sc.pos < text.size() && text[sc.pos] == ',') { sc.pos++; continue; }
+          if (sc.pos < text.size() && text[sc.pos] == '}') { sc.pos++; break; }
+          return fail_toml(sc.line, "expected ',' or '}' in inline table for package '" + key + "'");
+        }
+        if (!sc.at_eol()) return fail_toml(sc.line, "unexpected trailing tokens after inline table for package '" + key + "'");
+        if (!commit_pkg(p, stmt_line)) return false;
+      } else {
+        return fail_toml(stmt_line, "invalid package entry under [packages]");
+      }
+      continue;
+    }
+
+    if (!parse_pkg_field(&active_pkg)) return false;
+    if (!sc.at_eol()) return fail_toml(sc.line, "unexpected trailing tokens in [packages." + active_pkg.name + "]");
   }
-  return true;
+  return flush_active_pkg();
 }
 
-static bool resolve_package_path(const std::unordered_map<std::string, std::string> &pkgs,
-                                 const std::string &raw, std::string *resolved_out, std::string *err_out) {
+static bool resolve_package_path(const std::unordered_map<std::string, PackageConfig> &pkgs,
+                                 const std::string &raw, std::string *resolved_out, std::string *err_out,
+                                 std::string *pkg_out = nullptr) {
   const size_t slash = raw.find('/', 1);
   if (slash == std::string::npos || slash == 1 || slash + 1 >= raw.size()) {
     *err_out = "malformed package path '" + raw + "' (expected \"@NAME/path.coax\")";
@@ -281,7 +596,8 @@ static bool resolve_package_path(const std::unordered_map<std::string, std::stri
     *err_out = "package path '" + raw + "' escapes package root '@" + pkg + "'";
     return false;
   }
-  *resolved_out = (std::filesystem::path(it->second) / sub_norm).lexically_normal().string();
+  if (pkg_out) *pkg_out = pkg;
+  *resolved_out = (std::filesystem::path(it->second.dir) / sub_norm).lexically_normal().string();
   return true;
 }
 
@@ -305,21 +621,41 @@ static bool load_sources(Arena *arena, Source *src, const char *path, std::vecto
   bool exhausted = false;  // E0603: no further load can fit, so loading stops
   std::vector<int64_t> finished; // units in the order their loads completed
   src->path = path;
-  std::unordered_map<std::string, std::string> pkgs;
+  std::unordered_map<std::string, PackageConfig> pkgs;
+  std::unordered_map<std::string, int64_t> pkg_index;
   {
     std::error_code ec;
     auto entry_canon = std::filesystem::canonical(path, ec);
     if (!ec && std::filesystem::is_regular_file(entry_canon, ec)) {
       if (!load_coax_toml_packages(entry_canon, src, &pkgs)) return false;
     }
-    for (const auto &kv : g_cli_packages) pkgs[kv.first] = kv.second;
+    for (const auto &kv : g_cli_packages) {
+      auto it = pkgs.find(kv.first);
+      if (it != pkgs.end()) {
+        it->second.dir = kv.second;
+      } else {
+        PackageConfig pc;
+        pc.name = kv.first;
+        pc.dir = kv.second;
+        pc.allow_foreign = SU_pkg_effective_allow_foreign({kv.first.data(), (int64_t)kv.first.size()}, false, false);
+        pc.has_foreign_symbols = false;
+        pkgs.emplace(kv.first, std::move(pc));
+      }
+    }
+    if (pkgs.size() > (size_t)SU_pkg_limit()) {
+      error_at(src, {1, 1, 0}, "E0601", "too many configured packages (limit " + std::to_string(SU_pkg_limit()) + ")");
+      return false;
+    }
     src->packages.clear();
     src->packages.reserve(pkgs.size());
-    for (const auto &kv : pkgs) src->packages.push_back(kv);
-    std::sort(src->packages.begin(), src->packages.end());
+    for (const auto &kv : pkgs) src->packages.push_back(kv.second);
+    std::sort(src->packages.begin(), src->packages.end(),
+              [](const PackageConfig &a, const PackageConfig &b) { return a.name < b.name; });
+    for (size_t i = 0; i < src->packages.size(); i++) pkg_index[src->packages[i].name] = (int64_t)i;
   }
-  std::function<bool(const std::string &, int64_t, const Source *, Loc, int64_t, bool)> visit;
-  visit = [&](const std::string &display, int64_t depth, const Source *parent, Loc directive, int64_t from, bool checks) {
+  std::vector<coax_t_SU_PkgEdge> pkg_edges;
+  std::function<bool(const std::string &, int64_t, const Source *, Loc, int64_t, bool, int64_t)> visit;
+  visit = [&](const std::string &display, int64_t depth, const Source *parent, Loc directive, int64_t from, bool checks, int64_t edge_pkg) {
     std::error_code ec;
     auto canonical = std::filesystem::canonical(display, ec);
     if (ec || !std::filesystem::is_regular_file(canonical, ec)) {
@@ -332,7 +668,11 @@ static bool load_sources(Arena *arena, Source *src, const char *path, std::vecto
     auto found = SU_visit({names.data(),(int64_t)names.size()}, {states.data(),(int64_t)states.size()}, {key.data(),(int64_t)key.size()});
     if (found.action == 1) {
       units[(size_t)found.index]->loaders.push_back({from,directive.offset});
-      if (from>=0) {units[(size_t)from]->source->loads.push_back((int32_t)found.index);units[(size_t)from]->source->check_loads.push_back(checks);}
+      if (from>=0) {
+        units[(size_t)from]->source->loads.push_back((int32_t)found.index);
+        units[(size_t)from]->source->check_loads.push_back(checks);
+        pkg_edges.push_back({from, found.index, edge_pkg});
+      }
       return true;
     }
     if (found.action == 2) {
@@ -367,7 +707,11 @@ static bool load_sources(Arena *arena, Source *src, const char *path, std::vecto
     // A unit that fails is finished, not active: a later load of it is no cycle.
     auto stop=[&]{u->state=2;return false;};
     if (from>=0) u->loaders.push_back({from,directive.offset});
-    if (from>=0) {units[(size_t)from]->source->loads.push_back((int32_t)self);units[(size_t)from]->source->check_loads.push_back(checks);}
+    if (from>=0) {
+      units[(size_t)from]->source->loads.push_back((int32_t)self);
+      units[(size_t)from]->source->check_loads.push_back(checks);
+      pkg_edges.push_back({from, self, edge_pkg});
+    }
     Source local;local.path=display;local.text=u->source->text;
     std::vector<Token> tokens;
     // A resident compiler may hold this unit's lex from an earlier compile of the same bytes.
@@ -472,7 +816,7 @@ static bool load_sources(Arena *arena, Source *src, const char *path, std::vecto
     for (int64_t at=script_span.first;at<script_span.second;at++) if (u->masked[(size_t)at]!='\n' && u->masked[(size_t)at]!='\r')u->masked[(size_t)at]=' ';
     // Resolve load directives before releasing per-unit token buffers, so deep
     // #load graphs never retain duplicate token vectors on the recursion stack.
-    struct PendingLoad { std::string path, alias; Loc at; int32_t alias_begin; bool checks; std::string error; };
+    struct PendingLoad { std::string path, alias; Loc at; int32_t alias_begin; bool checks; int64_t edge_pkg; std::string error; };
     std::vector<PendingLoad> pending_loads;
     pending_loads.reserve((size_t)scan.count);
     for (int64_t i=0;i<scan.count;i++) {
@@ -481,14 +825,19 @@ static bool load_sources(Arena *arena, Source *src, const char *path, std::vecto
       const std::string raw_path(r.path.data,(size_t)r.path.count);
       Loc at{1,1,(int32_t)r.begin};for(const auto &t:tokens)if(t.loc.offset==at.offset){at=t.loc;break;}
       std::string next_str, pkg_err;
+      int64_t load_pkg_idx = -1;
       if (!raw_path.empty() && raw_path[0]=='@') {
-        resolve_package_path(pkgs, raw_path, &next_str, &pkg_err);
+        std::string pkg_name;
+        if (resolve_package_path(pkgs, raw_path, &next_str, &pkg_err, &pkg_name)) {
+          auto pit = pkg_index.find(pkg_name);
+          if (pit != pkg_index.end()) load_pkg_idx = pit->second;
+        }
       } else {
         std::filesystem::path next(raw_path);
         if (next.is_relative()) next=std::filesystem::path(display).parent_path()/next;
         next_str=next.lexically_normal().string();
       }
-      pending_loads.push_back({next_str,r.alias.count?std::string(r.alias.data,(size_t)r.alias.count):std::string(),at,(int32_t)r.alias_begin,r.checks,pkg_err});
+      pending_loads.push_back({next_str,r.alias.count?std::string(r.alias.data,(size_t)r.alias.count):std::string(),at,(int32_t)r.alias_begin,r.checks,load_pkg_idx,pkg_err});
     }
     std::vector<Token>().swap(tokens);
     std::vector<coax_t_SU_Token>().swap(records);
@@ -502,12 +851,24 @@ static bool load_sources(Arena *arena, Source *src, const char *path, std::vecto
         error_at(&local,pl.at,"E0601",pl.error);
         loaded=false;if (exhausted || error_limit()) break;continue;
       }
-      if (!visit(pl.path,depth+1,&local,pl.at,self,pl.checks)) {loaded=false;if (exhausted || error_limit()) break;continue;}
+      if (!visit(pl.path,depth+1,&local,pl.at,self,pl.checks,pl.edge_pkg)) {loaded=false;if (exhausted || error_limit()) break;continue;}
       if (!pl.alias.empty()) u->source->aliases.push_back({pl.alias,u->source->loads.back(),pl.alias_begin});
     }
     u->state=2;finished.push_back(self);return loaded;
   };
-  if (!visit(path,0,src,{1,1,0},-1,false)) return false;
+  if (!visit(path,0,src,{1,1,0},-1,false,-1)) return false;
+  if (!src->packages.empty() && !units.empty()) {
+    std::unique_ptr<bool[]> reached_buf(new bool[units.size()]);
+    for (size_t pi = 0; pi < src->packages.size(); pi++) {
+      for (size_t u = 0; u < units.size(); u++) reached_buf[u] = false;
+      if (SU_pkg_propagate((int64_t)units.size(), {pkg_edges.data(), (int64_t)pkg_edges.size()},
+                           (int64_t)pi, {reached_buf.get(), (int64_t)units.size()})) {
+        for (size_t u = 0; u < units.size(); u++) {
+          if (reached_buf[u]) units[u]->source->packages.push_back(src->packages[pi].name);
+        }
+      }
+    }
+  }
   // A check unit is one the entry reaches only through a check load (#load "FILE" #test;).
   {
     std::vector<bool> product(units.size(),false);std::vector<size_t> work{0};product[0]=true;
@@ -659,5 +1020,56 @@ std::string tree_path(const std::string &canonical) {
       canonical.compare(0, root.size(), root) == 0 && canonical[root.size()] == '/')
     return canonical.substr(root.size() + 1);
   return canonical;
+}
+
+bool package_foreign_admit(const File *file) {
+  if (!file || !file->src) return true;
+  const Source *src = file->src;
+  std::vector<coax_t_SU_PkgPolicy> policies;
+  std::vector<coax_string> syms;
+  policies.reserve(src->packages.size());
+  for (const PackageConfig &pc : src->packages) {
+    const int64_t off = (int64_t)syms.size();
+    for (const std::string &s : pc.foreign_symbols) {
+      syms.push_back({s.data(), (int64_t)s.size()});
+    }
+    policies.push_back({{pc.name.data(), (int64_t)pc.name.size()},
+                        pc.allow_foreign,
+                        pc.has_foreign_symbols,
+                        off,
+                        (int64_t)pc.foreign_symbols.size()});
+  }
+  const coax_rv_t_SU_PkgPolicy pol_view{policies.data(), (int64_t)policies.size()};
+  const coax_rv_string sym_view{syms.data(), (int64_t)syms.size()};
+
+  bool ok = true;
+  auto check_proc = [&](const ProcDecl *p) {
+    if (!p || p->origin || !p->foreign) return;
+    const SourceUnit *unit = source_unit_at(src, p->loc);
+    if (!unit || unit->packages.empty()) return;
+    const std::string sym(p->name.data, (size_t)p->name.count);
+    const coax_string sym_cs{sym.data(), (int64_t)sym.size()};
+    for (const std::string &pkg_name : unit->packages) {
+      const uint8_t verdict = SU_pkg_admit_foreign(
+          pol_view, sym_view, {pkg_name.data(), (int64_t)pkg_name.size()}, sym_cs);
+      if (verdict == 0) continue;
+      ok = false;
+      if (verdict == 1) {
+        error_at(src, p->loc, "E0617",
+                 "package '@" + pkg_name + "' is not permitted to declare #foreign procedure '" + sym + "'",
+                 "set allow_foreign = true under [packages." + pkg_name +
+                     "] in coax.toml (optionally with foreign_symbols = [\"" + sym + "\"]), or remove #foreign");
+      } else {
+        error_at(src, p->loc, "E0617",
+                 "#foreign symbol '" + sym + "' in package '@" + pkg_name + "' is not in foreign_symbols allowlist",
+                 "add \"" + sym + "\" to foreign_symbols under [packages." + pkg_name +
+                     "] in coax.toml, or remove #foreign");
+      }
+      break;
+    }
+  };
+  for (const ProcDecl *p : file->procs) check_proc(p);
+  for (const ProcDecl *p : file->generics) check_proc(p);
+  return ok;
 }
 } // namespace coax

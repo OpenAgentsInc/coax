@@ -719,6 +719,20 @@ static bool trust_report(const Source *, const File *file, const EmitOptions &op
   std::vector<uint8_t> reached(n, 0u), root_recursive(n, 0u);
   size_t pool_cap = std::max<size_t>(256, n * 8), str_cap = std::max<size_t>(256, n * 2);
   size_t span_cap = std::max<size_t>(64, n), eq_cap = 256, sig_cap = 4096, out_cap = 65536;
+  std::vector<coax_string> unit_pkgs;
+  unit_pkgs.reserve(file->src->units.size());
+  for (const auto &u : file->src->units) {
+    unit_pkgs.push_back(u->packages.empty() ? coax_string{nullptr, 0} : pass_cstr(u->packages[0]));
+  }
+  std::vector<coax_t_EFR_PkgGrant> pkg_grants;
+  std::vector<coax_string> pkg_syms;
+  pkg_grants.reserve(file->src->packages.size());
+  for (const PackageConfig &pc : file->src->packages) {
+    const int64_t off = (int64_t)pkg_syms.size();
+    for (const std::string &s : pc.foreign_symbols) pkg_syms.push_back(pass_cstr(s));
+    pkg_grants.push_back({pass_cstr(pc.name), pass_cstr(pc.dir), pc.allow_foreign, pc.has_foreign_symbols, off,
+                          (int64_t)pc.foreign_symbols.size()});
+  }
   const std::string ver(COAX_RELEASE_VERSION);
   for (int attempt = 0; attempt < 12; attempt++) {
     std::vector<int64_t> fw_pool(pool_cap);
@@ -726,9 +740,11 @@ static bool trust_report(const Source *, const File *file, const EmitOptions &op
     std::vector<uint8_t> sig_scratch(sig_cap), out_buf(out_cap);
     std::vector<coax_t_EFR_Span> spans_buf(span_cap);
     std::vector<coax_t_EFR_EqMutant> eq_buf(eq_cap);
-    const auto rr = EFR_render_trust(
+    const auto rr = EFR_render_trust_with_packages(
         pin.types, pin.nodes, {pin.units.data(), (int64_t)pin.units.size()},
         {pin.unit_texts.data(), (int64_t)pin.unit_texts.size()}, {pin.unit_shas.data(), (int64_t)pin.unit_shas.size()},
+        {unit_pkgs.data(), (int64_t)unit_pkgs.size()},
+        {pkg_grants.data(), (int64_t)pkg_grants.size()}, {pkg_syms.data(), (int64_t)pkg_syms.size()},
         {pin.first_lines.data(), (int64_t)pin.first_lines.size()}, {pin.gens.data(), (int64_t)pin.gens.size()},
         {facts.procs.data(), (int64_t)facts.procs.size()}, pass_rv_bool(is_check),
         {facts.edges.data(), (int64_t)facts.edges.size()}, {facts.sites.data(), (int64_t)facts.sites.size()},
@@ -4993,8 +5009,8 @@ static bool import_protos(Source *src, const EmitOptions &opts, std::vector<Toke
   }
   src->original_text = src->text;
   std::string generated;
-  std::unordered_map<std::string, std::string> proto_pkgs;
-  for (const auto &kv : src->packages) proto_pkgs[kv.first] = kv.second;
+  std::unordered_map<std::string, PackageConfig> proto_pkgs;
+  for (const auto &pc : src->packages) proto_pkgs[pc.name] = pc;
   for (const Request &r : requests) {
     std::filesystem::path path;
     if (!r.path.empty() && r.path[0] == '@') {
@@ -7148,12 +7164,26 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
   SkeletonNow skeleton;
   SkeletonJob changed_bodies;
   if (ok && serve_request() && !check_cache_disabled() && !parsed && !mutation_lowering && !g_timings.on() && g_semantic.path.empty() && g_evidence.path.empty() && !opts.goals && !opts.lock_syscalls && opts.emit_sandbox_dir.empty() && opts.sandbox_target.empty() && !skeleton_off()) {
+    std::string pkg_opts;
+    for (const PackageConfig &pc : src->packages) {
+      pkg_opts += ";" + pc.name + ":" + (pc.allow_foreign ? "1" : "0") + ":";
+      if (pc.has_foreign_symbols) {
+        pkg_opts += "[";
+        for (size_t si = 0; si < pc.foreign_symbols.size(); si++) {
+          if (si > 0) pkg_opts += ",";
+          pkg_opts += pc.foreign_symbols[si];
+        }
+        pkg_opts += "]";
+      } else {
+        pkg_opts += "*";
+      }
+    }
     const std::string options = "library=" + std::to_string(library) + " metal=" + std::to_string(opts.metal) + " quantity_device=" + std::to_string(opts.quantity_device) +
                                 " freestanding=" + std::to_string(opts.freestanding) + " no_float=" + std::to_string(opts.no_float) +
                                 " bpf=" + std::to_string(opts.bpf) +
                                 " development=" + std::to_string(opts.development) + " profile=" + std::to_string(opts.profile_identity) +
                                 " near=" + std::to_string(capacity_near_percent()) + " library_checks=" + std::to_string(g_library_checks) +
-                                " run_checks=" + std::to_string(run_checks);
+                                " run_checks=" + std::to_string(run_checks) + " pkg_foreign=" + pkg_opts;
     if (skeleton_make(src, tokens, options, &skeleton)) skeleton_start(&changed_bodies, src, tokens, skeleton, opts, library);
   }
   // The changed bodies' errors are the whole check's: report them and stop.
@@ -7193,6 +7223,7 @@ static bool front_end(const char *path, Source *src, Arena *arena, File *file, c
     else {TimedPhase phase{"check"};ok=check(arena,file,mutation_lowering);}
     g_before_checker = nullptr;
     changed_bodies.stop();
+    if(ok)ok=package_foreign_admit(file);
     if(ok && !opts.goals && !file->has_holes && skeleton.made) {skeleton_passed(&skeleton,tokens,file);serve_keep_passed(tree_path(src->units[0]->canonical),std::make_shared<PassedSkeleton>(std::move(skeleton.skeleton)));}
     if(ok)ok=check_unit_calls(file);
     if(ok)ok=inline_notes(file);

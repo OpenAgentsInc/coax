@@ -355,6 +355,29 @@ int main(void) {
     pair[1].kind=8;
     assert(!SU_scan((coax_v_t_SU_Token){pair,2},(coax_v_t_SU_Load){loads,1}).balanced);
   }
+  assert(SU_pkg_name_valid((coax_string){"coax",4}));
+  assert(!SU_pkg_name_valid((coax_string){"Bad",3}));
+  assert(SU_pkg_effective_allow_foreign((coax_string){"coax",4},0,0));
+  assert(!SU_pkg_effective_allow_foreign((coax_string){"ffi",3},0,0));
+  assert(SU_pkg_effective_allow_foreign((coax_string){"ffi",3},1,1));
+  coax_string raw_syms[3] = {{"z_fn",4},{"a_fn",4},{"z_fn",4}};
+  coax_string norm_syms[3] = {0};
+  assert(SU_pkg_normalize_symbols((coax_rv_string){raw_syms,3},(coax_v_string){norm_syms,3}) == 2);
+  assert(norm_syms[0].count == 4 && norm_syms[0].data[0] == 'a');
+  assert(norm_syms[1].count == 4 && norm_syms[1].data[0] == 'z');
+  coax_t_SU_PkgPolicy pols[2] = {
+    {.name={"core",4},.allow_foreign=0,.has_foreign_symbols=0,.sym_offset=0,.sym_count=0},
+    {.name={"ffi",3},.allow_foreign=1,.has_foreign_symbols=1,.sym_offset=0,.sym_count=2},
+  };
+  assert(SU_pkg_admit_foreign((coax_rv_t_SU_PkgPolicy){pols,2},(coax_rv_string){norm_syms,2},(coax_string){"",0},(coax_string){"any_c",5}) == 0);
+  assert(SU_pkg_admit_foreign((coax_rv_t_SU_PkgPolicy){pols,2},(coax_rv_string){norm_syms,2},(coax_string){"coax",4},(coax_string){"any_c",5}) == 0);
+  assert(SU_pkg_admit_foreign((coax_rv_t_SU_PkgPolicy){pols,2},(coax_rv_string){norm_syms,2},(coax_string){"core",4},(coax_string){"a_fn",4}) == 1);
+  assert(SU_pkg_admit_foreign((coax_rv_t_SU_PkgPolicy){pols,2},(coax_rv_string){norm_syms,2},(coax_string){"ffi",3},(coax_string){"a_fn",4}) == 0);
+  assert(SU_pkg_admit_foreign((coax_rv_t_SU_PkgPolicy){pols,2},(coax_rv_string){norm_syms,2},(coax_string){"ffi",3},(coax_string){"other",5}) == 2);
+  coax_t_SU_PkgEdge edges[3] = {{0,1,0},{1,2,-1},{1,3,1}};
+  _Bool reached[4] = {0};
+  assert(SU_pkg_propagate(4,(coax_rv_t_SU_PkgEdge){edges,3},0,(coax_v_bool){reached,4}));
+  assert(!reached[0] && reached[1] && reached[2] && !reached[3]);
   return 0;
 }''')
         # The seed is the same Coax module, independently exercised as native C.

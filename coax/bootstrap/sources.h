@@ -26,6 +26,8 @@ typedef struct coax_t_SU_Export coax_t_SU_Export;
 typedef struct coax_t_SU_Exports coax_t_SU_Exports;
 typedef struct coax_t_SU_Visit coax_t_SU_Visit;
 typedef struct coax_t_SU_CheckSpan coax_t_SU_CheckSpan;
+typedef struct coax_t_SU_PkgPolicy coax_t_SU_PkgPolicy;
+typedef struct coax_t_SU_PkgEdge coax_t_SU_PkgEdge;
 #ifdef COAX_coax_t_SU_Scan_DEFINED
 #ifndef COAX_SCHEMA_coax_t_SU_Scan_31343a636f61782d632d747970652d7631363a73747275637431343a636f61785f745f53555f5363616e323a3634313a38313a39353a636f756e74373a696e7436345f74313a30393a617574686f72697479353a5f426f6f6c313a38353a6572726f72383a75696e7433325f74323a3132363a6f6666736574373a696e7436345f74323a3136383a62616c616e636564353a5f426f6f6c323a3234363a636c61696d73353a5f426f6f6c323a3235353a6f776e657231313a636f61785f737472696e67323a333231313a6f776e65725f626567696e373a696e7436345f74323a3438393a6f776e65725f656e64373a696e7436345f74323a3536
 #error "incompatible Coax C type coax_t_SU_Scan"
@@ -143,6 +145,60 @@ typedef struct { coax_string *data; int64_t count; } coax_v_string;
 #define COAX_SCHEMA_coax_v_u8_31343a636f61782d632d747970652d7631343a76696577393a636f61785f765f7538323a3136313a38373a75696e74385f74
 typedef struct { uint8_t *data; int64_t count; } coax_v_u8;
 #endif
+#ifdef COAX_coax_rv_string_DEFINED
+#ifndef COAX_SCHEMA_coax_rv_string_31343a636f61782d632d747970652d7631343a7669657731343a636f61785f72765f737472696e67323a3136313a3831313a636f61785f737472696e67
+#error "incompatible Coax C type coax_rv_string"
+#endif
+#else
+#define COAX_coax_rv_string_DEFINED
+#define COAX_SCHEMA_coax_rv_string_31343a636f61782d632d747970652d7631343a7669657731343a636f61785f72765f737472696e67323a3136313a3831313a636f61785f737472696e67
+typedef struct { const coax_string *data; int64_t count; } coax_rv_string;
+#endif
+#ifdef COAX_coax_t_SU_PkgPolicy_DEFINED
+#ifndef COAX_SCHEMA_coax_t_SU_PkgPolicy_31343a636f61782d632d747970652d7631363a73747275637431393a636f61785f745f53555f506b67506f6c696379323a3430313a38313a35343a6e616d6531313a636f61785f737472696e67313a3031333a616c6c6f775f666f726569676e353a5f426f6f6c323a313631393a6861735f666f726569676e5f73796d626f6c73353a5f426f6f6c323a313731303a73796d5f6f6666736574373a696e7436345f74323a3234393a73796d5f636f756e74373a696e7436345f74323a3332
+#error "incompatible Coax C type coax_t_SU_PkgPolicy"
+#endif
+#else
+#define COAX_coax_t_SU_PkgPolicy_DEFINED
+#define COAX_SCHEMA_coax_t_SU_PkgPolicy_31343a636f61782d632d747970652d7631363a73747275637431393a636f61785f745f53555f506b67506f6c696379323a3430313a38313a35343a6e616d6531313a636f61785f737472696e67313a3031333a616c6c6f775f666f726569676e353a5f426f6f6c323a313631393a6861735f666f726569676e5f73796d626f6c73353a5f426f6f6c323a313731303a73796d5f6f6666736574373a696e7436345f74323a3234393a73796d5f636f756e74373a696e7436345f74323a3332
+struct coax_t_SU_PkgPolicy { coax_string name; _Bool allow_foreign; _Bool has_foreign_symbols; int64_t sym_offset; int64_t sym_count; };
+#endif
+#ifdef COAX_coax_rv_t_SU_PkgPolicy_DEFINED
+#ifndef COAX_SCHEMA_coax_rv_t_SU_PkgPolicy_31343a636f61782d632d747970652d7631343a7669657732323a636f61785f72765f745f53555f506b67506f6c696379323a3136313a3831393a636f61785f745f53555f506b67506f6c696379
+#error "incompatible Coax C type coax_rv_t_SU_PkgPolicy"
+#endif
+#else
+#define COAX_coax_rv_t_SU_PkgPolicy_DEFINED
+#define COAX_SCHEMA_coax_rv_t_SU_PkgPolicy_31343a636f61782d632d747970652d7631343a7669657732323a636f61785f72765f745f53555f506b67506f6c696379323a3136313a3831393a636f61785f745f53555f506b67506f6c696379
+typedef struct { const coax_t_SU_PkgPolicy *data; int64_t count; } coax_rv_t_SU_PkgPolicy;
+#endif
+#ifdef COAX_coax_t_SU_PkgEdge_DEFINED
+#ifndef COAX_SCHEMA_coax_t_SU_PkgEdge_31343a636f61782d632d747970652d7631363a73747275637431373a636f61785f745f53555f506b6745646765323a3234313a38313a33393a66726f6d5f756e6974373a696e7436345f74313a30373a746f5f756e6974373a696e7436345f74313a38383a656467655f706b67373a696e7436345f74323a3136
+#error "incompatible Coax C type coax_t_SU_PkgEdge"
+#endif
+#else
+#define COAX_coax_t_SU_PkgEdge_DEFINED
+#define COAX_SCHEMA_coax_t_SU_PkgEdge_31343a636f61782d632d747970652d7631363a73747275637431373a636f61785f745f53555f506b6745646765323a3234313a38313a33393a66726f6d5f756e6974373a696e7436345f74313a30373a746f5f756e6974373a696e7436345f74313a38383a656467655f706b67373a696e7436345f74323a3136
+struct coax_t_SU_PkgEdge { int64_t from_unit; int64_t to_unit; int64_t edge_pkg; };
+#endif
+#ifdef COAX_coax_rv_t_SU_PkgEdge_DEFINED
+#ifndef COAX_SCHEMA_coax_rv_t_SU_PkgEdge_31343a636f61782d632d747970652d7631343a7669657732303a636f61785f72765f745f53555f506b6745646765323a3136313a3831373a636f61785f745f53555f506b6745646765
+#error "incompatible Coax C type coax_rv_t_SU_PkgEdge"
+#endif
+#else
+#define COAX_coax_rv_t_SU_PkgEdge_DEFINED
+#define COAX_SCHEMA_coax_rv_t_SU_PkgEdge_31343a636f61782d632d747970652d7631343a7669657732303a636f61785f72765f745f53555f506b6745646765323a3136313a3831373a636f61785f745f53555f506b6745646765
+typedef struct { const coax_t_SU_PkgEdge *data; int64_t count; } coax_rv_t_SU_PkgEdge;
+#endif
+#ifdef COAX_coax_v_bool_DEFINED
+#ifndef COAX_SCHEMA_coax_v_bool_31343a636f61782d632d747970652d7631343a7669657731313a636f61785f765f626f6f6c323a3136313a38353a5f426f6f6c
+#error "incompatible Coax C type coax_v_bool"
+#endif
+#else
+#define COAX_coax_v_bool_DEFINED
+#define COAX_SCHEMA_coax_v_bool_31343a636f61782d632d747970652d7631343a7669657731313a636f61785f765f626f6f6c323a3136313a38353a5f426f6f6c
+typedef struct { _Bool *data; int64_t count; } coax_v_bool;
+#endif
 COAX_LAYOUT(sizeof(coax_t_SU_Token) == 40 && COAX_ALIGNOF(coax_t_SU_Token) == 8, "layout of SU_Token");
 COAX_LAYOUT(offsetof(coax_t_SU_Token, kind) == 0, "offset of SU_Token.kind");
 COAX_LAYOUT(offsetof(coax_t_SU_Token, text) == 8, "offset of SU_Token.text");
@@ -180,6 +236,16 @@ COAX_LAYOUT(offsetof(coax_t_SU_Visit, action) == 8, "offset of SU_Visit.action")
 COAX_LAYOUT(sizeof(coax_t_SU_CheckSpan) == 16 && COAX_ALIGNOF(coax_t_SU_CheckSpan) == 8, "layout of SU_CheckSpan");
 COAX_LAYOUT(offsetof(coax_t_SU_CheckSpan, first) == 0, "offset of SU_CheckSpan.first");
 COAX_LAYOUT(offsetof(coax_t_SU_CheckSpan, last) == 8, "offset of SU_CheckSpan.last");
+COAX_LAYOUT(sizeof(coax_t_SU_PkgPolicy) == 40 && COAX_ALIGNOF(coax_t_SU_PkgPolicy) == 8, "layout of SU_PkgPolicy");
+COAX_LAYOUT(offsetof(coax_t_SU_PkgPolicy, name) == 0, "offset of SU_PkgPolicy.name");
+COAX_LAYOUT(offsetof(coax_t_SU_PkgPolicy, allow_foreign) == 16, "offset of SU_PkgPolicy.allow_foreign");
+COAX_LAYOUT(offsetof(coax_t_SU_PkgPolicy, has_foreign_symbols) == 17, "offset of SU_PkgPolicy.has_foreign_symbols");
+COAX_LAYOUT(offsetof(coax_t_SU_PkgPolicy, sym_offset) == 24, "offset of SU_PkgPolicy.sym_offset");
+COAX_LAYOUT(offsetof(coax_t_SU_PkgPolicy, sym_count) == 32, "offset of SU_PkgPolicy.sym_count");
+COAX_LAYOUT(sizeof(coax_t_SU_PkgEdge) == 24 && COAX_ALIGNOF(coax_t_SU_PkgEdge) == 8, "layout of SU_PkgEdge");
+COAX_LAYOUT(offsetof(coax_t_SU_PkgEdge, from_unit) == 0, "offset of SU_PkgEdge.from_unit");
+COAX_LAYOUT(offsetof(coax_t_SU_PkgEdge, to_unit) == 8, "offset of SU_PkgEdge.to_unit");
+COAX_LAYOUT(offsetof(coax_t_SU_PkgEdge, edge_pkg) == 16, "offset of SU_PkgEdge.edge_pkg");
 
 _Bool SU_check_required(_Bool authority, _Bool entry, _Bool mutation);
 coax_t_SU_Scan SU_scan(coax_v_t_SU_Token tokens, coax_v_t_SU_Load out);
@@ -203,8 +269,17 @@ _Bool SU_digest_valid(coax_string d);
 int64_t SU_digest_cmp(coax_string a, coax_string b);
 _Bool SU_digests_sorted(coax_v_string ds);
 int64_t SU_revision_text(uint8_t kind, coax_v_string own, coax_v_string deps, coax_v_u8 out);
+int64_t SU_pkg_limit(void);
+int64_t SU_foreign_sym_limit(void);
+_Bool SU_pkg_name_valid(coax_string name);
+_Bool SU_pkg_default_allow_foreign(coax_string name);
+_Bool SU_pkg_effective_allow_foreign(coax_string name, _Bool has_explicit, _Bool explicit_allow);
+int64_t SU_pkg_normalize_symbols(coax_rv_string raw_syms, coax_v_string out_syms);
+uint8_t SU_pkg_admit_foreign(coax_rv_t_SU_PkgPolicy pkgs, coax_rv_string syms, coax_string pkg_name, coax_string c_symbol);
+_Bool SU_pkg_propagate(int64_t unit_count, coax_rv_t_SU_PkgEdge edges, int64_t target_pkg, coax_v_bool reached);
 void coax_default_t_SU_Scan(coax_t_SU_Scan *p);
 void coax_default_t_SU_Visit(coax_t_SU_Visit *p);
+void coax_default_t_SU_PkgEdge(coax_t_SU_PkgEdge *p);
 
 #ifdef __cplusplus
 }

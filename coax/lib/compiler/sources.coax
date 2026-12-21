@@ -12,6 +12,8 @@ SU_Visit :: struct {index:int= -1;action:u8;}
 // A file-scope #test or #forall: the indices of its directive and of its
 // block's closing brace in the scanned tokens.
 SU_CheckSpan :: struct {first:int;last:int;}
+SU_PkgPolicy :: struct {name:string;allow_foreign:bool;has_foreign_symbols:bool;sym_offset:int;sym_count:int;}
+SU_PkgEdge :: struct {from_unit:int;to_unit:int;edge_pkg:int= -1;}
 // The source graph's limits. Each is a stated memory bound, not a function of
 // the input, because they bound the input itself: 64 MiB of source text in at
 // most 4096 units, a load chain at most 32 units deep (each active unit holds a
@@ -22,6 +24,12 @@ SU_MAX_DEPTH :: 32;
 SU_MAX_BYTES :: 67108864;
 SU_MAX_LOADS :: 512;
 SU_MAX_EXPORTS :: 512;
+SU_MAX_PACKAGES :: 256;
+SU_MAX_FOREIGN_SYMBOLS :: 4096;
+SU_FOREIGN_OK :: cast(u8) 0;
+SU_FOREIGN_PACKAGE_DENIED :: cast(u8) 1;
+SU_FOREIGN_SYMBOL_DENIED :: cast(u8) 2;
+SU_FOREIGN_INVALID :: cast(u8) 3;
 
 #test "a top-level load retains its path and source span" {
  t:=[4] SU_Token.[SU_Token.{kind=6,text="load",begin=2,end=7},SU_Token.{kind=5,text="part.coax",begin=8,end=19},SU_Token.{kind=15,begin=19,end=20},SU_Token.{}];
@@ -412,6 +420,119 @@ SU_check_required :: (authority:bool,entry:bool,mutation:bool)->bool #export_c #
 #forall "a loaded unit's checks leave the consumer only when they checked alone and nothing makes them stay" root:bool, authority:bool, proto:bool, alone:bool {
  #assert SU_library_checks(root,authority,proto,alone)==(alone && !root && !authority && !proto);
 }
+#forall "package names start with a-z and continue with a-z, 0-9, '-' or '_'" c:u8 {
+ first:=[1] u8.[c];rest:=[2] u8.['a',c];
+ lower:=c>='a' && c<='z';
+ #assert SU_pkg_name_valid(cast(string) first[..])==lower;
+ #assert SU_pkg_name_valid(cast(string) rest[..])==(lower || (c>='0' && c<='9') || c=='-' || c=='_');
+}
+#test "package name length bounds, non-letter starts and default foreign policy" {
+ #assert !SU_pkg_name_valid("") && !SU_pkg_name_valid("0pkg") && !SU_pkg_name_valid("-pkg") && !SU_pkg_name_valid("_pkg") && !SU_pkg_name_valid("Pkg");
+ #assert SU_pkg_name_valid("a") && SU_pkg_name_valid("coax") && SU_pkg_name_valid("my-pkg_2");
+ long:[65] u8;for i:0..<65 {long[i]='p';}
+ #assert SU_pkg_name_valid(cast(string) long[0..<64]) && !SU_pkg_name_valid(cast(string) long[..]);
+ #assert SU_pkg_limit()==256 && SU_foreign_sym_limit()==4096;
+ #assert SU_pkg_default_allow_foreign("coax") && !SU_pkg_default_allow_foreign("") && !SU_pkg_default_allow_foreign("coax2") && !SU_pkg_default_allow_foreign("core");
+}
+#forall "package foreign-symbol admission covers local, @coax, unlisted, allow_foreign and symbol pinlists" allow:bool, pinned:bool {
+ syms:=[3] string.["pad_before","sym_a","sym_b"];
+ pkgs:=[1] SU_PkgPolicy.[SU_PkgPolicy.{name="ext",allow_foreign=allow,has_foreign_symbols=pinned,sym_offset=1,sym_count=2}];
+ // Local root files (empty package) and unconfigured @coax are admitted; unconfigured non-@coax is denied.
+ #assert SU_pkg_admit_foreign(pkgs[..],syms[..],"","any_sym")==SU_FOREIGN_OK;
+ #assert SU_pkg_admit_foreign(pkgs[..],syms[..],"coax","any_sym")==SU_FOREIGN_OK;
+ #assert SU_pkg_admit_foreign(pkgs[..],syms[..],"unlisted","any_sym")==SU_FOREIGN_PACKAGE_DENIED;
+ r_ok:=SU_pkg_admit_foreign(pkgs[..],syms[..],"ext","sym_a");
+ r_ok2:=SU_pkg_admit_foreign(pkgs[..],syms[..],"ext","sym_b");
+ r_pad:=SU_pkg_admit_foreign(pkgs[..],syms[..],"ext","pad_before");
+ r_miss:=SU_pkg_admit_foreign(pkgs[..],syms[..],"ext","sym_c");
+ if !allow {
+  #assert r_ok==SU_FOREIGN_PACKAGE_DENIED && r_ok2==SU_FOREIGN_PACKAGE_DENIED && r_pad==SU_FOREIGN_PACKAGE_DENIED && r_miss==SU_FOREIGN_PACKAGE_DENIED;
+ } else if !pinned {
+  #assert r_ok==SU_FOREIGN_OK && r_ok2==SU_FOREIGN_OK && r_pad==SU_FOREIGN_OK && r_miss==SU_FOREIGN_OK;
+ } else {
+  #assert r_ok==SU_FOREIGN_OK && r_ok2==SU_FOREIGN_OK && r_pad==SU_FOREIGN_SYMBOL_DENIED && r_miss==SU_FOREIGN_SYMBOL_DENIED;
+ }
+}
+#test "package foreign-symbol admission restricts configured @coax, empty pinlists and malformed inputs" {
+ syms:=[2] string.["allowed_1","allowed_2"];
+ coax_deny:=[1] SU_PkgPolicy.[SU_PkgPolicy.{name="coax",allow_foreign=false}];
+ #assert SU_pkg_admit_foreign(coax_deny[..],syms[..],"coax","allowed_1")==SU_FOREIGN_PACKAGE_DENIED;
+ coax_pin:=[1] SU_PkgPolicy.[SU_PkgPolicy.{name="coax",allow_foreign=true,has_foreign_symbols=true,sym_offset=0,sym_count=1}];
+ #assert SU_pkg_admit_foreign(coax_pin[..],syms[..],"coax","allowed_1")==SU_FOREIGN_OK;
+ #assert SU_pkg_admit_foreign(coax_pin[..],syms[..],"coax","allowed_2")==SU_FOREIGN_SYMBOL_DENIED;
+ empty_pin:=[1] SU_PkgPolicy.[SU_PkgPolicy.{name="ext",allow_foreign=true,has_foreign_symbols=true,sym_offset=2,sym_count=0}];
+ #assert SU_pkg_admit_foreign(empty_pin[..],syms[..],"ext","allowed_1")==SU_FOREIGN_SYMBOL_DENIED;
+ // Invalid identifier, invalid package name and invalid slice bounds fail closed with SU_FOREIGN_INVALID.
+ #assert SU_pkg_admit_foreign(coax_pin[..],syms[..],"","")==SU_FOREIGN_INVALID;
+ #assert SU_pkg_admit_foreign(coax_pin[..],syms[..],"","1bad")==SU_FOREIGN_INVALID;
+ #assert SU_pkg_admit_foreign(coax_pin[..],syms[..],"BadPkg","allowed_1")==SU_FOREIGN_INVALID;
+ bad_off:=[1] SU_PkgPolicy.[SU_PkgPolicy.{name="ext",allow_foreign=true,sym_offset= -1,sym_count=1}];
+ #assert SU_pkg_admit_foreign(bad_off[..],syms[..],"ext","allowed_1")==SU_FOREIGN_INVALID;
+ bad_cnt:=[1] SU_PkgPolicy.[SU_PkgPolicy.{name="ext",allow_foreign=true,sym_offset=0,sym_count= -1}];
+ #assert SU_pkg_admit_foreign(bad_cnt[..],syms[..],"ext","allowed_1")==SU_FOREIGN_INVALID;
+ bad_end:=[1] SU_PkgPolicy.[SU_PkgPolicy.{name="ext",allow_foreign=true,sym_offset=1,sym_count=2}];
+ #assert SU_pkg_admit_foreign(bad_end[..],syms[..],"ext","allowed_1")==SU_FOREIGN_INVALID;
+ exact_end:=[1] SU_PkgPolicy.[SU_PkgPolicy.{name="ext",allow_foreign=true,has_foreign_symbols=true,sym_offset=1,sym_count=1}];
+ #assert SU_pkg_admit_foreign(exact_end[..],syms[..],"ext","allowed_2")==SU_FOREIGN_OK;
+}
+#forall "transitive package propagation is independent of load-edge order" rev:bool {
+ // u0 -(@pkg0)-> u1 -(rel)-> u2 -(rel)-> u3; u1 -(@pkg1)-> u4 -(rel)-> u5; u0 -(rel)-> u6
+ fwd:=[6] SU_PkgEdge.[
+  SU_PkgEdge.{from_unit=2,to_unit=3,edge_pkg= -1},
+  SU_PkgEdge.{from_unit=1,to_unit=2,edge_pkg= -1},
+  SU_PkgEdge.{from_unit=0,to_unit=1,edge_pkg=0},
+  SU_PkgEdge.{from_unit=1,to_unit=4,edge_pkg=1},
+  SU_PkgEdge.{from_unit=4,to_unit=5,edge_pkg= -1},
+  SU_PkgEdge.{from_unit=0,to_unit=6,edge_pkg= -1}
+ ];
+ edges:=[6] SU_PkgEdge.[fwd[0],fwd[1],fwd[2],fwd[3],fwd[4],fwd[5]];
+ if rev {for i:0..<6 {edges[i]=fwd[5-i];}}
+ r0:=[7] bool.[true,true,true,true,true,true,true];
+ #assert SU_pkg_propagate(7,edges[..],0,r0[..]);
+ #assert !r0[0] && r0[1] && r0[2] && r0[3] && !r0[4] && !r0[5] && !r0[6];
+ r1:=[7] bool.[true,true,true,true,true,true,true];
+ #assert SU_pkg_propagate(7,edges[..],1,r1[..]);
+ #assert !r1[0] && !r1[1] && !r1[2] && !r1[3] && r1[4] && r1[5] && !r1[6];
+}
+#test "package propagation bounds and invalid edge rejection" {
+ r:[3] bool;e_empty:[1] SU_PkgEdge;
+ #assert SU_pkg_propagate(0,e_empty[0..<0],0,r[0..<0]);
+ #assert !SU_pkg_propagate(-1,e_empty[0..<0],0,r[..]);
+ #assert !SU_pkg_propagate(2,e_empty[0..<0],-1,r[..]);
+ #assert !SU_pkg_propagate(3,e_empty[0..<0],0,r[0..<2]);
+ #assert SU_pkg_propagate(3,e_empty[0..<0],0,r[0..<3]);
+ bad1:=[1] SU_PkgEdge.[SU_PkgEdge.{from_unit= -1,to_unit=0,edge_pkg=0}];
+ bad2:=[1] SU_PkgEdge.[SU_PkgEdge.{from_unit=3,to_unit=0,edge_pkg=0}];
+ bad3:=[1] SU_PkgEdge.[SU_PkgEdge.{from_unit=0,to_unit= -1,edge_pkg=0}];
+ bad4:=[1] SU_PkgEdge.[SU_PkgEdge.{from_unit=0,to_unit=3,edge_pkg=0}];
+ bad5:=[1] SU_PkgEdge.[SU_PkgEdge.{from_unit=0,to_unit=1,edge_pkg= -2}];
+ #assert !SU_pkg_propagate(3,bad1[..],0,r[..]) && !SU_pkg_propagate(3,bad2[..],0,r[..]);
+ #assert !SU_pkg_propagate(3,bad3[..],0,r[..]) && !SU_pkg_propagate(3,bad4[..],0,r[..]) && !SU_pkg_propagate(3,bad5[..],0,r[..]);
+ ok_lo:=[1] SU_PkgEdge.[SU_PkgEdge.{from_unit=2,to_unit=0,edge_pkg=0}];
+ #assert SU_pkg_propagate(3,ok_lo[..],0,r[..]) && r[0] && !r[1] && !r[2];
+ ok_hi:=[1] SU_PkgEdge.[SU_PkgEdge.{from_unit=0,to_unit=2,edge_pkg=0}];
+ #assert SU_pkg_propagate(3,ok_hi[..],0,r[..]) && !r[0] && !r[1] && r[2];
+}
+#forall "effective allow_foreign honors explicit setting and defaults only @coax to true" is_coax:bool, has_exp:bool, exp_val:bool {
+ pkg:=ifx is_coax then "coax" else "ext_pkg";
+ want:=ifx has_exp then exp_val else is_coax;
+ #assert SU_pkg_effective_allow_foreign(pkg,has_exp,exp_val)==want;
+}
+#test "foreign symbol normalization validates identifiers, sorts ascending, deduplicates and checks capacity" {
+ out:[4] string;empty:[1] string;
+ #assert SU_pkg_normalize_symbols(empty[0..<0],out[0..<0])==0;
+ raw:=[6] string.["z_sym","t_sym","m_sym","a_sym","a_sym","z_sym"];
+ #assert SU_pkg_normalize_symbols(raw[..],out[..])==4;
+ #assert out[0]=="a_sym" && out[1]=="m_sym" && out[2]=="t_sym" && out[3]=="z_sym";
+ // Capacity 3 is too small for 4 unique symbols, even though raw has duplicates.
+ #assert SU_pkg_normalize_symbols(raw[..],out[0..<3])== -1;
+ bad_empty:=[2] string.["ok_sym",""];
+ bad_digit:=[2] string.["ok_sym","9bad"];
+ bad_space:=[2] string.["ok_sym","a b"];
+ #assert SU_pkg_normalize_symbols(bad_empty[..],out[..])== -1;
+ #assert SU_pkg_normalize_symbols(bad_digit[..],out[..])== -1;
+ #assert SU_pkg_normalize_symbols(bad_space[..],out[..])== -1;
+}
 // Implementations follow only after their checks have been written.
 SU_scan :: (tokens:[] SU_Token,out:[] SU_Load)->SU_Scan #export_c #effects(all) {
  r:SU_Scan;stack:[128] u32;depth:=0;i:=0;
@@ -613,4 +734,76 @@ SU_revision_text :: (kind:u8,own:[] string,deps:[] string,out:[] u8)->int #expor
  out[n]='-';out[n+1]='\n';n+=2;
  for d:deps {for c:d {out[n]=c;n+=1;}out[n]='\n';n+=1;}
  return n;
+}
+SU_pkg_limit :: ()->int #export_c #effects(all) {return SU_MAX_PACKAGES;}
+SU_foreign_sym_limit :: ()->int #export_c #effects(all) {return SU_MAX_FOREIGN_SYMBOLS;}
+SU_pkg_name_valid :: (name:string)->bool #export_c #effects(all) {
+ if name.count==0 || name.count>64 {return false;}
+ for c, i:name {
+  lower:=c>='a' && c<='z';
+  if i==0 {if !lower {return false;}continue;}
+  if !lower && !(c>='0' && c<='9') && c!='-' && c!='_' {return false;}
+ }
+ return true;
+}
+SU_pkg_default_allow_foreign :: (name:string)->bool #export_c #effects(all) {
+ return name=="coax";
+}
+SU_pkg_effective_allow_foreign :: (name:string,has_explicit:bool,explicit_allow:bool)->bool #export_c #effects(all) {
+ return ifx has_explicit then explicit_allow else SU_pkg_default_allow_foreign(name);
+}
+SU_pkg_normalize_symbols :: (raw_syms:[] const string,out_syms:[] string)->int #export_c #effects(all) {
+ n:=0;
+ for s:raw_syms {
+  if !SU_ident_valid(s) {return -1;}
+  dup:=false;ins:=n;
+  for i:0..<n {
+   cmp:=SU_digest_cmp(s,out_syms[i]);
+   if cmp==0 {dup=true;break;}
+   if cmp== -1 {ins=i;break;}
+  }
+  if !dup {
+   if n>=out_syms.count {return -1;}
+   k:=n;
+   while k>ins {out_syms[k]=out_syms[k-1];k-=1;}
+   out_syms[ins]=s;n+=1;
+  }
+ }
+ return n;
+}
+SU_pkg_admit_foreign :: (pkgs:[] const SU_PkgPolicy,syms:[] const string,pkg_name:string,c_symbol:string)->u8 #export_c #effects(all) {
+ if !SU_ident_valid(c_symbol) {return SU_FOREIGN_INVALID;}
+ if pkg_name.count==0 {return SU_FOREIGN_OK;}
+ if !SU_pkg_name_valid(pkg_name) {return SU_FOREIGN_INVALID;}
+ for p:pkgs {
+  if p.name==pkg_name {
+   if p.sym_offset<0 || p.sym_count<0 || p.sym_offset>syms.count-p.sym_count {return SU_FOREIGN_INVALID;}
+   if !p.allow_foreign {return SU_FOREIGN_PACKAGE_DENIED;}
+   if !p.has_foreign_symbols {return SU_FOREIGN_OK;}
+   for i:0..<p.sym_count {
+    if syms[p.sym_offset+i]==c_symbol {return SU_FOREIGN_OK;}
+   }
+   return SU_FOREIGN_SYMBOL_DENIED;
+  }
+ }
+ if SU_pkg_default_allow_foreign(pkg_name) {return SU_FOREIGN_OK;}
+ return SU_FOREIGN_PACKAGE_DENIED;
+}
+SU_pkg_propagate :: (unit_count:int,edges:[] const SU_PkgEdge,target_pkg:int,reached:[] bool)->bool #export_c #effects(all) {
+ if unit_count<0 || target_pkg<0 || reached.count<unit_count {return false;}
+ for i:0..<unit_count {reached[i]=false;}
+ for e:edges {
+  if e.from_unit<0 || e.from_unit>=unit_count || e.to_unit<0 || e.to_unit>=unit_count || e.edge_pkg< -1 {return false;}
+  if e.edge_pkg==target_pkg {reached[e.to_unit]=true;}
+ }
+ changed:=true;
+ while changed {
+  changed=false;
+  for e:edges {
+   if e.edge_pkg== -1 && reached[e.from_unit] && !reached[e.to_unit] {
+    reached[e.to_unit]=true;changed=true;
+   }
+  }
+ }
+ return true;
 }

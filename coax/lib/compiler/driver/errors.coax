@@ -46,8 +46,8 @@ DRE_CharAt :: struct {
   pos: int;
 }
 
-DRE_ERROR_COUNT :: 279;
-DRE_ERRORS :: [279]DRE_Error.[
+DRE_ERROR_COUNT :: 280;
+DRE_ERRORS :: [280]DRE_Error.[
   // ---- E01xx: lexer ----
   DRE_Error.{code = "E0101", title = "block comment is never closed", explanation = "A /* comment has no matching */ before the end of the file. Block comments nest, so every /* inside needs its own */."},
   DRE_Error.{code = "E0102", title = "retired in 0.3.0", explanation = "Was: floating-point literals are not supported. Floats arrived in 0.3.0."},
@@ -254,6 +254,7 @@ DRE_ERRORS :: [279]DRE_Error.[
   DRE_Error.{code = "E0614", title = "reexport in an export list", explanation = "An export list names only its module's own declarations; alias.Name is a reexport, which is not supported."},
   DRE_Error.{code = "E0615", title = "export outside a logical module", explanation = "#export belongs to a unit under a logical module. Claim one with #module, or load the file from a unit that does."},
   DRE_Error.{code = "E0616", title = "emitted code calls a check unit", explanation = "A unit reached only through #load \"FILE.coax\" #test; is a check unit: its procedures are checked and counted for coverage and never emitted, and neither is a procedure that calls one. main and an #export_c procedure are always emitted, so they may not reach one. Load the file without #test, or move the procedure."},
+  DRE_Error.{code = "E0617", title = "package #foreign declaration is not permitted by coax.toml", explanation = "Non-@coax packages loaded via #load \"@pkg/...\" cannot declare #foreign C procedures unless coax.toml grants allow_foreign = true under [packages.pkg] (or inline in [packages]). When foreign_symbols = [\"sym\", ...] is configured, only those exact C symbol names may be declared #foreign in @pkg."},
   // ---- E07xx: device code ----
   DRE_Error.{code = "E0700", title = "outside the CUDA compute subset", explanation = "coax cuda accepts bool, f32, f64 and sized integers, fixed arrays of at most 4096 scalars, views of numbers, if/else, for loops, break, continue and acyclic calls. Strings, structs, enums, while loops, defer, #assert, print and #foreign calls stay in the C library. Every #export_c procedure is a kernel: it returns nothing and its first parameter is its int work item. A kernel with for thread: 0..<T loops (T a multiple of 32 up to 1024) runs T threads per item: a thread loop writes a shared array only at the elements its thread owns, code between thread loops never writes one, and shared arrays fit in 32 KiB."},
   DRE_Error.{code = "E0701", title = "CUDA module has no kernel", explanation = "coax cuda compiles the #export_c procedures of a file as kernels, with what they call. Mark at least one procedure #export_c."},
@@ -919,11 +920,11 @@ DRE_buf_has :: (buf: [] const u8, needle: string) -> bool #effects(reads, traps)
 }
 
 #test "explain_render_and_helpers" {
-  #assert DRE_error_count() == 279;
+  #assert DRE_error_count() == 280;
   #assert DRE_error_at(-1).code == "";
   #assert DRE_error_at(0).code == "E0101";
-  #assert DRE_error_at(278).code == "E0993";
-  #assert DRE_error_at(279).code == "";
+  #assert DRE_error_at(279).code == "E0993";
+  #assert DRE_error_at(280).code == "";
   #assert DRE_idiom_count() == 97;
   #assert DRE_idiom_at(-1).spelling == "";
   #assert DRE_idiom_at(0).spelling == "let";

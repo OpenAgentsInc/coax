@@ -33,6 +33,15 @@ EFR_EqMutant :: struct {
   has_reason: bool;
 }
 
+EFR_PkgGrant :: struct {
+  name: string;
+  path: string;
+  allow_foreign: bool;
+  has_foreign_symbols: bool;
+  sym_offset: int;
+  sym_count: int;
+}
+
 EFR_str_less :: (a: string, b: string) -> bool #export_c #effects(reads, traps) {
   lim := ifx a.count < b.count then a.count else b.count; // mutant: equivalent (at a.count == b.count both yield identical count)
   for i: 0..<lim {
@@ -809,12 +818,38 @@ EFR_put_foreign_sig :: (
   return EFR_json_str(buf, pos, cast(string)(sig_scratch[0..<sc]));
 }
 
-EFR_render_trust :: (
+EFR_put_pkg_grants :: (
+  buf: []u8,
+  pos: int,
+  pkgs: [] const EFR_PkgGrant,
+  pkg_syms: [] const string
+) -> int #export_c #effects(reads, writes, traps) {
+  cur := CNP_put_str(buf, pos, "[");
+  for i: 0..<pkgs.count {
+    g := pkgs[i];
+    if g.sym_offset < 0 || g.sym_count < 0 || g.sym_offset > pkg_syms.count - g.sym_count { return -2; }
+    if i > 0 { cur = CNP_put_str(buf, cur, ","); }
+    cur = EFR_json_str(buf, CNP_put_str(buf, cur, "{\"name\":"), g.name);
+    cur = EFR_json_str(buf, CNP_put_str(buf, cur, ",\"path\":"), g.path);
+    cur = EFR_put_bool(buf, CNP_put_str(buf, cur, ",\"allow_foreign\":"), g.allow_foreign);
+    cur = CNP_put_str(buf, cur, ",\"foreign_symbols\":");
+    cur = ifx g.has_foreign_symbols
+          then EFR_put_str_array(buf, cur, pkg_syms[g.sym_offset ..< g.sym_offset + g.sym_count])
+          else CNP_put_str(buf, cur, "null");
+    cur = CNP_put_str(buf, cur, "}");
+  }
+  return CNP_put_str(buf, cur, "]");
+}
+
+EFR_render_trust_with_packages :: (
   types: [] const AG_Type,
   nodes: [] const AG_Node,
   units: [] const AG_Unit,
   unit_texts: [] const string,
   unit_shas: [] const string,
+  unit_pkgs: [] const string,
+  pkgs: [] const EFR_PkgGrant,
+  pkg_syms: [] const string,
   first_lines: [] const int,
   gens: [] const CNP_GenRegion,
   procs: [] const EFF_ProcEntry,
@@ -848,7 +883,8 @@ EFR_render_trust :: (
   eq_buf: []EFR_EqMutant,
   out_buf: []u8
 ) -> EFR_RenderResult #export_c #effects(reads, writes, traps) {
-  if unit_shas.count < units.count || unit_texts.count < units.count || unit_order.count < units.count {
+  if unit_shas.count < units.count || unit_texts.count < units.count || unit_order.count < units.count ||
+     (unit_pkgs.count != 0 && unit_pkgs.count < units.count) {
     return EFR_RenderResult.{status = EFR_OVERFLOW};
   }
   r_cnt := EFR_select_trust_roots(nodes, procs, is_check_node, units, first_lines, gens, library, selected, roots_buf);
@@ -920,16 +956,20 @@ EFR_render_trust :: (
   for uo: 0..<units.count {
     ui := unit_order[uo];
     u := units[ui];
+    upkg := ifx ui < unit_pkgs.count then unit_pkgs[ui] else "";
     if uo > 0 { cur = CNP_put_str(out_buf, cur, ","); }
     cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, "{\"path\":"), u.canonical);
     cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"sha256\":"), unit_shas[ui]);
+    cur = EFR_put_opt_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"package\":"), upkg);
     cur = EFR_put_bool(out_buf, CNP_put_str(out_buf, cur, ",\"authority\":"), u.authority);
     cur = EFR_put_opt_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"module\":"), u.module_name);
     cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"arithmetic\":"), arith_str);
     cur = CNP_put_str(out_buf, cur, "}");
   }
 
-  cur = CNP_put_str(out_buf, cur, "],\"foreign_assumptions\":[");
+  p_cur := EFR_put_pkg_grants(out_buf, CNP_put_str(out_buf, cur, "],\"packages\":"), pkgs, pkg_syms);
+  if p_cur == -2 { return EFR_RenderResult.{status = EFR_REFUSED}; }
+  cur = CNP_put_str(out_buf, p_cur, ",\"foreign_assumptions\":[");
   u_raw := 0;
   for fi: 0..<tc.foreign_count {
     fnd := foreign_nodes[fi];
@@ -937,8 +977,11 @@ EFR_render_trust :: (
     p := nodes[pe.proc_id];
     ecnt := EFR_collect_list_names(nodes, p.effect_head, str_scratch);
     if ecnt < 0 { return EFR_RenderResult.{status = EFR_OVERFLOW}; }
+    f_ui := CNP_unit_index(units, gens, p.loc);
+    f_pkg := ifx f_ui >= 0 && f_ui < unit_pkgs.count then unit_pkgs[f_ui] else "";
     if fi > 0 { cur = CNP_put_str(out_buf, cur, ","); }
     cur = EFR_json_str(out_buf, CNP_put_str(out_buf, cur, "{\"name\":"), p.name);
+    cur = EFR_put_opt_json_str(out_buf, CNP_put_str(out_buf, cur, ",\"package\":"), f_pkg);
     cur = EFR_put_location(out_buf, CNP_put_str(out_buf, cur, ",\"declaration\":"), units, first_lines, gens, p.loc);
     cur = EFR_put_foreign_sig(out_buf, CNP_put_str(out_buf, cur, ",\"signature\":"), types, nodes, p, sig_scratch);
     cur = EFR_put_str_array(out_buf, CNP_put_str(out_buf, cur, ",\"effects\":"), str_scratch[0..<ecnt]);
@@ -1019,6 +1062,55 @@ EFR_render_trust :: (
   cur = CNP_put_str(out_buf, cur, "}}\n");
   if cur < 0 { return EFR_RenderResult.{status = EFR_OVERFLOW}; } // mutant: equivalent (valid output always has byte_len >= 2; overflow is -1)
   return EFR_RenderResult.{byte_len = cur};
+}
+
+EFR_render_trust :: (
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  units: [] const AG_Unit,
+  unit_texts: [] const string,
+  unit_shas: [] const string,
+  first_lines: [] const int,
+  gens: [] const CNP_GenRegion,
+  procs: [] const EFF_ProcEntry,
+  is_check_node: [] const bool,
+  edges: []EF_Edge,
+  sites: []EF_Site,
+  lock_summaries: [] const CNP_ProcSummary,
+  library: bool,
+  wrapping: bool,
+  selected: string,
+  compiler_version: string,
+  compiler_sha: string,
+  roots_buf: []int,
+  parent: []int,
+  via: []int,
+  queue: []int,
+  degree: []int,
+  witness: []int,
+  reached: []bool,
+  root_reached: []s64,
+  root_recursive: []bool,
+  fw_off: []int,
+  fw_len: []int,
+  fw_pool: []int,
+  foreign_nodes: []int,
+  unit_order: []int,
+  str_scratch: []string,
+  union_strs: []string,
+  sig_scratch: []u8,
+  spans_buf: []EFR_Span,
+  eq_buf: []EFR_EqMutant,
+  out_buf: []u8
+) -> EFR_RenderResult #export_c #effects(reads, writes, traps) {
+  empty_strs: [1]string;
+  empty_pkgs: [1]EFR_PkgGrant;
+  return EFR_render_trust_with_packages(
+    types, nodes, units, unit_texts, unit_shas, empty_strs[0..<0], empty_pkgs[0..<0], empty_strs[..],
+    first_lines, gens, procs, is_check_node, edges, sites, lock_summaries, library, wrapping,
+    selected, compiler_version, compiler_sha, roots_buf, parent, via, queue, degree, witness,
+    reached, root_reached, root_recursive, fw_off, fw_len, fw_pool, foreign_nodes, unit_order,
+    str_scratch, union_strs, sig_scratch, spans_buf, eq_buf, out_buf);
 }
 
 // ---- #authority unit tests ----
@@ -1416,7 +1508,7 @@ EFR_render_trust :: (
                              tr_ed[..], tr_si[..], lsum[..], false, false, "", "0.9.0", "deadbeef",
                              rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..],
                              fwo[..], fwl[..], fwp[..], fnodes[..], uord[..], sscr[..], ustrs[..], sigs[..], sp_buf[..], eq_out[..], obuf[..]);
-  want_tr := "{\"schema\":\"coax.trust.v1\",\"compiler\":{\"version\":\"0.9.0\",\"sha256\":\"deadbeef\"},\"profile\":{\"arithmetic\":\"checked\"},\"roots\":[{\"name\":\"fn1#u32\",\"instance_key\":\"fn1#u32\",\"declaration\":{\"unit\":\"a.coax\",\"line\":2,\"column\":1},\"generic_instance\":true,\"export_c\":true,\"authority\":true,\"effects\":[\"io\"],\"min_acquired_lock_level\":5,\"reachable_procedures\":4,\"reachable_recursion\":false}],\"sources\":[{\"path\":\"a.coax\",\"sha256\":\"sha_a\",\"authority\":true,\"module\":\"mod.a\",\"arithmetic\":\"checked\"},{\"path\":\"z.coax\",\"sha256\":\"sha_z\",\"authority\":true,\"module\":null,\"arithmetic\":\"checked\"}],\"foreign_assumptions\":[{\"name\":\"c_halt\",\"declaration\":{\"unit\":\"z.coax\",\"line\":1,\"column\":3},\"signature\":\"()\",\"effects\":[],\"stack_bound_bytes\":null,\"syscalls\":[\"exit_group\",\"write\"],\"witness_path\":[\"fn1#u32\",\"c_halt\"]},{\"name\":\"c_write\",\"declaration\":{\"unit\":\"z.coax\",\"line\":1,\"column\":2},\"signature\":\"(fd: s32, len: u64) -> s32\",\"effects\":[\"foreign\",\"io\"],\"stack_bound_bytes\":64,\"syscalls\":[\"read\",\"write\"],\"witness_path\":[\"fn1#u32\",\"p_z\",\"c_write\"]}],\"allowed_syscalls_union\":[\"exit_group\",\"read\",\"write\"],\"unsafe_blocks\":[],\"arithmetic_exemptions\":[],\"equivalent_mutants\":[{\"unit\":\"a.coax\",\"line\":9,\"procedure\":\"tmpl_fn\",\"reason\":\"\",\"has_reason\":false},{\"unit\":\"a.coax\",\"line\":10,\"procedure\":\"tmpl_fn\",\"reason\":\"---\",\"has_reason\":false},{\"unit\":\"a.coax\",\"line\":11,\"procedure\":\"tmpl_fn\",\"reason\":\"why 9\",\"has_reason\":true},{\"unit\":\"a.coax\",\"line\":12,\"procedure\":\"tmpl_fn\",\"reason\":\"(tail)\",\"has_reason\":true},{\"unit\":\"z.coax\",\"line\":2,\"procedure\":\"p_z\",\"reason\":\"z_reason\",\"has_reason\":true}],\"summary\":{\"root_count\":1,\"reachable_procedures\":4,\"authority_procedures\":2,\"foreign_count\":2,\"unsafe_count\":0,\"wrapping_units\":0,\"equivalent_mutant_count\":5}}\n";
+  want_tr := "{\"schema\":\"coax.trust.v1\",\"compiler\":{\"version\":\"0.9.0\",\"sha256\":\"deadbeef\"},\"profile\":{\"arithmetic\":\"checked\"},\"roots\":[{\"name\":\"fn1#u32\",\"instance_key\":\"fn1#u32\",\"declaration\":{\"unit\":\"a.coax\",\"line\":2,\"column\":1},\"generic_instance\":true,\"export_c\":true,\"authority\":true,\"effects\":[\"io\"],\"min_acquired_lock_level\":5,\"reachable_procedures\":4,\"reachable_recursion\":false}],\"sources\":[{\"path\":\"a.coax\",\"sha256\":\"sha_a\",\"package\":null,\"authority\":true,\"module\":\"mod.a\",\"arithmetic\":\"checked\"},{\"path\":\"z.coax\",\"sha256\":\"sha_z\",\"package\":null,\"authority\":true,\"module\":null,\"arithmetic\":\"checked\"}],\"packages\":[],\"foreign_assumptions\":[{\"name\":\"c_halt\",\"package\":null,\"declaration\":{\"unit\":\"z.coax\",\"line\":1,\"column\":3},\"signature\":\"()\",\"effects\":[],\"stack_bound_bytes\":null,\"syscalls\":[\"exit_group\",\"write\"],\"witness_path\":[\"fn1#u32\",\"c_halt\"]},{\"name\":\"c_write\",\"package\":null,\"declaration\":{\"unit\":\"z.coax\",\"line\":1,\"column\":2},\"signature\":\"(fd: s32, len: u64) -> s32\",\"effects\":[\"foreign\",\"io\"],\"stack_bound_bytes\":64,\"syscalls\":[\"read\",\"write\"],\"witness_path\":[\"fn1#u32\",\"p_z\",\"c_write\"]}],\"allowed_syscalls_union\":[\"exit_group\",\"read\",\"write\"],\"unsafe_blocks\":[],\"arithmetic_exemptions\":[],\"equivalent_mutants\":[{\"unit\":\"a.coax\",\"line\":9,\"procedure\":\"tmpl_fn\",\"reason\":\"\",\"has_reason\":false},{\"unit\":\"a.coax\",\"line\":10,\"procedure\":\"tmpl_fn\",\"reason\":\"---\",\"has_reason\":false},{\"unit\":\"a.coax\",\"line\":11,\"procedure\":\"tmpl_fn\",\"reason\":\"why 9\",\"has_reason\":true},{\"unit\":\"a.coax\",\"line\":12,\"procedure\":\"tmpl_fn\",\"reason\":\"(tail)\",\"has_reason\":true},{\"unit\":\"z.coax\",\"line\":2,\"procedure\":\"p_z\",\"reason\":\"z_reason\",\"has_reason\":true}],\"summary\":{\"root_count\":1,\"reachable_procedures\":4,\"authority_procedures\":2,\"foreign_count\":2,\"unsafe_count\":0,\"wrapping_units\":0,\"equivalent_mutant_count\":5}}\n";
   #assert rt_chk.status == EFR_OK && cast(string)(obuf[0..<rt_chk.byte_len]) == want_tr;
   #assert EFR_render_trust(ts[..], ns[..], units[..], utexts[..], ushas[..], flines[..], gens[..], tr_pes[..], chk[..],
                            tr_ed[..], tr_si[..], lsum[..], false, false, "", "0.9.0", "deadbeef",
@@ -1675,7 +1767,7 @@ EFR_render_trust :: (
                            w_ed[..], w_si[..], lsum[0..<0], false, true, "", "0.9.0", "",
                            rb[..], par[..], via[..], que[..], deg[..], wit[..], rch_w[..], rr[..], rrec[..],
                            fwo[..], fwl[..], fwp[..], fnodes[..], uord[..], sscr[..], ustrs[..], sigs[..], sp_buf[..], eq_out[..], obuf[..]);
-  want_w := "{\"schema\":\"coax.trust.v1\",\"compiler\":{\"version\":\"0.9.0\",\"sha256\":null},\"profile\":{\"arithmetic\":\"wrapping\"},\"roots\":[{\"name\":\"r1\",\"instance_key\":\"\",\"declaration\":{\"unit\":\"a_main.coax\",\"line\":1,\"column\":1},\"generic_instance\":false,\"export_c\":true,\"authority\":true,\"effects\":[\"io\",\"traps\"],\"min_acquired_lock_level\":null,\"reachable_procedures\":2,\"reachable_recursion\":false},{\"name\":\"r2\",\"instance_key\":\"\",\"declaration\":{\"unit\":\"a_main.coax\",\"line\":2,\"column\":1},\"generic_instance\":false,\"export_c\":true,\"authority\":false,\"effects\":[],\"min_acquired_lock_level\":null,\"reachable_procedures\":3,\"reachable_recursion\":false}],\"sources\":[{\"path\":\"a_main.coax\",\"sha256\":\"sa\",\"authority\":true,\"module\":null,\"arithmetic\":\"wrapping\"},{\"path\":\"b_for.coax\",\"sha256\":\"sb\",\"authority\":false,\"module\":null,\"arithmetic\":\"wrapping\"},{\"path\":\"c_empty.coax\",\"sha256\":\"sc\",\"authority\":false,\"module\":null,\"arithmetic\":\"wrapping\"}],\"foreign_assumptions\":[{\"name\":\"f_b\",\"declaration\":{\"unit\":\"b_for.coax\",\"line\":1,\"column\":1},\"signature\":\"()\",\"effects\":[\"io\",\"traps\"],\"stack_bound_bytes\":null,\"syscalls\":[\"write\"],\"witness_path\":[\"r1\",\"f_b\"]}],\"allowed_syscalls_union\":[\"write\"],\"unsafe_blocks\":[],\"arithmetic_exemptions\":[{\"unit\":\"a_main.coax\",\"arithmetic\":\"wrapping\",\"procedures\":[\"#transaction\",\"r1\",\"r2\"],\"overflow_sites\":1},{\"unit\":\"b_for.coax\",\"arithmetic\":\"wrapping\",\"procedures\":[],\"overflow_sites\":1}],\"equivalent_mutants\":[],\"summary\":{\"root_count\":2,\"reachable_procedures\":5,\"authority_procedures\":1,\"foreign_count\":1,\"unsafe_count\":0,\"wrapping_units\":2,\"equivalent_mutant_count\":0}}\n";
+  want_w := "{\"schema\":\"coax.trust.v1\",\"compiler\":{\"version\":\"0.9.0\",\"sha256\":null},\"profile\":{\"arithmetic\":\"wrapping\"},\"roots\":[{\"name\":\"r1\",\"instance_key\":\"\",\"declaration\":{\"unit\":\"a_main.coax\",\"line\":1,\"column\":1},\"generic_instance\":false,\"export_c\":true,\"authority\":true,\"effects\":[\"io\",\"traps\"],\"min_acquired_lock_level\":null,\"reachable_procedures\":2,\"reachable_recursion\":false},{\"name\":\"r2\",\"instance_key\":\"\",\"declaration\":{\"unit\":\"a_main.coax\",\"line\":2,\"column\":1},\"generic_instance\":false,\"export_c\":true,\"authority\":false,\"effects\":[],\"min_acquired_lock_level\":null,\"reachable_procedures\":3,\"reachable_recursion\":false}],\"sources\":[{\"path\":\"a_main.coax\",\"sha256\":\"sa\",\"package\":null,\"authority\":true,\"module\":null,\"arithmetic\":\"wrapping\"},{\"path\":\"b_for.coax\",\"sha256\":\"sb\",\"package\":null,\"authority\":false,\"module\":null,\"arithmetic\":\"wrapping\"},{\"path\":\"c_empty.coax\",\"sha256\":\"sc\",\"package\":null,\"authority\":false,\"module\":null,\"arithmetic\":\"wrapping\"}],\"packages\":[],\"foreign_assumptions\":[{\"name\":\"f_b\",\"package\":null,\"declaration\":{\"unit\":\"b_for.coax\",\"line\":1,\"column\":1},\"signature\":\"()\",\"effects\":[\"io\",\"traps\"],\"stack_bound_bytes\":null,\"syscalls\":[\"write\"],\"witness_path\":[\"r1\",\"f_b\"]}],\"allowed_syscalls_union\":[\"write\"],\"unsafe_blocks\":[],\"arithmetic_exemptions\":[{\"unit\":\"a_main.coax\",\"arithmetic\":\"wrapping\",\"procedures\":[\"#transaction\",\"r1\",\"r2\"],\"overflow_sites\":1},{\"unit\":\"b_for.coax\",\"arithmetic\":\"wrapping\",\"procedures\":[],\"overflow_sites\":1}],\"equivalent_mutants\":[],\"summary\":{\"root_count\":2,\"reachable_procedures\":5,\"authority_procedures\":1,\"foreign_count\":1,\"unsafe_count\":0,\"wrapping_units\":2,\"equivalent_mutant_count\":0}}\n";
   #assert rt_w.status == EFR_OK && cast(string)(obuf[0..<rt_w.byte_len]) == want_w;
 
   // Select "#transaction" (proc_id = 999, is_tx = true) directly as a trust root!
@@ -1876,4 +1968,72 @@ EFR_render_trust :: (
     if stxv[k ..< k + 16] == "\"export_c\":false" { has_exp_false = true; break; }
   }
   #assert rt_txv.status == EFR_OK && has_exp_false;
+}
+
+#test "EFR_put_pkg_grants and EFR_render_trust_with_packages emit package foreign grants and validate bounds" #steps 30000000 {
+  syms := [3]string.["pad_sym", "c_read", "c_write"];
+  pkgs := [2]EFR_PkgGrant.[
+    EFR_PkgGrant.{name = "core", path = "/p/core", allow_foreign = false, has_foreign_symbols = false, sym_offset = 0, sym_count = 0},
+    EFR_PkgGrant.{name = "ffi", path = "/p/ffi", allow_foreign = true, has_foreign_symbols = true, sym_offset = 1, sym_count = 2}
+  ];
+  pbuf: [512]u8;
+  plen := EFR_put_pkg_grants(pbuf[..], 0, pkgs[..], syms[..]);
+  want_pg := "[{\"name\":\"core\",\"path\":\"/p/core\",\"allow_foreign\":false,\"foreign_symbols\":null},{\"name\":\"ffi\",\"path\":\"/p/ffi\",\"allow_foreign\":true,\"foreign_symbols\":[\"c_read\",\"c_write\"]}]";
+  #assert plen == want_pg.count && cast(string)(pbuf[0..<plen]) == want_pg;
+  #assert EFR_put_pkg_grants(pbuf[0..<plen], 0, pkgs[..], syms[..]) == plen;
+  #assert EFR_put_pkg_grants(pbuf[0..<plen - 1], 0, pkgs[..], syms[..]) == -1;
+  #assert EFR_put_pkg_grants(pbuf[..], -1, pkgs[0..<0], syms[..]) == -1;
+
+  // Slice bound refusals (-2)
+  b1 := [1]EFR_PkgGrant.[EFR_PkgGrant.{name = "x", path = "p", sym_offset = -1, sym_count = 1}];
+  b2 := [1]EFR_PkgGrant.[EFR_PkgGrant.{name = "x", path = "p", sym_offset = 0, sym_count = -1}];
+  b3 := [1]EFR_PkgGrant.[EFR_PkgGrant.{name = "x", path = "p", sym_offset = 2, sym_count = 2}];
+  #assert EFR_put_pkg_grants(pbuf[..], 0, b1[..], syms[..]) == -2;
+  #assert EFR_put_pkg_grants(pbuf[..], 0, b2[..], syms[..]) == -2;
+  #assert EFR_put_pkg_grants(pbuf[..], 0, b3[..], syms[..]) == -2;
+
+  // EFR_render_trust_with_packages: unit_pkgs on sources + foreign_assumptions (unit 0 = "ffi", unit 1 = local "", and out-of-unit loc -1!)
+  ts: [2]AG_Type; ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ns: [8]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "root_fn", type = 1, flags = AG_F_FLAG | AG_F_ROOT_SOURCE, loc = AG_Loc.{line = 1, column = 1, offset = 105}};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "c_read", type = 1, flags = AG_F_FLAG2, loc = AG_Loc.{line = 1, column = 1, offset = 10}};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "c_orphan", type = 1, flags = AG_F_FLAG2, loc = AG_Loc.{line = 1, column = 1, offset = 999}};
+  units := [2]AG_Unit.[
+    AG_Unit.{canonical = "ffi.coax", begin = 0, end_offset = 100},
+    AG_Unit.{canonical = "main.coax", begin = 100, end_offset = 200}
+  ];
+  utexts := [2]string.["", ""];
+  ushas := [2]string.["s_ffi", "s_main"];
+  upkgs := [2]string.["ffi", ""];
+  flines := [2]int.[1, 1];
+  gens: [1]CNP_GenRegion;
+  pes := [3]EFF_ProcEntry.[
+    EFF_ProcEntry.{proc_id = 1, loc = ns[1].loc},
+    EFF_ProcEntry.{proc_id = 2, loc = ns[2].loc},
+    EFF_ProcEntry.{proc_id = 3, loc = ns[3].loc}
+  ];
+  ed := [2]EF_Edge.[EF_Edge.{from = 0, to = 1}, EF_Edge.{from = 0, to = 2}];
+  si: [1]EF_Site;
+  ls: [1]CNP_ProcSummary;
+  chk: [8]bool;
+  rb: [3]int; par: [3]int; via: [3]int; que: [3]int; deg: [3]int; wit: [9]int;
+  rch: [3]bool; rr: [3]s64; rrec: [3]bool; fwo: [3]int; fwl: [3]int; fwp: [8]int; fnodes: [3]int;
+  uord: [2]int; sscr: [4]string; ustrs: [4]string; sigs: [32]u8; spb: [4]EFR_Span; eqb: [4]EFR_EqMutant; obuf: [4096]u8;
+
+  // Short unit_pkgs (count == 1 < units.count == 2) -> EFR_OVERFLOW; bad pkg_grants -> EFR_REFUSED
+  #assert EFR_render_trust_with_packages(ts[..], ns[..], units[..], utexts[..], ushas[..], upkgs[0..<1], pkgs[..], syms[..],
+                                         flines[..], gens[0..<0], pes[..], chk[..], ed[..], si[0..<0], ls[0..<0], false, false, "", "0.9", "",
+                                         rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..],
+                                         fwo[..], fwl[..], fwp[..], fnodes[..], uord[..], sscr[..], ustrs[..], sigs[..], spb[..], eqb[..], obuf[..]).status == EFR_OVERFLOW;
+  #assert EFR_render_trust_with_packages(ts[..], ns[..], units[..], utexts[..], ushas[..], upkgs[..], b3[..], syms[..],
+                                         flines[..], gens[0..<0], pes[..], chk[..], ed[..], si[0..<0], ls[0..<0], false, false, "", "0.9", "",
+                                         rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..],
+                                         fwo[..], fwl[..], fwp[..], fnodes[..], uord[..], sscr[..], ustrs[..], sigs[..], spb[..], eqb[..], obuf[..]).status == EFR_REFUSED;
+
+  rt_p := EFR_render_trust_with_packages(ts[..], ns[..], units[..], utexts[..], ushas[..], upkgs[..], pkgs[..], syms[..],
+                                         flines[..], gens[0..<0], pes[..], chk[..], ed[..], si[0..<0], ls[0..<0], false, false, "", "0.9", "",
+                                         rb[..], par[..], via[..], que[..], deg[..], wit[..], rch[..], rr[..], rrec[..],
+                                         fwo[..], fwl[..], fwp[..], fnodes[..], uord[..], sscr[..], ustrs[..], sigs[..], spb[..], eqb[..], obuf[..]);
+  want_p := "{\"schema\":\"coax.trust.v1\",\"compiler\":{\"version\":\"0.9\",\"sha256\":null},\"profile\":{\"arithmetic\":\"checked\"},\"roots\":[{\"name\":\"root_fn\",\"instance_key\":\"\",\"declaration\":{\"unit\":\"main.coax\",\"line\":1,\"column\":1},\"generic_instance\":false,\"export_c\":true,\"authority\":false,\"effects\":[],\"min_acquired_lock_level\":null,\"reachable_procedures\":3,\"reachable_recursion\":false}],\"sources\":[{\"path\":\"ffi.coax\",\"sha256\":\"s_ffi\",\"package\":\"ffi\",\"authority\":false,\"module\":null,\"arithmetic\":\"checked\"},{\"path\":\"main.coax\",\"sha256\":\"s_main\",\"package\":null,\"authority\":false,\"module\":null,\"arithmetic\":\"checked\"}],\"packages\":[{\"name\":\"core\",\"path\":\"/p/core\",\"allow_foreign\":false,\"foreign_symbols\":null},{\"name\":\"ffi\",\"path\":\"/p/ffi\",\"allow_foreign\":true,\"foreign_symbols\":[\"c_read\",\"c_write\"]}],\"foreign_assumptions\":[{\"name\":\"c_orphan\",\"package\":null,\"declaration\":{\"unit\":null,\"line\":1,\"column\":1},\"signature\":\"()\",\"effects\":[],\"stack_bound_bytes\":null,\"syscalls\":[],\"witness_path\":[\"root_fn\",\"c_orphan\"]},{\"name\":\"c_read\",\"package\":\"ffi\",\"declaration\":{\"unit\":\"ffi.coax\",\"line\":1,\"column\":1},\"signature\":\"()\",\"effects\":[],\"stack_bound_bytes\":null,\"syscalls\":[],\"witness_path\":[\"root_fn\",\"c_read\"]}],\"allowed_syscalls_union\":[],\"unsafe_blocks\":[],\"arithmetic_exemptions\":[],\"equivalent_mutants\":[],\"summary\":{\"root_count\":1,\"reachable_procedures\":3,\"authority_procedures\":0,\"foreign_count\":2,\"unsafe_count\":0,\"wrapping_units\":0,\"equivalent_mutant_count\":0}}\n";
+  #assert rt_p.status == EFR_OK && cast(string)(obuf[0..<rt_p.byte_len]) == want_p;
 }

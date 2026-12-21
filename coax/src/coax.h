@@ -175,6 +175,15 @@ struct SourceUnit {
   // `#export a, b;`: each name and its location within this unit.
   struct Export { std::string name; Loc loc; };
   std::vector<Export> exports;
+  // Sorted @pkg names reaching this unit (directly via `@pkg/...` or transitively via relative `#load`).
+  std::vector<std::string> packages;
+};
+struct PackageConfig {
+  std::string name;
+  std::string dir;
+  bool allow_foreign = false;
+  bool has_foreign_symbols = false;
+  std::vector<std::string> foreign_symbols;
 };
 struct SourcePoint { std::string path; Loc loc; };
 struct Source {
@@ -185,7 +194,7 @@ struct Source {
   std::vector<std::string> import_provenance;
   std::vector<std::shared_ptr<SourceUnit>> units;
   std::vector<std::string> descriptor_inputs;
-  std::vector<std::pair<std::string, std::string>> packages;  // resolved @pkg -> dir (coax.toml + --pkg)
+  std::vector<PackageConfig> packages;  // resolved @pkg -> policy/dir, sorted by name (coax.toml + --pkg)
 };
 Loc diagnostic_loc(const Source *src, Loc loc);
 SourcePoint source_point(const Source *src, Loc loc);
@@ -977,6 +986,8 @@ std::string emit_c_sandbox_header(const File *file, const EmitOptions &opts,
 bool freestanding_admit(const File *file, const EmitOptions &opts);
 bool bpf_admit(const File *file, const EmitOptions &opts);
 std::string emit_c(const File *file, const EmitOptions &opts);
+// Enforces coax.toml per-package #foreign and foreign_symbols allowlists (E0617).
+bool package_foreign_admit(const File *file);
 // Marks the procedures that reach a check unit as check code (never emitted);
 // E0616, and false, when main or an #export_c procedure is one of them.
 bool check_unit_calls(File *file);

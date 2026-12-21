@@ -82,6 +82,8 @@ class TrustManifestCLI(unittest.TestCase):
         self.assertTrue(src0["authority"])
         self.assertEqual(src0["module"], "test.pure")
         self.assertEqual(src0["arithmetic"], "checked")
+        self.assertIsNone(src0["package"])
+        self.assertEqual(doc["packages"], [])
 
         self.assertEqual(doc["foreign_assumptions"], [])
         self.assertEqual(doc["allowed_syscalls_union"], [])
@@ -353,6 +355,106 @@ class TrustManifestCLI(unittest.TestCase):
             doc["allowed_syscalls_union"],
             ["epoll_pwait", "kqueue", "pread64", "read"],
         )
+
+    def test_package_foreign_grants_and_refusals_in_trust_manifest(self):
+        pkg_core = self.work / "pkg_core"
+        pkg_ffi = self.work / "pkg_ffi"
+        pkg_open = self.work / "pkg_open"
+        app = self.work / "app"
+        for d in (pkg_core, pkg_ffi, pkg_open, app):
+            d.mkdir(parents=True, exist_ok=True)
+
+        core_unit = pkg_core / "math.coax"
+        core_unit.write_text(
+            '#module "pkg.core";\n'
+            "core_inc :: (x: int) -> int #effects(traps) { return x + 1; }\n"
+        )
+        ffi_unit = pkg_ffi / "pinned.coax"
+        ffi_unit.write_text(
+            "a_sym :: (x: s32) -> s32 #foreign #effects(foreign);\n"
+            "z_sym :: (x: s32) -> s32 #foreign #effects(foreign);\n"
+            "ffi_call :: (x: s32) -> s32 #effects(foreign) { return a_sym(x); }\n"
+        )
+        open_unit = pkg_open / "any.coax"
+        open_unit.write_text(
+            "open_sym :: (x: s64) -> s64 #foreign #effects(foreign);\n"
+            "open_call :: (x: s64) -> s64 #effects(foreign) { return open_sym(x); }\n"
+        )
+        manifest = app / "coax.toml"
+        manifest.write_text(
+            "[packages]\n"
+            'core = "../pkg_core"\n\n'
+            "[packages.ffi]\n"
+            'path = "../pkg_ffi"\n'
+            "allow_foreign = true\n"
+            'foreign_symbols = ["z_sym", "a_sym", "a_sym"]\n\n'
+            "[packages.open_ffi]\n"
+            'path = "../pkg_open"\n'
+            "allow_foreign = true\n"
+        )
+        entry = app / "main.coax"
+        entry.write_text(
+            '#load "@core/math.coax";\n'
+            '#load "@ffi/pinned.coax";\n'
+            '#load "@open_ffi/any.coax";\n'
+            "local_sym :: () -> s32 #foreign #effects(foreign);\n"
+            "entry :: (x: s32) -> int #export_c #effects(all) {\n"
+            "  _ = local_sym();\n"
+            "  _ = open_call(cast(s64) x);\n"
+            "  return core_inc(cast(int) ffi_call(x));\n"
+            "}\n"
+        )
+
+        r = command([COMPILER, "deps", entry, "--library", "--trust"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout)
+
+        self.assertEqual(doc["profile"], {"arithmetic": "checked"})
+        self.assertEqual(
+            doc["packages"],
+            [
+                {
+                    "name": "core",
+                    "path": str(pkg_core.resolve()),
+                    "allow_foreign": False,
+                    "foreign_symbols": None,
+                },
+                {
+                    "name": "ffi",
+                    "path": str(pkg_ffi.resolve()),
+                    "allow_foreign": True,
+                    "foreign_symbols": ["a_sym", "z_sym"],
+                },
+                {
+                    "name": "open_ffi",
+                    "path": str(pkg_open.resolve()),
+                    "allow_foreign": True,
+                    "foreign_symbols": None,
+                },
+            ],
+        )
+
+        src_by_path = {s["path"]: s for s in doc["sources"]}
+        self.assertIsNone(src_by_path[str(entry.resolve())]["package"])
+        self.assertEqual(src_by_path[str(core_unit.resolve())]["package"], "core")
+        self.assertEqual(src_by_path[str(ffi_unit.resolve())]["package"], "ffi")
+        self.assertEqual(src_by_path[str(open_unit.resolve())]["package"], "open_ffi")
+
+        fa_by_name = {f["name"]: f for f in doc["foreign_assumptions"]}
+        self.assertEqual(sorted(fa_by_name.keys()), ["a_sym", "local_sym", "open_sym"])
+        self.assertEqual(fa_by_name["a_sym"]["package"], "ffi")
+        self.assertEqual(fa_by_name["open_sym"]["package"], "open_ffi")
+        self.assertIsNone(fa_by_name["local_sym"]["package"])
+
+        # Declaring an unpinned symbol in @ffi refuses coax deps --trust with E0617.
+        ffi_unit.write_text(
+            ffi_unit.read_text() + "unpinned_sym :: () #foreign #effects(foreign);\n"
+        )
+        bad = command([COMPILER, "deps", entry, "--library", "--trust"])
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(bad.stdout, "")
+        self.assertIn("E0617", bad.stderr)
+        self.assertIn("unpinned_sym", bad.stderr)
 
 
 if __name__ == "__main__":
