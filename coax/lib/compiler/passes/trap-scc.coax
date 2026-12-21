@@ -1,0 +1,1832 @@
+// Shared AST constants, Tarjan call SCCs, #decreases/#total validation, and LoopModScan (R25, #34).
+#load "trap-domain.coax";
+#load "../ast-graph.coax";
+#authority;
+
+TEP_TOK_EOF           :: cast(u32)0;
+TEP_TOK_EQUAL         :: cast(u32)23;
+TEP_TOK_PLUS_EQUAL    :: cast(u32)24;
+TEP_TOK_MINUS_EQUAL   :: cast(u32)25;
+TEP_TOK_STAR_EQUAL    :: cast(u32)26;
+TEP_TOK_SLASH_EQUAL   :: cast(u32)27;
+TEP_TOK_PERCENT_EQUAL :: cast(u32)28;
+TEP_TOK_AMP_EQUAL     :: cast(u32)29;
+TEP_TOK_PIPE_EQUAL    :: cast(u32)30;
+TEP_TOK_CARET_EQUAL   :: cast(u32)31;
+TEP_TOK_SHL_EQUAL     :: cast(u32)32;
+TEP_TOK_SHR_EQUAL     :: cast(u32)33;
+TEP_TOK_PLUS          :: cast(u32)34;
+TEP_TOK_MINUS         :: cast(u32)35;
+TEP_TOK_STAR          :: cast(u32)36;
+TEP_TOK_SLASH         :: cast(u32)37;
+TEP_TOK_PERCENT       :: cast(u32)38;
+TEP_TOK_AMP           :: cast(u32)39;
+TEP_TOK_PIPE          :: cast(u32)40;
+TEP_TOK_CARET         :: cast(u32)41;
+TEP_TOK_SHL           :: cast(u32)42;
+TEP_TOK_SHR           :: cast(u32)43;
+TEP_TOK_EQEQ          :: cast(u32)44;
+TEP_TOK_NOTEQ         :: cast(u32)45;
+TEP_TOK_LT            :: cast(u32)46;
+TEP_TOK_LE            :: cast(u32)47;
+TEP_TOK_GT            :: cast(u32)48;
+TEP_TOK_GE            :: cast(u32)49;
+TEP_TOK_ANDAND        :: cast(u32)50;
+TEP_TOK_OROR          :: cast(u32)51;
+TEP_TOK_BANG          :: cast(u32)52;
+
+TEP_BI_NONE        :: cast(u32)0;
+TEP_BI_SECURE_ZERO :: cast(u32)13;
+TEP_BI_ADD_SAT     :: cast(u32)17;
+TEP_BI_SUB_SAT     :: cast(u32)18;
+
+TEP_F_NO_TRAP_EXPR     :: cast(u8)1;
+TEP_F_ELIDED_EXPR      :: cast(u8)2;
+TEP_F_NO_TRAP_ASSIGN   :: cast(u8)4;
+TEP_F_ELIDED_ASSIGN    :: cast(u8)8;
+TEP_F_PROVED_ASSERT    :: cast(u8)16;
+TEP_F_PROVED_WHILE_DEC :: cast(u8)32;
+TEP_F_PROVED_LOOP_INV  :: cast(u8)64;
+TEP_F_PROVED_CALL_DEC  :: cast(u8)128;
+
+TEP_DEC_ALLOWED   :: cast(u32)24; // traps(8) | reads(16)
+TEP_TOTAL_ALLOWED :: cast(u32)48; // reads(16) | writes(32)
+
+TEP_BIND_NONE    :: cast(u8)0;
+TEP_BIND_INT     :: cast(u8)1;
+TEP_BIND_COUNT   :: cast(u8)2;
+TEP_BIND_OPT_TAG :: cast(u8)3;
+
+TEP_MOD_NON_DEC :: cast(u8)1;
+TEP_MOD_NON_INC :: cast(u8)2;
+TEP_MOD_ARB     :: cast(u8)3;
+
+TEP_Opts :: struct {
+  wrapping: bool;
+  metal: bool;
+  cuda: bool;
+  metal_compute: bool;
+  quantity_device: bool;
+  goals: bool;
+  has_verification_contracts: bool;
+  enforce_contracts: bool;
+}
+
+TEP_RetainedSite :: struct {
+  proc_id: int;
+  loc: AG_Loc;
+  kind: string;
+  condition: string;
+  in_hot_context: bool;
+}
+
+TEP_RunResult :: struct {
+  ok: bool;
+  diag_count: int;
+  retained_count: int;
+  text_used: int;
+}
+
+TEP_BoundsPair :: struct {
+  lo: TEP_I128;
+  hi: TEP_I128;
+}
+
+TEP_SliceInfo :: struct {
+  lo: TEP_I128;
+  hi: TEP_I128;
+  has_lin: bool;
+  lin: TEP_LinForm;
+}
+
+TEP_valid_nid :: (nodes: [] const AG_Node, id: int) -> bool #pure {
+  return id >= 1 && id < nodes.count;
+}
+
+TEP_valid_tid :: (types: [] const AG_Type, tid: int) -> bool #pure {
+  return tid >= 1 && tid < types.count;
+}
+
+TEP_sb_str :: (buf: [] u8, pos: int, s: string) -> int #effects(reads, writes, traps) {
+  return TEP_append_str(buf, pos, s);
+}
+
+TEP_sb_i128 :: (buf: [] u8, pos: int, v: TEP_I128) -> int #effects(reads, writes, traps) {
+  return TEP_append_i128(buf, pos, v);
+}
+
+TEP_sb_int :: (buf: [] u8, pos: int, v: int) -> int #effects(reads, writes, traps) {
+  return TEP_append_i128(buf, pos, TEP_from_s64(cast(s64)v));
+}
+
+TEP_base_int_type :: (types: [] const AG_Type, tid: int) -> int #effects(reads, traps) {
+  pt := AG_physical_type(types, tid);
+  if pt == 0 { return 0; }
+  if types[pt].kind == AG_KIND_ENUM {
+    pt = AG_physical_type(types, types[pt].elem);
+    if pt == 0 { return 0; }
+  }
+  return ifx types[pt].kind == AG_KIND_INTEGER then pt else 0;
+}
+
+TEP_int_type_bounds :: (types: [] const AG_Type, tid: int) -> TEP_BoundsPair #effects(reads, traps) {
+  bt := TEP_base_int_type(types, tid);
+  if bt == 0 { return TEP_BoundsPair.{lo = TEP_lo_inf(), hi = TEP_hi_inf()}; }
+  bits := types[bt].bits;
+  if types[bt].is_signed {
+    half := TEP_shl1(bits - 1);
+    return TEP_BoundsPair.{lo = TEP_neg(half), hi = TEP_sub(half, TEP_from_s64(1))};
+  }
+  return TEP_BoundsPair.{lo = TEP_zero(), hi = TEP_sub(TEP_shl1(bits), TEP_from_s64(1))};
+}
+
+TEP_int_lit_value :: (types: [] const AG_Type, n: AG_Node) -> TEP_I128 #effects(reads, traps) {
+  if AG_has_flag(n.flags, AG_F_NEGATIVE) {
+    return TEP_from_s64(cast,trunc(s64)n.value);
+  }
+  bt := TEP_base_int_type(types, n.type);
+  if bt != 0 && types[bt].is_signed {
+    if types[bt].bits == 8 { return TEP_from_s64(cast(s64)cast,trunc(s8)n.value); }
+    if types[bt].bits == 16 { return TEP_from_s64(cast(s64)cast,trunc(s16)n.value); }
+    if types[bt].bits == 32 { return TEP_from_s64(cast(s64)cast,trunc(s32)n.value); }
+    return TEP_from_s64(cast,trunc(s64)n.value);
+  }
+  return TEP_from_u64(n.value);
+}
+
+TEP_is_meta_tag :: (k: u32) -> bool #pure {
+  return AG_is_type_tag(k) || k == AG_TAG_CASE_BINDING;
+}
+
+TEP_const_int_depth :: (nodes: [] const AG_Node, types: [] const AG_Type, eid: int, depth: int) -> TEP_I128? #effects(reads, traps) {
+  if !TEP_valid_nid(nodes, eid) || depth > 32 { return null; }
+  n := nodes[eid];
+  if n.kind == AG_TAG_EXPR_INT {
+    return some(TEP_int_lit_value(types, n));
+  }
+  if n.kind == AG_TAG_EXPR_IDENT && TEP_valid_nid(nodes, n.constant) {
+    return TEP_const_int_depth(nodes, types, nodes[n.constant].a, depth + 1);
+  }
+  if n.kind == AG_TAG_EXPR_UNARY && n.op == TEP_TOK_MINUS {
+    switch TEP_const_int_depth(nodes, types, n.a, depth + 1) {
+      case some(sub) {
+        neg := TEP_neg(sub);
+        tb := TEP_int_type_bounds(types, n.type);
+        if TEP_le(tb.lo, neg) && TEP_le(neg, tb.hi) { return some(neg); }
+        return null;
+      }
+      case none { return null; }
+    }
+  }
+  if n.kind == AG_TAG_EXPR_CAST && TEP_base_int_type(types, n.type) != 0 &&
+     TEP_valid_nid(nodes, n.a) && TEP_base_int_type(types, nodes[n.a].type) != 0 {
+    switch TEP_const_int_depth(nodes, types, n.a, depth + 1) {
+      case some(sub) {
+        tb := TEP_int_type_bounds(types, n.type);
+        if TEP_le(tb.lo, sub) && TEP_le(sub, tb.hi) { return some(sub); }
+        return null;
+      }
+      case none { return null; }
+    }
+  }
+  return null;
+}
+
+TEP_const_int_value :: (nodes: [] const AG_Node, types: [] const AG_Type, eid: int) -> TEP_I128? #effects(reads, traps) {
+  return TEP_const_int_depth(nodes, types, eid, 0);
+}
+
+TEP_expr_short_text :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  eid: int,
+  depth: int,
+  buf: [] u8,
+  pos: int
+) -> int #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, eid) || depth > 3 {
+    return TEP_sb_str(buf, pos, "...");
+  }
+  n := nodes[eid];
+  if n.kind == AG_TAG_EXPR_INT {
+    return TEP_sb_i128(buf, pos, TEP_int_lit_value(types, n));
+  }
+  if n.kind == AG_TAG_EXPR_IDENT { return TEP_sb_str(buf, pos, n.name); }
+  if n.kind == AG_TAG_EXPR_FIELD {
+    p := TEP_expr_short_text(nodes, types, n.a, depth + 1, buf, pos);
+    if n.field_index == -2 { return TEP_sb_str(buf, p, ".count"); }
+    p = TEP_sb_str(buf, p, ".");
+    return TEP_sb_str(buf, p, n.name);
+  }
+  if n.kind == AG_TAG_EXPR_BINARY {
+    op_s := "?";
+    if n.op == TEP_TOK_PLUS { op_s = " + "; }
+    else if n.op == TEP_TOK_MINUS { op_s = " - "; }
+    else if n.op == TEP_TOK_STAR { op_s = " * "; }
+    else if n.op == TEP_TOK_SLASH { op_s = " / "; }
+    else if n.op == TEP_TOK_PERCENT { op_s = " % "; }
+    else if n.op == TEP_TOK_SHL { op_s = " << "; }
+    else if n.op == TEP_TOK_SHR { op_s = " >> "; }
+    else if n.op == TEP_TOK_AMP { op_s = " & "; }
+    p := TEP_expr_short_text(nodes, types, n.a, depth + 1, buf, pos);
+    p = TEP_sb_str(buf, p, op_s);
+    return TEP_expr_short_text(nodes, types, n.b, depth + 1, buf, p);
+  }
+  return TEP_sb_str(buf, pos, "expr");
+}
+
+TEP_node_has_hole :: (nodes: [] const AG_Node, id: int) -> bool #effects(reads, traps) {
+  if !TEP_valid_nid(nodes, id) { return false; }
+  n := nodes[id];
+  if n.kind == AG_TAG_TYPE_HOLE || n.kind == AG_TAG_EXPR_HOLE { return true; }
+  if n.kind == AG_TAG_CASE_BINDING { return false; }
+  if AG_is_type_tag(n.kind) {
+    if TEP_node_has_hole(nodes, n.b) { return true; }
+    if n.kind == AG_TAG_TYPE_NAMED {
+      cur := n.head;
+      while TEP_valid_nid(nodes, cur) {
+        if AG_is_type_tag(nodes[cur].kind) && TEP_node_has_hole(nodes, cur) { return true; }
+        cur = nodes[cur].next;
+      }
+    }
+    return false;
+  }
+  if TEP_node_has_hole(nodes, n.a) || TEP_node_has_hole(nodes, n.b) ||
+     TEP_node_has_hole(nodes, n.c) || TEP_node_has_hole(nodes, n.d) {
+    return true;
+  }
+  for h: [3]int.[n.head, n.contract_head, n.decreases_head] {
+    cur := h;
+    while TEP_valid_nid(nodes, cur) {
+      if TEP_node_has_hole(nodes, cur) { return true; }
+      cur = nodes[cur].next;
+    }
+  }
+  return false;
+}
+
+TEP_proc_has_hole :: (nodes: [] const AG_Node, pid: int) -> bool #effects(reads, traps) {
+  return TEP_node_has_hole(nodes, pid);
+}
+
+TEP_scc_walk_node :: (
+  nodes: [] const AG_Node,
+  proc_ids: [] const int,
+  u: int,
+  id: int,
+  scc_rep_out: [] int,
+  tw: [] int
+) #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, id) { return; }
+  n := nodes[id];
+  if TEP_is_meta_tag(n.kind) { return; }
+  pc := proc_ids.count;
+  if n.kind == AG_TAG_EXPR_CALL && TEP_valid_nid(nodes, n.proc) && n.proc < scc_rep_out.count {
+    if n.proc == proc_ids[u] { tw[3 * pc + u] = 1; } // mutant: equivalent (any non-zero mark records self-loop)
+    enc := scc_rep_out[n.proc];
+    if enc < 0 {
+      v := -enc - 1;
+      if tw[v] == 0 {
+        TEP_scc_dfs(nodes, proc_ids, v, scc_rep_out, tw);
+        if tw[pc + v] < tw[pc + u] { tw[pc + u] = tw[pc + v]; } // mutant: equivalent (at == writes equal low[u])
+      } else if tw[v] < tw[pc + u] { // mutant: equivalent (at == writes equal low[u])
+        tw[pc + u] = tw[v];
+      }
+    }
+  }
+  for ch: [4]int.[n.a, n.b, n.c, n.d] {
+    TEP_scc_walk_node(nodes, proc_ids, u, ch, scc_rep_out, tw);
+  }
+  for h: [3]int.[n.head, n.contract_head, n.decreases_head] {
+    cur := h;
+    while TEP_valid_nid(nodes, cur) {
+      TEP_scc_walk_node(nodes, proc_ids, u, cur, scc_rep_out, tw);
+      cur = nodes[cur].next;
+    }
+  }
+}
+
+TEP_scc_dfs :: (
+  nodes: [] const AG_Node,
+  proc_ids: [] const int,
+  u: int,
+  scc_rep_out: [] int,
+  tw: [] int
+) #effects(reads, writes, traps) {
+  pc := proc_ids.count;
+  t := tw[4 * pc];
+  tw[4 * pc] = t + 1; // mutant: equivalent (any positive strictly increasing timer yields identical SCCs)
+  tw[u] = t;
+  tw[pc + u] = t;
+  sp := tw[4 * pc + 1];
+  tw[2 * pc + sp] = u;
+  tw[4 * pc + 1] = sp + 1;
+
+  pid := proc_ids[u];
+  TEP_scc_walk_node(nodes, proc_ids, u, nodes[pid].b, scc_rep_out, tw);
+
+  if tw[pc + u] == tw[u] {
+    top_sp := tw[4 * pc + 1];
+    rep_id := proc_ids[tw[2 * pc + top_sp - 1]];
+    cur_sp := top_sp - 1;
+    while tw[2 * pc + cur_sp] != u {
+      cur_sp -= 1;
+    }
+    rec_rep := ifx (top_sp - cur_sp) > 1 || tw[3 * pc + u] != 0 then rep_id else 0;
+    for k: cur_sp..<top_sp {
+      scc_rep_out[proc_ids[tw[2 * pc + k]]] = rec_rep;
+    }
+    tw[4 * pc + 1] = cur_sp;
+  }
+}
+
+TEP_compute_call_sccs :: (
+  nodes: [] const AG_Node,
+  proc_ids: [] const int,
+  scc_rep_out: [] int,
+  tw: [] int
+) #effects(reads, writes, traps) {
+  for i: 0..<scc_rep_out.count { scc_rep_out[i] = 0; }
+  pc := proc_ids.count;
+  if pc == 0 || tw.count < 4 * pc + 2 { return; }
+  for i: 0..<4 * pc { tw[i] = 0; }
+  tw[4 * pc] = 1; // mutant: equivalent (any positive initial timer >= 1 is > 0 unvisited sentinel)
+  tw[4 * pc + 1] = 0;
+  for i: 0..<pc {
+    pid := proc_ids[i];
+    if TEP_valid_nid(nodes, pid) && pid < scc_rep_out.count {
+      scc_rep_out[pid] = -(i + 1);
+    }
+  }
+  for i: 0..<pc {
+    pid := proc_ids[i];
+    if TEP_valid_nid(nodes, pid) && pid < scc_rep_out.count && tw[i] == 0 {
+      TEP_scc_dfs(nodes, proc_ids, i, scc_rep_out, tw);
+    }
+  }
+}
+
+TEP_effect_bit :: (name: string) -> u32 #effects(reads) {
+  if name == "io" { return 1; }
+  if name == "foreign" { return 2; }
+  if name == "traps" { return 8; }
+  if name == "reads" { return 16; }
+  if name == "writes" { return 32; }
+  if name == "unsafe" { return 512; }
+  if name == "clock" { return 1024; }
+  if name == "suspends" { return 2048; }
+  if name == "allocates" { return 4096; }
+  if name == "all" { return 7739; }
+  return 0;
+}
+
+TEP_declared_effects :: (nodes: [] const AG_Node, pid: int) -> u32 #effects(reads, traps) {
+  if !TEP_valid_nid(nodes, pid) { return 0; }
+  p := nodes[pid];
+  if !AG_has_flag(p.flags, AG_F_EFFECT_PRESENT) || AG_has_flag(p.flags, AG_F_PURE_DECL) {
+    return 0;
+  }
+  bits: u32 = 0;
+  cur := p.effect_head;
+  while TEP_valid_nid(nodes, cur) {
+    bits = bits | TEP_effect_bit(nodes[cur].name);
+    cur = nodes[cur].next;
+  }
+  return bits;
+}
+
+TEP_append_effect_names :: (buf: [] u8, pos: int, mask: u32) -> int #effects(reads, writes, traps) {
+  names := [9]string.["io", "foreign", "traps", "reads", "writes", "unsafe", "clock", "suspends", "allocates"];
+  bits := [9]u32.[1, 2, 8, 16, 32, 512, 1024, 2048, 4096];
+  p := pos;
+  any := false;
+  for i: 0..<9 {
+    if (mask & bits[i]) != 0 {
+      if any { p = TEP_sb_str(buf, p, ", "); }
+      p = TEP_sb_str(buf, p, names[i]);
+      any = true;
+    }
+  }
+  if !any { return TEP_sb_str(buf, p, "disallowed capability"); }
+  return p;
+}
+
+TEP_borrowed_place :: (nodes: [] const AG_Node, types: [] const AG_Type, eid: int) -> bool #effects(reads, traps) {
+  if !TEP_valid_nid(nodes, eid) { return false; }
+  n := nodes[eid];
+  if n.kind == AG_TAG_EXPR_INDEX && TEP_valid_nid(nodes, n.a) {
+    pt := AG_physical_type(types, nodes[n.a].type);
+    if pt != 0 && (types[pt].kind == AG_KIND_VIEW || types[pt].kind == AG_KIND_STRING) {
+      return true;
+    }
+  }
+  return (n.kind == AG_TAG_EXPR_FIELD || n.kind == AG_TAG_EXPR_INDEX) && TEP_borrowed_place(nodes, types, n.a);
+}
+
+TEP_pick_loc :: (pref: AG_Loc, fallback: AG_Loc) -> AG_Loc #pure {
+  return ifx pref.line != 0 then pref else fallback;
+}
+
+TEP_OutSink :: struct {
+  diags_count: int;
+  retained_count: int;
+  text_used: int;
+}
+
+TEP_emit_diag :: (
+  diags: [] AG_Diag,
+  sink: [] TEP_OutSink,
+  loc: AG_Loc,
+  code: string,
+  msg: string
+) #effects(reads, writes, traps) {
+  idx := sink[0].diags_count;
+  if idx < diags.count {
+    diags[idx] = AG_Diag.{loc = loc, code = code, message = msg};
+    sink[0].diags_count = idx + 1;
+  }
+}
+
+TEP_int_set_add :: (arr: [] int, cnt: [] int, val: int) -> bool #effects(reads, writes, traps) {
+  n := cnt[0];
+  for i: 0..<n {
+    if arr[i] == val { return false; }
+  }
+  if n >= arr.count { return false; }
+  arr[n] = val;
+  cnt[0] = n + 1;
+  return true;
+}
+
+TEP_MeasureScan :: struct {
+  failed: bool;
+  witness: AG_Loc;
+  reason_start: int;
+  reason_end: int;
+  vis_procs: [64]int;
+  vis_proc_n: [1]int;
+  vis_consts: [64]int;
+  vis_const_n: [1]int;
+}
+
+TEP_ms_fail3 :: (
+  ms: [] TEP_MeasureScan,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink,
+  loc: AG_Loc,
+  a: string,
+  b: string,
+  c: string
+) #effects(reads, writes, traps) {
+  s0 := sink[0].text_used;
+  p := TEP_sb_str(text_buf, s0, a);
+  p = TEP_sb_str(text_buf, p, b);
+  p = TEP_sb_str(text_buf, p, c);
+  sink[0].text_used = p;
+  ms[0].failed = true;
+  ms[0].witness = loc;
+  ms[0].reason_start = s0;
+  ms[0].reason_end = p;
+}
+
+TEP_ms_scan_proc :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  ms: [] TEP_MeasureScan,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink,
+  callee: int,
+  call_loc: AG_Loc
+) #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, callee) || ms[0].failed { return; }
+  cp := nodes[callee];
+  if AG_has_flag(cp.flags, AG_F_FLAG2) {
+    TEP_ms_fail3(ms, text_buf, sink, call_loc, "calls #foreign procedure '", cp.name, "'");
+    return;
+  }
+  bad := TEP_declared_effects(nodes, callee) & (TEP_DEC_ALLOWED ^ 0xFFFFFFFF);
+  if bad != 0 {
+    eb0 := sink[0].text_used;
+    eb1 := TEP_append_effect_names(text_buf, eb0, bad);
+    sink[0].text_used = eb1;
+    TEP_ms_fail3(ms, text_buf, sink, call_loc, "calls '", cp.name, "' whose #effects allow ");
+    mp := TEP_sb_str(text_buf, sink[0].text_used, cast(string)text_buf[eb0..<eb1]);
+    sink[0].text_used = mp;
+    ms[0].reason_end = mp;
+    return;
+  }
+  if !TEP_int_set_add(ms[0].vis_procs[..], ms[0].vis_proc_n[..], callee) { return; }
+  for h: [2]int.[cp.contract_head, cp.decreases_head] {
+    cur := h;
+    while TEP_valid_nid(nodes, cur) {
+      TEP_ms_scan_node(nodes, types, ms, text_buf, sink, cur, call_loc, cp.name);
+      cur = nodes[cur].next;
+    }
+  }
+  TEP_ms_scan_node(nodes, types, ms, text_buf, sink, cp.b, call_loc, cp.name);
+}
+
+TEP_ms_scan_node :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  ms: [] TEP_MeasureScan,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink,
+  id: int,
+  root_loc: AG_Loc,
+  via: string
+) #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, id) || ms[0].failed { return; }
+  n := nodes[id];
+  if TEP_is_meta_tag(n.kind) { return; }
+  at := TEP_pick_loc(root_loc, n.loc);
+
+  if n.kind == AG_TAG_EXPR_TRY {
+    TEP_ms_fail3(ms, text_buf, sink, n.loc, "'try' is not allowed inside #decreases", "", "");
+    return;
+  }
+  if n.kind == AG_TAG_EXPR_RUN {
+    TEP_ms_fail3(ms, text_buf, sink, n.loc, "'#run' is not allowed inside #decreases", "", "");
+    return;
+  }
+  if n.kind == AG_TAG_EXPR_IDENT && TEP_valid_nid(nodes, n.constant) && TEP_valid_nid(nodes, nodes[n.constant].a) {
+    ce := nodes[n.constant].a;
+    if TEP_int_set_add(ms[0].vis_consts[..], ms[0].vis_const_n[..], ce) {
+      TEP_ms_scan_node(nodes, types, ms, text_buf, sink, ce, at, via);
+    }
+    return;
+  }
+  if n.kind == AG_TAG_EXPR_CALL {
+    if AG_has_flag(n.flags, AG_F_BUILTIN_PRINT) {
+      TEP_ms_fail3(ms, text_buf, sink, at, "performs I/O via 'print'", "", "");
+      return;
+    }
+    if n.byte_intrinsic == TEP_BI_SECURE_ZERO {
+      TEP_ms_fail3(ms, text_buf, sink, at, "mutates memory via 'secure_zero'", "", "");
+      return;
+    }
+    TEP_ms_scan_proc(nodes, types, ms, text_buf, sink, n.proc, at);
+  } else if n.kind == AG_TAG_STMT_TRANSACTION {
+    TEP_ms_fail3(ms, text_buf, sink, root_loc, "enters #transaction via '", via, "'");
+    return;
+  } else if n.kind == AG_TAG_STMT_LEASE {
+    TEP_ms_fail3(ms, text_buf, sink, root_loc, "enters #lease via '", via, "'");
+    return;
+  } else if n.kind == AG_TAG_STMT_PARALLEL_FOR {
+    TEP_ms_fail3(ms, text_buf, sink, root_loc, "enters parallel_for ('writes') via '", via, "'");
+    return;
+  } else if n.kind == AG_TAG_STMT_VAR && AG_has_flag(n.flags, AG_F_FLAG) {
+    TEP_ms_fail3(ms, text_buf, sink, root_loc, "uses uninitialized '= ---' ('unsafe') via '", via, "'");
+    return;
+  } else if n.kind == AG_TAG_STMT_ASSIGN && TEP_borrowed_place(nodes, types, n.c) {
+    TEP_ms_fail3(ms, text_buf, sink, root_loc, "mutates state ('writes') via '", via, "'");
+    return;
+  }
+
+  for ch: [4]int.[n.a, n.b, n.c, n.d] {
+    TEP_ms_scan_node(nodes, types, ms, text_buf, sink, ch, root_loc, via);
+  }
+  for h: [3]int.[n.head, n.contract_head, n.decreases_head] {
+    cur := h;
+    while TEP_valid_nid(nodes, cur) {
+      TEP_ms_scan_node(nodes, types, ms, text_buf, sink, cur, root_loc, via);
+      cur = nodes[cur].next;
+    }
+  }
+}
+
+TEP_check_dec_list :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  proc_name: string,
+  dec_head: int,
+  dloc: AG_Loc,
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink,
+  ok: [] bool
+) #effects(reads, writes, traps) {
+  cur := dec_head;
+  while TEP_valid_nid(nodes, cur) {
+    ms := [1]TEP_MeasureScan.[TEP_MeasureScan.{}];
+    TEP_ms_scan_node(nodes, types, ms[..], text_buf, sink, cur, AG_Loc.{}, "");
+    if ms[0].failed {
+      rs := cast(string)text_buf[ms[0].reason_start..<ms[0].reason_end];
+      m0 := sink[0].text_used;
+      p := TEP_sb_str(text_buf, m0, "#decreases measure in '");
+      p = TEP_sb_str(text_buf, p, proc_name);
+      p = TEP_sb_str(text_buf, p, "' exceeds observer effect bound: ");
+      p = TEP_sb_str(text_buf, p, rs);
+      sink[0].text_used = p;
+      TEP_emit_diag(diags, sink, TEP_pick_loc(ms[0].witness, dloc), "E0921", cast(string)text_buf[m0..<p]);
+      ok[0] = false;
+    }
+    cur = nodes[cur].next;
+  }
+}
+
+TEP_walk_stmt_decs :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  proc_name: string,
+  sid: int,
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink,
+  ok: [] bool
+) #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, sid) { return; }
+  n := nodes[sid];
+  if TEP_is_meta_tag(n.kind) || AG_is_expr_tag(n.kind) { return; }
+  if n.kind == AG_TAG_STMT_WHILE && TEP_valid_nid(nodes, n.decreases_head) {
+    TEP_check_dec_list(nodes, types, proc_name, n.decreases_head, TEP_pick_loc(n.decreases_loc, n.loc), diags, text_buf, sink, ok);
+  }
+  for ch: [3]int.[n.b, n.c, n.d] {
+    TEP_walk_stmt_decs(nodes, types, proc_name, ch, diags, text_buf, sink, ok);
+  }
+  cur := n.head;
+  while TEP_valid_nid(nodes, cur) {
+    TEP_walk_stmt_decs(nodes, types, proc_name, cur, diags, text_buf, sink, ok);
+    cur = nodes[cur].next;
+  }
+}
+
+TEP_emit_msg5 :: (
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink,
+  loc: AG_Loc,
+  code: string,
+  a: string,
+  b: string,
+  c: string,
+  d: string,
+  e: string
+) #effects(reads, writes, traps) {
+  m0 := sink[0].text_used;
+  p := TEP_sb_str(text_buf, m0, a);
+  p = TEP_sb_str(text_buf, p, b);
+  p = TEP_sb_str(text_buf, p, c);
+  p = TEP_sb_str(text_buf, p, d);
+  p = TEP_sb_str(text_buf, p, e);
+  sink[0].text_used = p;
+  TEP_emit_diag(diags, sink, loc, code, cast(string)text_buf[m0..<p]);
+}
+
+TEP_scan_total_node :: (
+  nodes: [] const AG_Node,
+  scc_rep: [] const int,
+  root_pid: int,
+  in_pid: int,
+  id: int,
+  root_loc: AG_Loc,
+  seen: [] int,
+  seen_n: [] int,
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink,
+  ok: [] bool
+) #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, id) || !ok[0] { return; }
+  n := nodes[id];
+  if TEP_is_meta_tag(n.kind) { return; }
+  at := TEP_pick_loc(root_loc, n.loc);
+  pname := nodes[root_pid].name;
+
+  if n.kind == AG_TAG_EXPR_CALL {
+    if AG_has_flag(n.flags, AG_F_BUILTIN_PRINT) {
+      TEP_emit_msg5(diags, text_buf, sink, at, "E0922", "#total procedure '", pname, "' performs I/O via 'print'", "", "");
+      ok[0] = false;
+      return;
+    }
+    if TEP_valid_nid(nodes, n.proc) {
+      q := nodes[n.proc];
+      if AG_has_flag(q.flags, AG_F_FLAG2) {
+        TEP_emit_msg5(diags, text_buf, sink, at, "E0922", "#total procedure '", pname, "' cannot call #foreign procedure '", q.name, "'");
+        ok[0] = false;
+        return;
+      }
+      if n.proc < scc_rep.count && scc_rep[n.proc] != 0 {
+        TEP_emit_msg5(diags, text_buf, sink, at, "E0922", "#total procedure '", pname, "' reaches recursive procedure '", q.name, "'");
+        ok[0] = false;
+        return;
+      }
+      bad := TEP_declared_effects(nodes, n.proc) & (TEP_TOTAL_ALLOWED ^ 0xFFFFFFFF);
+      if bad != 0 && !(AG_has_flag(q.flags, AG_F_NO_TRAPS) || AG_has_flag(q.flags, AG_F_TOTAL_DECL)) {
+        eb0 := sink[0].text_used;
+        eb1 := TEP_append_effect_names(text_buf, eb0, bad);
+        q0 := eb1;
+        qp := TEP_sb_str(text_buf, q0, "' calls '");
+        qp = TEP_sb_str(text_buf, qp, q.name);
+        sink[0].text_used = qp;
+        TEP_emit_msg5(diags, text_buf, sink, at, "E0922", "#total procedure '", pname, cast(string)text_buf[q0..<qp], "' with disallowed effect(s) ", cast(string)text_buf[eb0..<eb1]);
+        ok[0] = false;
+        return;
+      }
+      if TEP_int_set_add(seen, seen_n, n.proc) {
+        TEP_scan_total_node(nodes, scc_rep, root_pid, n.proc, q.b, at, seen, seen_n, diags, text_buf, sink, ok);
+      }
+    }
+  } else if n.kind == AG_TAG_STMT_WHILE && !TEP_valid_nid(nodes, n.decreases_head) && in_pid != root_pid {
+    TEP_emit_msg5(diags, text_buf, sink, at, "E0922", "#total procedure '", pname, "' reaches unbounded 'while' without #decreases in '", nodes[in_pid].name, "'");
+    ok[0] = false;
+    return;
+  } else if n.kind == AG_TAG_STMT_VAR && AG_has_flag(n.flags, AG_F_FLAG) {
+    TEP_emit_msg5(diags, text_buf, sink, at, "E0922", "#total procedure '", pname, "' cannot use uninitialized '= ---' ('unsafe')", "", "");
+    ok[0] = false;
+    return;
+  } else if n.kind == AG_TAG_STMT_LEASE {
+    TEP_emit_msg5(diags, text_buf, sink, at, "E0922", "#total procedure '", pname, "' cannot enter host '#lease' ('unsafe'/'foreign')", "", "");
+    ok[0] = false;
+    return;
+  }
+
+  for ch: [4]int.[n.a, n.b, n.c, n.d] {
+    TEP_scan_total_node(nodes, scc_rep, root_pid, in_pid, ch, root_loc, seen, seen_n, diags, text_buf, sink, ok);
+  }
+  cur := n.head;
+  while TEP_valid_nid(nodes, cur) {
+    TEP_scan_total_node(nodes, scc_rep, root_pid, in_pid, cur, root_loc, seen, seen_n, diags, text_buf, sink, ok);
+    cur = nodes[cur].next;
+  }
+}
+
+TEP_validate_decreases_and_total :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  opts: TEP_Opts,
+  pid: int,
+  is_template: bool,
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink
+) -> bool #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, pid) { return true; }
+  p := nodes[pid];
+  ok := [1]bool.[true];
+  if AG_has_flag(p.flags, AG_F_FLAG2) {
+    if AG_has_flag(p.flags, AG_F_TOTAL_DECL) {
+      TEP_emit_msg5(diags, text_buf, sink, TEP_pick_loc(p.total_loc, p.loc), "E0922", "#total cannot be applied to #foreign procedure '", p.name, "'", "", "");
+      ok[0] = false;
+    }
+    if TEP_valid_nid(nodes, p.decreases_head) {
+      TEP_emit_msg5(diags, text_buf, sink, TEP_pick_loc(p.decreases_loc, p.loc), "E0921", "#decreases cannot be applied to #foreign procedure '", p.name, "'", "", "");
+      ok[0] = false;
+    }
+    return ok[0];
+  }
+  TEP_check_dec_list(nodes, types, p.name, p.decreases_head, TEP_pick_loc(p.decreases_loc, p.loc), diags, text_buf, sink, ok[..]);
+  TEP_walk_stmt_decs(nodes, types, p.name, p.b, diags, text_buf, sink, ok[..]);
+  if is_template { return ok[0]; }
+  if AG_has_flag(p.flags, AG_F_TOTAL_DECL) {
+    tloc := TEP_pick_loc(p.total_loc, p.loc);
+    if opts.metal || opts.cuda || opts.metal_compute || opts.quantity_device {
+      TEP_emit_diag(diags, sink, tloc, "E0922", "#total requires a host #stack_bound(bytes) ceiling and is not supported on device profiles");
+      ok[0] = false;
+    } else if !AG_has_flag(p.flags, AG_F_HAS_STACK_BOUND) {
+      TEP_emit_msg5(diags, text_buf, sink, tloc, "E0922", "#total procedure '", p.name, "' requires an explicit #stack_bound(bytes) declaration", "", "");
+      ok[0] = false;
+    }
+    bad := TEP_declared_effects(nodes, pid) & (TEP_TOTAL_ALLOWED ^ 0xFFFFFFFF);
+    if bad != 0 {
+      eb0 := sink[0].text_used;
+      eb1 := TEP_append_effect_names(text_buf, eb0, bad);
+      sink[0].text_used = eb1;
+      TEP_emit_msg5(diags, text_buf, sink, TEP_pick_loc(p.effect_loc, tloc), "E0922", "#total procedure '", p.name, "' cannot declare effect(s) ", cast(string)text_buf[eb0..<eb1], " (must stay within #effects(computes, reads, writes))");
+      ok[0] = false;
+    }
+    if pid < scc_rep.count && scc_rep[pid] != 0 {
+      TEP_emit_msg5(diags, text_buf, sink, tloc, "E0922", "#total procedure '", p.name, "' cannot be recursive because #stack_bound requires an acyclic call DAG", "", "");
+      ok[0] = false;
+    }
+    seen: [128]int;
+    seen_n: [1]int;
+    TEP_scan_total_node(nodes, scc_rep, pid, pid, p.b, AG_Loc.{}, seen[..], seen_n[..], diags, text_buf, sink, ok[..]);
+  }
+  return ok[0];
+}
+
+TEP_assign_binop :: (op: u32) -> u32 #pure {
+  if op == TEP_TOK_PLUS_EQUAL { return TEP_TOK_PLUS; }
+  if op == TEP_TOK_MINUS_EQUAL { return TEP_TOK_MINUS; }
+  if op == TEP_TOK_STAR_EQUAL { return TEP_TOK_STAR; }
+  if op == TEP_TOK_SLASH_EQUAL { return TEP_TOK_SLASH; }
+  if op == TEP_TOK_PERCENT_EQUAL { return TEP_TOK_PERCENT; }
+  if op == TEP_TOK_SHL_EQUAL { return TEP_TOK_SHL; }
+  if op == TEP_TOK_SHR_EQUAL { return TEP_TOK_SHR; }
+  if op == TEP_TOK_AMP_EQUAL { return TEP_TOK_AMP; }
+  if op == TEP_TOK_PIPE_EQUAL { return TEP_TOK_PIPE; }
+  if op == TEP_TOK_CARET_EQUAL { return TEP_TOK_CARET; }
+  return TEP_TOK_EOF;
+}
+
+TEP_known_nonneg_step :: (nodes: [] const AG_Node, types: [] const AG_Type, eid: int) -> bool #effects(reads, traps) {
+  if !TEP_valid_nid(nodes, eid) { return false; }
+  switch TEP_const_int_value(nodes, types, eid) {
+    case some(cv) { return !TEP_is_neg(cv) && TEP_le(cv, TEP_from_s64(1073741824)); }
+    case none {}
+  }
+  bt := TEP_base_int_type(types, nodes[eid].type);
+  return bt != 0 && !types[bt].is_signed && types[bt].bits < 64;
+}
+
+TEP_ModTable :: struct {
+  names: [64]string;
+  dirs: [64]u8;
+  count: int;
+  shadows: [64]string;
+  shadow_count: int;
+}
+
+TEP_mod_shadowed :: (mt: [] const TEP_ModTable, nm: string) -> bool #effects(reads, traps) {
+  for i: 0..<mt[0].shadow_count {
+    if mt[0].shadows[i] == nm { return true; }
+  }
+  return false;
+}
+
+TEP_mod_push_shadow :: (mt: [] TEP_ModTable, nm: string) #effects(reads, writes, traps) {
+  if nm.count > 0 && mt[0].shadow_count < 64 {
+    mt[0].shadows[mt[0].shadow_count] = nm;
+    mt[0].shadow_count += 1;
+  }
+}
+
+TEP_mod_record :: (mt: [] TEP_ModTable, nm: string, d: u8) #effects(reads, writes, traps) {
+  for i: 0..<mt[0].count {
+    if mt[0].names[i] == nm {
+      if mt[0].dirs[i] != d { mt[0].dirs[i] = TEP_MOD_ARB; }
+      return;
+    }
+  }
+  if mt[0].count < 64 {
+    idx := mt[0].count;
+    mt[0].names[idx] = nm;
+    mt[0].dirs[idx] = d;
+    mt[0].count = idx + 1;
+  }
+}
+
+TEP_mod_find :: (mt: [] const TEP_ModTable, nm: string) -> u8 #effects(reads, traps) {
+  for i: 0..<mt[0].count {
+    if mt[0].names[i] == nm { return mt[0].dirs[i]; }
+  }
+  return 0;
+}
+
+TEP_mod_walk :: (nodes: [] const AG_Node, types: [] const AG_Type, mt: [] TEP_ModTable, sid: int) #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, sid) { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_BLOCK {
+    sh0 := mt[0].shadow_count;
+    cur := s.head;
+    while TEP_valid_nid(nodes, cur) {
+      if nodes[cur].kind == AG_TAG_STMT_VAR { TEP_mod_push_shadow(mt, nodes[cur].name); }
+      TEP_mod_walk(nodes, types, mt, cur);
+      cur = nodes[cur].next;
+    }
+    mt[0].shadow_count = sh0;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    if TEP_valid_nid(nodes, s.c) {
+      tgt := nodes[s.c];
+      if tgt.kind == AG_TAG_EXPR_IDENT && !TEP_valid_nid(nodes, tgt.constant) && !TEP_mod_shadowed(mt, tgt.name) {
+        d: u8 = TEP_MOD_ARB;
+        if s.op == TEP_TOK_PLUS_EQUAL && TEP_known_nonneg_step(nodes, types, s.a) {
+          d = TEP_MOD_NON_DEC;
+        } else if s.op == TEP_TOK_MINUS_EQUAL && TEP_known_nonneg_step(nodes, types, s.a) {
+          d = TEP_MOD_NON_INC;
+        } else if (s.op == TEP_TOK_SHR_EQUAL || s.op == TEP_TOK_SLASH_EQUAL) && TEP_known_nonneg_step(nodes, types, s.a) {
+          switch TEP_const_int_value(nodes, types, s.a) {
+            case some(cv) {
+              min_c := ifx s.op == TEP_TOK_SHR_EQUAL then TEP_zero() else TEP_from_s64(1);
+              if TEP_le(min_c, cv) { d = TEP_MOD_NON_INC; }
+            }
+            case none {}
+          }
+        } else if s.op == TEP_TOK_EQUAL && TEP_valid_nid(nodes, s.a) {
+          rhs := nodes[s.a];
+          if rhs.kind == AG_TAG_EXPR_BINARY && TEP_valid_nid(nodes, rhs.a) &&
+             nodes[rhs.a].kind == AG_TAG_EXPR_IDENT && nodes[rhs.a].name == tgt.name {
+            if rhs.op == TEP_TOK_PLUS && TEP_known_nonneg_step(nodes, types, rhs.b) { d = TEP_MOD_NON_DEC; }
+            else if rhs.op == TEP_TOK_MINUS && TEP_known_nonneg_step(nodes, types, rhs.b) { d = TEP_MOD_NON_INC; }
+          }
+        }
+        TEP_mod_record(mt, tgt.name, d);
+      }
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH ||
+     s.kind == AG_TAG_STMT_LEASE || s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    sh0 := mt[0].shadow_count;
+    TEP_mod_push_shadow(mt, s.name);
+    TEP_mod_push_shadow(mt, s.name2);
+    if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+      vs := s.head;
+      while TEP_valid_nid(nodes, vs) {
+        TEP_mod_push_shadow(mt, nodes[vs].name);
+        vs = nodes[vs].next;
+      }
+    }
+    TEP_mod_walk(nodes, types, mt, s.c);
+    mt[0].shadow_count = sh0;
+    return;
+  }
+  if s.kind == AG_TAG_STMT_SWITCH {
+    sc := s.head;
+    while TEP_valid_nid(nodes, sc) {
+      sh0 := mt[0].shadow_count;
+      bnd := nodes[sc].a;
+      if TEP_valid_nid(nodes, bnd) { TEP_mod_push_shadow(mt, nodes[bnd].name); }
+      TEP_mod_walk(nodes, types, mt, nodes[sc].b);
+      mt[0].shadow_count = sh0;
+      sc = nodes[sc].next;
+    }
+    return;
+  }
+  TEP_mod_walk(nodes, types, mt, s.c);
+  if s.kind == AG_TAG_STMT_IF { TEP_mod_walk(nodes, types, mt, s.d); }
+}
+
+TEP_expr_uses_mutated :: (nodes: [] const AG_Node, mt: [] const TEP_ModTable, id: int) -> bool #effects(reads, traps) {
+  if !TEP_valid_nid(nodes, id) { return false; }
+  n := nodes[id];
+  if AG_is_type_tag(n.kind) { return false; }
+  if n.kind == AG_TAG_EXPR_IDENT && !TEP_valid_nid(nodes, n.constant) && TEP_mod_find(mt, n.name) != 0 {
+    return true;
+  }
+  if TEP_expr_uses_mutated(nodes, mt, n.a) || TEP_expr_uses_mutated(nodes, mt, n.b) || TEP_expr_uses_mutated(nodes, mt, n.c) {
+    return true;
+  }
+  cur := n.head;
+  while TEP_valid_nid(nodes, cur) {
+    if TEP_expr_uses_mutated(nodes, mt, cur) { return true; }
+    cur = nodes[cur].next;
+  }
+  return false;
+}
+
+#test "TEP AST helpers, valid_nid/tid, const_int_value depth/bounds, short_text depth, and hole/SCC walkers" {
+  ns_tiny: [3]AG_Node;
+  ts_tiny: [3]AG_Type;
+  #assert !TEP_valid_nid(ns_tiny[..], 0) && TEP_valid_nid(ns_tiny[..], 1) && TEP_valid_nid(ns_tiny[..], 2) && !TEP_valid_nid(ns_tiny[..], 3);
+  #assert !TEP_valid_tid(ts_tiny[..], 0) && TEP_valid_tid(ts_tiny[..], 1) && TEP_valid_tid(ts_tiny[..], 2) && !TEP_valid_tid(ts_tiny[..], 3);
+
+  buf: [128]u8;
+  #assert cast(string)buf[0..<TEP_sb_int(buf[..], 0, -42)] == "-42";
+  #assert TEP_effect_bit("io") == 1 && TEP_effect_bit("foreign") == 2 && TEP_effect_bit("traps") == 8;
+  #assert TEP_effect_bit("reads") == 16 && TEP_effect_bit("writes") == 32 && TEP_effect_bit("unsafe") == 512;
+  #assert TEP_effect_bit("clock") == 1024 && TEP_effect_bit("suspends") == 2048 && TEP_effect_bit("allocates") == 4096;
+  #assert TEP_effect_bit("all") == 7739 && TEP_effect_bit("computes") == 0;
+  #assert cast(string)buf[0..<TEP_append_effect_names(buf[..], 0, 0)] == "disallowed capability";
+  #assert cast(string)buf[0..<TEP_append_effect_names(buf[..], 0, 1 | 2 | 8 | 16 | 32 | 512 | 1024 | 2048 | 4096)] ==
+          "io, foreign, traps, reads, writes, unsafe, clock, suspends, allocates";
+  #assert TEP_pick_loc(AG_Loc.{line = 1}, AG_Loc.{line = 9}).line == 1;
+  #assert TEP_pick_loc(AG_Loc.{line = 0}, AG_Loc.{line = 9}).line == 9;
+
+  // Put signed integer at ts[1] so pt == 0 / bt != 0 mutations (0 -> 1) are killed!
+  ts: [22]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[2] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = false};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, bits = 16, is_signed = true};
+  ts[10] = AG_Type.{kind = AG_KIND_INTEGER, bits = 32, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, bits = 32, is_signed = false};
+  ts[16] = AG_Type.{kind = AG_KIND_ENUM, elem = 1};
+  ts[17] = AG_Type.{kind = AG_KIND_ENUM, elem = 0};
+  ts[18] = AG_Type.{kind = AG_KIND_ENUM, elem = 6};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 1};
+
+  #assert TEP_base_int_type(ts[..], 0) == 0 && TEP_base_int_type(ts[..], 1) == 1;
+  #assert TEP_base_int_type(ts[..], 16) == 1 && TEP_base_int_type(ts[..], 17) == 0 && TEP_base_int_type(ts[..], 18) == 0;
+  b_inv := TEP_int_type_bounds(ts[..], 0);
+  #assert TEP_eq(b_inv.lo, TEP_lo_inf()) && TEP_eq(b_inv.hi, TEP_hi_inf());
+  b1 := TEP_int_type_bounds(ts[..], 1);
+  #assert TEP_eq(b1.lo, TEP_from_s64(-9223372036854775807 - 1)) && TEP_eq(b1.hi, TEP_from_s64(9223372036854775807));
+  b2 := TEP_int_type_bounds(ts[..], 2);
+  #assert TEP_eq(b2.lo, TEP_zero()) && TEP_eq(b2.hi, TEP_from_u64(18446744073709551615));
+  b8 := TEP_int_type_bounds(ts[..], 8);
+  #assert TEP_eq(b8.lo, TEP_from_s64(-128)) && TEP_eq(b8.hi, TEP_from_s64(127));
+  bu8 := TEP_int_type_bounds(ts[..], 12);
+  #assert TEP_eq(bu8.lo, TEP_zero()) && TEP_eq(bu8.hi, TEP_from_s64(255));
+
+  ns: [40]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 0, value = 200}; // bt == 0 -> unsigned 200 (not signed s64!)
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 255}; // -1
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 9, value = 65534}; // -2
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 10, value = 4294967293}; // -3
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 7};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 2, flags = AG_F_NEGATIVE, value = cast,trunc(u64)cast(s64)-9};
+  ns[7] = AG_Node.{kind = AG_TAG_CONSTANT, a = 5};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, constant = 7, name = "K"};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_MINUS, type = 8, a = 5};
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_BANG, type = 8, a = 5};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, flags = AG_F_NEGATIVE, value = cast,trunc(u64)cast(s64)-128};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_MINUS, type = 8, a = 11}; // -(-128) overflows s8
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 8, a = 5};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 8, a = 1}; // 200 > 127 -> null
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 6, a = 5}; // non-int target -> null
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 6, name = "flt"};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 8, a = 16}; // non-int source -> null
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 8, a = 0};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_MINUS, type = 8, a = 16};
+
+  #assert TEP_eq(TEP_const_int_depth(ns[..], ts[..], 1, 32)!, TEP_from_s64(200));
+  #assert TEP_const_int_depth(ns[..], ts[..], 1, 33) == null;
+  #assert TEP_eq(TEP_const_int_depth(ns[..], ts[..], 8, 31)!, TEP_from_s64(7));
+  #assert TEP_const_int_depth(ns[..], ts[..], 8, 32) == null;
+  #assert TEP_eq(TEP_const_int_depth(ns[..], ts[..], 9, 31)!, TEP_from_s64(-7));
+  #assert TEP_const_int_depth(ns[..], ts[..], 9, 32) == null;
+  #assert TEP_eq(TEP_const_int_depth(ns[..], ts[..], 13, 31)!, TEP_from_s64(7));
+  #assert TEP_const_int_depth(ns[..], ts[..], 13, 32) == null;
+  #assert TEP_eq(TEP_const_int_value(ns[..], ts[..], 2)!, TEP_from_s64(-1));
+  #assert TEP_eq(TEP_const_int_value(ns[..], ts[..], 3)!, TEP_from_s64(-2));
+  #assert TEP_eq(TEP_const_int_value(ns[..], ts[..], 4)!, TEP_from_s64(-3));
+  #assert TEP_eq(TEP_const_int_value(ns[..], ts[..], 6)!, TEP_from_s64(-9));
+  #assert TEP_const_int_value(ns[..], ts[..], 10) == null && TEP_const_int_value(ns[..], ts[..], 12) == null;
+  #assert TEP_const_int_value(ns[..], ts[..], 14) == null && TEP_const_int_value(ns[..], ts[..], 15) == null;
+  #assert TEP_const_int_value(ns[..], ts[..], 17) == null && TEP_const_int_value(ns[..], ts[..], 18) == null;
+  #assert TEP_const_int_value(ns[..], ts[..], 19) == null;
+
+  // short_text depth == 3 vs depth == 4 boundary:
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 8, field_index = -2};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 8, field_index = 0, name = "f"};
+  #assert cast(string)buf[0..<TEP_expr_short_text(ns[..], ts[..], 20, 2, buf[..], 0)] == "K.count";
+  #assert cast(string)buf[0..<TEP_expr_short_text(ns[..], ts[..], 20, 3, buf[..], 0)] == "....count";
+  #assert cast(string)buf[0..<TEP_expr_short_text(ns[..], ts[..], 21, 2, buf[..], 0)] == "K.f";
+  #assert cast(string)buf[0..<TEP_expr_short_text(ns[..], ts[..], 20, 4, buf[..], 0)] == "...";
+  ops := [9]u32.[TEP_TOK_PLUS, TEP_TOK_MINUS, TEP_TOK_STAR, TEP_TOK_SLASH, TEP_TOK_PERCENT, TEP_TOK_SHL, TEP_TOK_SHR, TEP_TOK_AMP, TEP_TOK_PIPE];
+  expect_ops := [9]string.["K + 7", "K - 7", "K * 7", "K / 7", "K % 7", "K << 7", "K >> 7", "K & 7", "K?7"];
+  for oi: 0..<9 {
+    ns[22] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ops[oi], a = 8, b = 5};
+    slen := TEP_expr_short_text(ns[..], ts[..], 22, 2, buf[..], 0);
+    #assert cast(string)buf[0..<slen] == expect_ops[oi];
+  }
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, a = 8, b = 5};
+  #assert cast(string)buf[0..<TEP_expr_short_text(ns[..], ts[..], 22, 3, buf[..], 0)] == "... + ...";
+  #assert cast(string)buf[0..<TEP_expr_short_text(ns[..], ts[..], 9, 0, buf[..], 0)] == "expr";
+
+  // Hole walker: CASE_BINDING, TYPE_NAMED non-type arg + .next type arg, a/b/c/d, head/contract_head/decreases_head
+  hn: [24]AG_Node;
+  hn[1] = AG_Node.{kind = AG_TAG_TYPE_HOLE};
+  hn[2] = AG_Node.{kind = AG_TAG_EXPR_HOLE};
+  hn[3] = AG_Node.{kind = AG_TAG_CASE_BINDING, a = 2}; // CASE_BINDING ignores children
+  hn[4] = AG_Node.{kind = AG_TAG_EXPR_INT, a = 2, next = 5}; // non-type arg in TYPE_NAMED ignored, advances .next!
+  hn[5] = AG_Node.{kind = AG_TAG_TYPE_VIEW, b = 1};
+  hn[6] = AG_Node.{kind = AG_TAG_TYPE_NAMED, head = 4};
+  hn[7] = AG_Node.{kind = AG_TAG_TYPE_NAMED, head = 0};
+  #assert !TEP_proc_has_hole(hn[..], 0) && !TEP_proc_has_hole(hn[..], 3) && !TEP_proc_has_hole(hn[..], 7);
+  #assert TEP_proc_has_hole(hn[..], 6);
+  hn[8] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 2};
+  hn[9] = AG_Node.{kind = AG_TAG_STMT_EXPR, b = 2};
+  hn[10] = AG_Node.{kind = AG_TAG_STMT_EXPR, c = 2};
+  hn[11] = AG_Node.{kind = AG_TAG_STMT_EXPR, d = 2};
+  hn[12] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 2};
+  hn[13] = AG_Node.{kind = AG_TAG_PROC, head = 12};
+  hn[14] = AG_Node.{kind = AG_TAG_PROC, contract_head = 12};
+  hn[15] = AG_Node.{kind = AG_TAG_PROC, decreases_head = 12};
+  hn[16] = AG_Node.{kind = AG_TAG_PROC, a = 7, b = 3};
+  for hid: [7]int.[8, 9, 10, 11, 13, 14, 15] { #assert TEP_proc_has_hole(hn[..], hid); }
+  #assert !TEP_proc_has_hole(hn[..], 16);
+
+  // Tarjan SCC: empty, small tw, OOB scc_rep_out, self-loop at u==0, 2-cycle, cross-edge, CASE_BINDING/TypeExpr skip
+  sn: [24]AG_Node;
+  sn[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 10}; // self-loop on 10
+  sn[2] = AG_Node.{kind = AG_TAG_TYPE_NAMED, a = 1}; // ignored!
+  sn[3] = AG_Node.{kind = AG_TAG_CASE_BINDING, a = 1}; // ignored!
+  sn[4] = AG_Node.{kind = AG_TAG_STMT_VAR, a = 2, d = 3};
+  sn[5] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 12, next = 6};
+  sn[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 13};
+  sn[7] = AG_Node.{kind = AG_TAG_STMT_EXPR, head = 5};
+  sn[8] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 11};
+  sn[9] = AG_Node.{kind = AG_TAG_STMT_EXPR, contract_head = 8};
+  sn[10] = AG_Node.{kind = AG_TAG_PROC, b = 1}; // self-loop at idx 0
+  sn[11] = AG_Node.{kind = AG_TAG_PROC, b = 7}; // 11 -> 12, 13
+  sn[12] = AG_Node.{kind = AG_TAG_PROC, b = 9}; // 12 -> 11 (2-cycle 11<->12)
+  sn[13] = AG_Node.{kind = AG_TAG_PROC, b = 4}; // acyclic (calls inside TypeExpr/CASE_BINDING ignored!)
+  sn[14] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 11};
+  sn[15] = AG_Node.{kind = AG_TAG_PROC, b = 14}; // 15 -> 11 (cross-edge into already-popped SCC)
+
+  scc_rep: [24]int;
+  tw: [24]int;
+  empty_p: [1]int;
+  TEP_compute_call_sccs(sn[..], empty_p[0..<0], scc_rep[..], tw[..]);
+  pids := [5]int.[10, 11, 12, 13, 15];
+  TEP_compute_call_sccs(sn[..], pids[..], scc_rep[..], tw[0..<21]); // 4*5+1 too small!
+  #assert scc_rep[10] == 0;
+  TEP_compute_call_sccs(sn[..], pids[..], scc_rep[..], tw[0..<22]); // 4*5+2 exact!
+  #assert scc_rep[10] == 10 && scc_rep[11] > 0 && scc_rep[11] == scc_rep[12];
+  #assert scc_rep[13] == 0 && scc_rep[15] == 0;
+}
+
+#test "TEP LoopModScan, MeasureScan, and #total validation exact messages, locations, and boundaries" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[3] = AG_Type.{kind = AG_KIND_STRING};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, bits = 32, is_signed = false};
+  ts[15] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = false};
+  ts[19] = AG_Type.{kind = AG_KIND_VIEW, elem = 1};
+
+  // emit_diag cap & int_set_insert
+  d1: [1]AG_Diag;
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+  TEP_emit_diag(d1[..], sk[..], AG_Loc.{line = 3}, "E0921", "m1");
+  TEP_emit_diag(d1[..], sk[..], AG_Loc.{line = 4}, "E0922", "m2");
+  #assert sk[0].diags_count == 1 && d1[0].code == "E0921" && d1[0].message == "m1";
+
+  arr_s: [2]int;
+  cnt_s := [1]int.[0];
+  #assert TEP_int_set_add(arr_s[..], cnt_s[..], 10) && cnt_s[0] == 1 && !TEP_int_set_add(arr_s[..], cnt_s[..], 10);
+  #assert TEP_int_set_add(arr_s[..], cnt_s[..], 20) && cnt_s[0] == 2 && !TEP_int_set_add(arr_s[..], cnt_s[..], 30);
+
+  // borrowed_place & known_nonneg_step
+  bn: [16]AG_Node;
+  bn[1] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 19, name = "vw"};
+  bn[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 0};
+  bn[3] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 1, a = 1, b = 2};
+  bn[4] = AG_Node.{kind = AG_TAG_EXPR_FIELD, type = 1, a = 3};
+  bn[5] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 1, a = 4, b = 2};
+  bn[6] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 3, name = "s"};
+  bn[7] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 1, a = 6, b = 2};
+  bn[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 6, name = "fl"};
+  bn[9] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 1, a = 8, b = 2};
+  bn[10] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 1073741824};
+  bn[11] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 1073741825};
+  bn[12] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, flags = AG_F_NEGATIVE, value = cast,trunc(u64)cast(s64)-1};
+  bn[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 14, name = "u32v"};
+  bn[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 15, name = "u64v"};
+  #assert !TEP_borrowed_place(bn[..], ts[..], 0) && !TEP_borrowed_place(bn[..], ts[..], 9);
+  #assert TEP_borrowed_place(bn[..], ts[..], 3) && TEP_borrowed_place(bn[..], ts[..], 5) && TEP_borrowed_place(bn[..], ts[..], 7);
+  #assert !TEP_known_nonneg_step(bn[..], ts[..], 0) && TEP_known_nonneg_step(bn[..], ts[..], 2);
+  #assert TEP_known_nonneg_step(bn[..], ts[..], 10) && !TEP_known_nonneg_step(bn[..], ts[..], 11) && !TEP_known_nonneg_step(bn[..], ts[..], 12);
+  #assert TEP_known_nonneg_step(bn[..], ts[..], 13) && !TEP_known_nonneg_step(bn[..], ts[..], 14) && !TEP_known_nonneg_step(bn[..], ts[..], 8);
+
+  // assign_binop
+  #assert TEP_assign_binop(TEP_TOK_PLUS_EQUAL) == TEP_TOK_PLUS && TEP_assign_binop(TEP_TOK_MINUS_EQUAL) == TEP_TOK_MINUS;
+  #assert TEP_assign_binop(TEP_TOK_STAR_EQUAL) == TEP_TOK_STAR && TEP_assign_binop(TEP_TOK_SLASH_EQUAL) == TEP_TOK_SLASH;
+  #assert TEP_assign_binop(TEP_TOK_PERCENT_EQUAL) == TEP_TOK_PERCENT && TEP_assign_binop(TEP_TOK_SHL_EQUAL) == TEP_TOK_SHL;
+  #assert TEP_assign_binop(TEP_TOK_SHR_EQUAL) == TEP_TOK_SHR && TEP_assign_binop(TEP_TOK_AMP_EQUAL) == TEP_TOK_AMP;
+  #assert TEP_assign_binop(TEP_TOK_PIPE_EQUAL) == TEP_TOK_PIPE && TEP_assign_binop(TEP_TOK_CARET_EQUAL) == TEP_TOK_CARET;
+  #assert TEP_assign_binop(TEP_TOK_EQUAL) == TEP_TOK_EOF;
+
+  // LoopModScan: all ops, shadows (block, range, each, lease, parallel_for, switch), if.d, const ident, expr_uses_mutated
+  mn: [48]AG_Node;
+  mn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 1};
+  mn[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 0};
+  mn[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "a"};
+  mn[4] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 3, a = 1, next = 6};
+  mn[5] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "b"};
+  mn[6] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 5, a = 1, next = 8};
+  mn[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "c"};
+  mn[8] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_SHR_EQUAL, c = 7, a = 2, next = 10};
+  mn[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "d"};
+  mn[10] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_SLASH_EQUAL, c = 9, a = 1, next = 12};
+  mn[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "e"};
+  mn[12] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_SLASH_EQUAL, c = 11, a = 2, next = 15};
+  mn[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "f"};
+  mn[14] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, a = 13, b = 1};
+  mn[15] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 13, a = 14, next = 18};
+  mn[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "g"};
+  mn[17] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_MINUS, a = 16, b = 1};
+  mn[18] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 16, a = 17, next = 20};
+  mn[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "sh"};
+  mn[20] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sh", next = 21};
+  mn[21] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 19, a = 1, next = 25};
+  mn[22] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "pfv"};
+  mn[23] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "pfv"};
+  mn[24] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 22, a = 1};
+  mn[25] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, name = "pfi", head = 23, c = 24, next = 29};
+  mn[26] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "swb"};
+  mn[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "swb"};
+  mn[28] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 27, a = 1};
+  mn[29] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 30, next = 32};
+  mn[30] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 26, b = 28};
+  mn[31] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 3, a = 1};
+  mn[32] = AG_Node.{kind = AG_TAG_STMT_IF, c = 0, d = 31};
+  mn[33] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 4};
+
+  mt := [1]TEP_ModTable.[TEP_ModTable.{}];
+  TEP_mod_walk(mn[..], ts[..], mt[..], 33);
+  #assert TEP_mod_find(mt[..], "a") == TEP_MOD_ARB && TEP_mod_find(mt[..], "b") == TEP_MOD_NON_INC;
+  #assert TEP_mod_find(mt[..], "c") == TEP_MOD_NON_INC && TEP_mod_find(mt[..], "d") == TEP_MOD_NON_INC;
+  #assert TEP_mod_find(mt[..], "e") == TEP_MOD_ARB && TEP_mod_find(mt[..], "f") == TEP_MOD_NON_DEC;
+  #assert TEP_mod_find(mt[..], "g") == TEP_MOD_NON_INC;
+  #assert TEP_mod_find(mt[..], "sh") == 0 && TEP_mod_find(mt[..], "pfv") == 0 && TEP_mod_find(mt[..], "swb") == 0;
+
+  mn[34] = AG_Node.{kind = AG_TAG_TYPE_NAMED, a = 3};
+  mn[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 1, name = "a"};
+  mn[36] = AG_Node.{kind = AG_TAG_EXPR_INT, next = 3};
+  mn[37] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 36};
+  mn[38] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 3};
+  #assert !TEP_expr_uses_mutated(mn[..], mt[..], 0) && !TEP_expr_uses_mutated(mn[..], mt[..], 34);
+  #assert !TEP_expr_uses_mutated(mn[..], mt[..], 35) && TEP_expr_uses_mutated(mn[..], mt[..], 37) && TEP_expr_uses_mutated(mn[..], mt[..], 38);
+
+  // MeasureScan & validate_decreases_and_total exact diagnostics
+  vn: [80]AG_Node;
+  scc_rep: [80]int;
+  scc_rep[40] = 40;
+  diags: [64]AG_Diag;
+  tbuf: [8192]u8;
+  sink := [1]TEP_OutSink.[TEP_OutSink.{}];
+  opts := TEP_Opts.{has_verification_contracts = true, enforce_contracts = true};
+
+  #assert TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 0, false, diags[..], tbuf[..], sink[..]);
+  #assert TEP_declared_effects(vn[..], 0) == 0;
+
+  vn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 0, loc = AG_Loc.{line = 1}};
+  vn[2] = AG_Node.{kind = AG_TAG_PROC, name = "ext", flags = AG_F_FLAG2 | AG_F_TOTAL_DECL, decreases_head = 1, loc = AG_Loc.{line = 2}};
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 2, false, diags[..], tbuf[..], sink[..]);
+  #assert diags[0].code == "E0922" && diags[0].message == "#total cannot be applied to #foreign procedure 'ext'";
+  #assert diags[1].code == "E0921" && diags[1].message == "#decreases cannot be applied to #foreign procedure 'ext'";
+
+  // Clean observer + all impure MeasureScan failure messages:
+  vn[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 10, loc = AG_Loc.{line = 3}};
+  vn[4] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 3};
+  vn[5] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  vn[10] = AG_Node.{kind = AG_TAG_PROC, name = "obs_ok", b = 4, contract_head = 1, decreases_head = 1, flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL, effect_head = 5};
+  vn[11] = AG_Node.{kind = AG_TAG_PROC, name = "h_for", flags = AG_F_FLAG2};
+  vn[12] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "writes"};
+  vn[13] = AG_Node.{kind = AG_TAG_PROC, name = "h_eff", flags = AG_F_EFFECT_PRESENT, effect_head = 12, b = 4};
+  vn[14] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION, c = 4};
+  vn[15] = AG_Node.{kind = AG_TAG_PROC, name = "h_tx", b = 14};
+  vn[16] = AG_Node.{kind = AG_TAG_STMT_LEASE, c = 4};
+  vn[17] = AG_Node.{kind = AG_TAG_PROC, name = "h_ls", b = 16};
+  vn[18] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, c = 4};
+  vn[19] = AG_Node.{kind = AG_TAG_PROC, name = "h_pf", b = 18};
+  vn[20] = AG_Node.{kind = AG_TAG_STMT_VAR, flags = AG_F_FLAG};
+  vn[21] = AG_Node.{kind = AG_TAG_PROC, name = "h_un", b = 20};
+  vn[22] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 19, name = "vw"};
+  vn[23] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 1, a = 22, b = 1};
+  vn[24] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 23, a = 1};
+  vn[25] = AG_Node.{kind = AG_TAG_PROC, name = "h_bw", b = 24};
+
+  vn[26] = AG_Node.{kind = AG_TAG_PROC, name = "p_clean", b = 4, decreases_head = 3};
+  #assert TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 26, false, diags[..], tbuf[..], sink[..]);
+
+  bad_c := [7]int.[11, 13, 15, 17, 19, 21, 25];
+  for bi: 0..<7 {
+    vn[27] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = bad_c[bi], loc = AG_Loc.{line = 10 + bi}};
+    vn[28] = AG_Node.{kind = AG_TAG_PROC, name = "pm", b = 4, decreases_head = 27};
+    #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 28, true, diags[..], tbuf[..], sink[..]);
+  }
+  #assert diags[2].message == "#decreases measure in 'pm' exceeds observer effect bound: calls #foreign procedure 'h_for'";
+  #assert diags[3].message == "#decreases measure in 'pm' exceeds observer effect bound: calls 'h_eff' whose #effects allow writes";
+  #assert diags[4].message == "#decreases measure in 'pm' exceeds observer effect bound: enters #transaction via 'h_tx'";
+  #assert diags[5].message == "#decreases measure in 'pm' exceeds observer effect bound: enters #lease via 'h_ls'";
+  #assert diags[6].message == "#decreases measure in 'pm' exceeds observer effect bound: enters parallel_for ('writes') via 'h_pf'";
+  #assert diags[7].message == "#decreases measure in 'pm' exceeds observer effect bound: uses uninitialized '= ---' ('unsafe') via 'h_un'";
+  #assert diags[8].message == "#decreases measure in 'pm' exceeds observer effect bound: mutates state ('writes') via 'h_bw'";
+
+  vn[29] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 1, loc = AG_Loc.{line = 30}};
+  vn[30] = AG_Node.{kind = AG_TAG_EXPR_RUN, a = 1, loc = AG_Loc.{line = 31}};
+  vn[31] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 32}};
+  vn[32] = AG_Node.{kind = AG_TAG_EXPR_CALL, byte_intrinsic = TEP_BI_SECURE_ZERO, loc = AG_Loc.{line = 33}};
+  vn[33] = AG_Node.{kind = AG_TAG_CONSTANT, a = 31};
+  vn[34] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 33, loc = AG_Loc.{line = 34}};
+  vn[35] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 34, b = 34};
+  for d_id: [5]int.[29, 30, 31, 32, 35] {
+    vn[36] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 1, c = 4, decreases_head = d_id, loc = AG_Loc.{line = 36}};
+    vn[37] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 36};
+    vn[38] = AG_Node.{kind = AG_TAG_PROC, name = "pw", b = 37};
+    #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 38, false, diags[..], tbuf[..], sink[..]);
+  }
+
+  // #total checks: all 4 device flags, missing stack_bound, declared bad effects, recursive self, print, foreign, rec callee, bad-effect vs #no_traps callee, unbounded while, uninit, lease
+  vn[40] = AG_Node.{kind = AG_TAG_PROC, name = "rec_self", b = 4, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND, loc = AG_Loc.{line = 40}};
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 40, false, diags[..], tbuf[..], sink[..]);
+  for d_opt: [4]TEP_Opts.[
+    TEP_Opts.{metal = true, enforce_contracts = true},
+    TEP_Opts.{cuda = true, enforce_contracts = true},
+    TEP_Opts.{metal_compute = true, enforce_contracts = true},
+    TEP_Opts.{quantity_device = true, enforce_contracts = true}
+  ] {
+    vn[41] = AG_Node.{kind = AG_TAG_PROC, name = "dev_p", b = 1, flags = AG_F_TOTAL_DECL, loc = AG_Loc.{line = 41}};
+    #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], d_opt, 41, false, diags[..], tbuf[..], sink[..]);
+  }
+  vn[42] = AG_Node.{kind = AG_TAG_PROC, name = "no_sb", b = 1, flags = AG_F_TOTAL_DECL | AG_F_EFFECT_PRESENT, effect_head = 5, loc = AG_Loc.{line = 42}};
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 42, false, diags[..], tbuf[..], sink[..]);
+
+  // #no_traps callee with #effects(traps) IS allowed inside #total!
+  vn[43] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "traps"};
+  vn[44] = AG_Node.{kind = AG_TAG_PROC, name = "nt_cal", b = 1, flags = AG_F_EFFECT_PRESENT | AG_F_NO_TRAPS, effect_head = 43};
+  vn[45] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 44, next = 45};
+  vn[45].next = 0;
+  vn[46] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, a = 45, b = 45};
+  vn[47] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 1, c = 48}; // own while inside root_pid does NOT trigger "reaches unbounded while in callee"!
+  vn[48] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 46};
+  vn[49] = AG_Node.{kind = AG_TAG_PROC, name = "tot_ok", b = 47, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND};
+  #assert TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 49, false, diags[..], tbuf[..], sink[..]);
+
+  // Transitive failures: print, foreign(11), rec(40), bad-eff(42), unbounded-while(54), uninit(20), lease(16)
+  vn[52] = AG_Node.{kind = AG_TAG_PROC, name = "io_cal", b = 1, flags = AG_F_EFFECT_PRESENT, effect_head = 5};
+  vn[53] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 1, c = 1};
+  vn[54] = AG_Node.{kind = AG_TAG_PROC, name = "uw_cal", b = 53};
+  vn[55] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 31};
+  for tb_body: [3]int.[55, 20, 16] {
+    vn[56] = AG_Node.{kind = AG_TAG_PROC, name = "tot_b", b = tb_body, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND};
+    #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 56, false, diags[..], tbuf[..], sink[..]);
+  }
+  for tcal: [4]int.[11, 40, 52, 54] {
+    vn[57] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = tcal, loc = AG_Loc.{line = 57}};
+    vn[58] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 57};
+    vn[56] = AG_Node.{kind = AG_TAG_PROC, name = "tot_c", b = 58, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND};
+    #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_rep[..], opts, 56, false, diags[..], tbuf[..], sink[..]);
+  }
+}
+
+#test "TEP zero-survivor pin-down for individual effect bits, dirty SCC buffers, #total exact messages, and LoopModScan caps/shadows" {
+  buf: [128]u8;
+  eb_bits := [9]u32.[1, 2, 8, 16, 32, 512, 1024, 2048, 4096];
+  eb_names := [9]string.["io", "foreign", "traps", "reads", "writes", "unsafe", "clock", "suspends", "allocates"];
+  for i: 0..<9 {
+    #assert cast(string)buf[0..<TEP_append_effect_names(buf[..], 0, eb_bits[i])] == eb_names[i];
+  }
+
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = false}; // unsigned at ts[1] kills bt != 0 -> 1 && is_signed ||!
+  ts[2] = AG_Type.{kind = AG_KIND_VIEW, elem = 1};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+
+  // unsigned at ts[1] + signed s8 cast lo & hi checks + non-ident constant + non-index borrowed_place
+  cn: [12]AG_Node;
+  cn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 18446744073709551615};
+  cn[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, flags = AG_F_NEGATIVE, value = cast,trunc(u64)cast(s64)-200};
+  cn[3] = AG_Node.{kind = AG_TAG_EXPR_CAST, type = 8, a = 2}; // -200 < -128 -> null!
+  cn[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, constant = 1, value = 5}; // non-ident with .constant != 0!
+  cn[5] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 2, name = "vw"};
+  cn[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 5, b = 4};
+  #assert TEP_eq(TEP_const_int_value(cn[..], ts[..], 1)!, TEP_from_u64(18446744073709551615));
+  #assert TEP_const_int_value(cn[..], ts[..], 3) == null;
+  #assert TEP_eq(TEP_const_int_value(cn[..], ts[..], 4)!, TEP_from_s64(5));
+  #assert !TEP_borrowed_place(cn[..], ts[..], 6);
+
+  // Dirty Tarjan SCC buffers + pid == 1 + pid == scc_rep_out.count OOB + n.proc == 0 / n.proc == scc_rep_out.count
+  sn: [8]AG_Node;
+  sn[1] = AG_Node.{kind = AG_TAG_PROC, b = 2}; // pid == 1!
+  sn[2] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, a = 3, b = 4};
+  sn[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5}; // OOB vs scc_small[0..<5]!
+  sn[4] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 1}; // self-loop on pid 1!
+  sn[5] = AG_Node.{kind = AG_TAG_PROC, b = 0}; // pid == 5 (== scc_small.count)!
+  sn[6] = AG_Node.{kind = AG_TAG_PROC, b = 0};
+  scc_small := [5]int.[77, 77, 77, 77, 77];
+  tw_dirty := [16]int.[99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99];
+  pids_edge := [3]int.[1, 5, 6];
+  TEP_compute_call_sccs(sn[..], pids_edge[..], scc_small[..], tw_dirty[..]);
+  #assert scc_small[0] == 0 && scc_small[1] == 1 && scc_small[2] == 0 && scc_small[3] == 0 && scc_small[4] == 0;
+  // Non-recursive pid 1 clears scc_small[1] to 0 even when tw_dirty was non-zero!
+  sn[4].proc = 0;
+  for i: 0..<5 { scc_small[i] = 88; }
+  for i: 0..<16 { tw_dirty[i] = 88; }
+  TEP_compute_call_sccs(sn[..], pids_edge[0..<1], scc_small[..], tw_dirty[..]);
+  #assert scc_small[1] == 0;
+
+  // declared_effects: !EFFECT_PRESENT with effect_head != 0 -> 0; EFFECT_PRESENT && !PURE_DECL -> non-zero!
+  en: [6]AG_Node;
+  en[1] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  en[2] = AG_Node.{kind = AG_TAG_PROC, flags = 0, effect_head = 1};
+  en[3] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_EFFECT_PRESENT | AG_F_PURE_DECL, effect_head = 1};
+  en[4] = AG_Node.{kind = AG_TAG_PROC, flags = AG_F_EFFECT_PRESENT, effect_head = 1};
+  #assert TEP_declared_effects(en[..], 2) == 0 && TEP_declared_effects(en[..], 3) == 0 && TEP_declared_effects(en[..], 4) == 1;
+
+  // Exact #total diagnostic messages & separate ok[0] checks (each check tested in isolation!):
+  vn: [40]AG_Node;
+  scc_r: [20]int;
+  scc_r[10] = 10;
+  diags: [32]AG_Diag;
+  tbuf: [8192]u8;
+  opts := TEP_Opts.{has_verification_contracts = true, enforce_contracts = true};
+
+  vn[1] = AG_Node.{kind = AG_TAG_STMT_RETURN, loc = AG_Loc.{line = 1}};
+  // 1) Each device flag alone on an otherwise-valid #total + #stack_bound proc:
+  vn[2] = AG_Node.{kind = AG_TAG_PROC, name = "dp", b = 1, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND, loc = AG_Loc.{line = 2}};
+  for d_opt: [4]TEP_Opts.[
+    TEP_Opts.{metal = true, enforce_contracts = true},
+    TEP_Opts.{cuda = true, enforce_contracts = true},
+    TEP_Opts.{metal_compute = true, enforce_contracts = true},
+    TEP_Opts.{quantity_device = true, enforce_contracts = true}
+  ] {
+    sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+    #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], d_opt, 2, false, diags[..], tbuf[..], sk[..]);
+    #assert sk[0].diags_count == 1 && diags[0].message == "#total requires a host #stack_bound(bytes) ceiling and is not supported on device profiles";
+  }
+  // 2) Missing #stack_bound alone:
+  vn[3] = AG_Node.{kind = AG_TAG_PROC, name = "nsb", b = 1, flags = AG_F_TOTAL_DECL, loc = AG_Loc.{line = 3}};
+  sk2 := [1]TEP_OutSink.[TEP_OutSink.{}];
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 3, false, diags[..], tbuf[..], sk2[..]);
+  #assert sk2[0].diags_count == 1 && diags[0].message == "#total procedure 'nsb' requires an explicit #stack_bound(bytes) declaration";
+
+  // 3) Disallowed declared effect alone (with #stack_bound!):
+  vn[4] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  vn[5] = AG_Node.{kind = AG_TAG_PROC, name = "bad_e", b = 1, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND | AG_F_EFFECT_PRESENT, effect_head = 4, effect_loc = AG_Loc.{line = 55}, loc = AG_Loc.{line = 5}};
+  sk3 := [1]TEP_OutSink.[TEP_OutSink.{}];
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 5, false, diags[..], tbuf[..], sk3[..]);
+  #assert sk3[0].diags_count == 1 && diags[0].loc.line == 55 &&
+          diags[0].message == "#total procedure 'bad_e' cannot declare effect(s) io (must stay within #effects(computes, reads, writes))";
+
+  // 4) Recursive self alone (+ pid == scc_r.count boundary):
+  vn[10] = AG_Node.{kind = AG_TAG_PROC, name = "rself", b = 1, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND, loc = AG_Loc.{line = 10}};
+  sk4 := [1]TEP_OutSink.[TEP_OutSink.{}];
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 10, false, diags[..], tbuf[..], sk4[..]);
+  #assert sk4[0].diags_count == 1 && diags[0].message == "#total procedure 'rself' cannot be recursive because #stack_bound requires an acyclic call DAG";
+  vn[20] = AG_Node.{kind = AG_TAG_PROC, name = "r_oob", b = 1, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND};
+  sk4b := [1]TEP_OutSink.[TEP_OutSink.{}];
+  #assert TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 20, false, diags[..], tbuf[..], sk4b[..]);
+
+  // 5) Exact messages on transitive print, foreign, rec, bad-effect, unbounded while, uninit, lease, plus cycle in clean helpers:
+  vn[11] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 11}};
+  vn[12] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 11};
+  vn[13] = AG_Node.{kind = AG_TAG_PROC, name = "cf", flags = AG_F_FLAG2};
+  vn[14] = AG_Node.{kind = AG_TAG_PROC, name = "ce", b = 1, flags = AG_F_EFFECT_PRESENT, effect_head = 4};
+  vn[15] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 1, c = 1};
+  vn[16] = AG_Node.{kind = AG_TAG_PROC, name = "cw", b = 15};
+  vn[17] = AG_Node.{kind = AG_TAG_STMT_VAR, flags = AG_F_FLAG, loc = AG_Loc.{line = 17}};
+  vn[18] = AG_Node.{kind = AG_TAG_STMT_LEASE, c = 1, loc = AG_Loc.{line = 18}};
+
+  bodies := [3]int.[12, 17, 18];
+  b_msgs := [3]string.[
+    "#total procedure 'tp' performs I/O via 'print'",
+    "#total procedure 'tp' cannot use uninitialized '= ---' ('unsafe')",
+    "#total procedure 'tp' cannot enter host '#lease' ('unsafe'/'foreign')"
+  ];
+  for bi: 0..<3 {
+    vn[19] = AG_Node.{kind = AG_TAG_PROC, name = "tp", b = bodies[bi], flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND};
+    skb := [1]TEP_OutSink.[TEP_OutSink.{}];
+    #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 19, false, diags[..], tbuf[..], skb[..]);
+    #assert skb[0].diags_count == 1 && diags[0].message == b_msgs[bi];
+  }
+  cals := [4]int.[13, 10, 14, 16];
+  c_msgs := [4]string.[
+    "#total procedure 'tp' cannot call #foreign procedure 'cf'",
+    "#total procedure 'tp' reaches recursive procedure 'rself'",
+    "#total procedure 'tp' calls 'ce' with disallowed effect(s) io",
+    "#total procedure 'tp' reaches unbounded 'while' without #decreases in 'cw'"
+  ];
+  for ci: 0..<4 {
+    vn[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = cals[ci], loc = AG_Loc.{line = 21}};
+    vn[22] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 21};
+    vn[19] = AG_Node.{kind = AG_TAG_PROC, name = "tp", b = 22, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND};
+    skc := [1]TEP_OutSink.[TEP_OutSink.{}];
+    #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 19, false, diags[..], tbuf[..], skc[..]);
+    #assert skc[0].diags_count == 1 && diags[0].message == c_msgs[ci];
+  }
+  // Helper called twice via .head list + calling back to root_pid (exercises seen[0]=pid & seen_n dedup & cur=next):
+  vn[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 19}; // calls back to root_pid 19 (already in seen[0]!)
+  vn[24] = AG_Node.{kind = AG_TAG_PROC, name = "c_ok", b = 23};
+  vn[25] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 24, next = 26};
+  vn[26] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 24};
+  vn[27] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 25};
+  vn[19] = AG_Node.{kind = AG_TAG_PROC, name = "tp", b = 27, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND};
+  sk_ok := [1]TEP_OutSink.[TEP_OutSink.{}];
+  #assert TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 19, false, diags[..], tbuf[..], sk_ok[..]);
+
+  // LoopModScan: RANGE, EACH (name + name2), LEASE, SWITCH shadow pop -> post-loop assign MUST record!
+  mn: [24]AG_Node;
+  mn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 1};
+  mn[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "ri"};
+  mn[3] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 2, a = 1};
+  mn[4] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "ri", c = 3, next = 8};
+  mn[5] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "ei"};
+  mn[6] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 5, a = 1};
+  mn[7] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "li", c = 6};
+  mn[8] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "ev", name2 = "ei", c = 7, next = 9};
+  mn[9] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 2, a = 1, next = 10}; // ri AFTER range!
+  mn[10] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 5, a = 1}; // ei AFTER each!
+  mn[11] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 4};
+  mt := [1]TEP_ModTable.[TEP_ModTable.{}];
+  TEP_mod_walk(mn[..], ts[..], mt[..], 11);
+  #assert TEP_mod_find(mt[..], "ri") == TEP_MOD_NON_DEC && TEP_mod_find(mt[..], "ei") == TEP_MOD_NON_INC;
+  #assert TEP_mod_find(mt[..], "ev") == 0 && TEP_mod_find(mt[..], "li") == 0;
+
+  // expr_uses_mutated on .a, .b, .c individually:
+  mn[12] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 2};
+  mn[13] = AG_Node.{kind = AG_TAG_EXPR_IFX, b = 2};
+  mn[14] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 2};
+  #assert TEP_expr_uses_mutated(mn[..], mt[..], 12) && TEP_expr_uses_mutated(mn[..], mt[..], 13) && TEP_expr_uses_mutated(mn[..], mt[..], 14);
+}
+
+#test "TEP final witness suite for meta tags, Tarjan 3-cycle/u=1/enc=0, foreign split, MeasureScan witness/io, and LoopModScan" {
+  // 1. ts[1] signed s8 (kills bt != 0 -> 1) and ts[1] view (kills pt != 0 -> 1 in borrowed_place)
+  ts_s8: [4]AG_Type;
+  ts_s8[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  n_lit: [6]AG_Node;
+  n_lit[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 255}; // -1 as s8 at ts[1]!
+  n_lit[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, constant = 0, name = "x"};
+  n_lit[3] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 1, constant = 1};
+  #assert TEP_eq(TEP_const_int_value(n_lit[..], ts_s8[..], 1)!, TEP_from_s64(-1));
+  #assert TEP_const_int_value(n_lit[..], ts_s8[..], 2) == null;
+  #assert TEP_const_int_value(n_lit[..], ts_s8[..], 3) == null;
+
+  ts_vw: [4]AG_Type;
+  ts_vw[1] = AG_Type.{kind = AG_KIND_VIEW, elem = 1};
+  n_lit[4] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "vw"};
+  n_lit[5] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 1, a = 4, b = 1};
+  #assert TEP_borrowed_place(n_lit[..], ts_vw[..], 5);
+
+  #assert TEP_is_meta_tag(AG_TAG_TYPE_NAMED) && TEP_is_meta_tag(AG_TAG_CASE_BINDING) && !TEP_is_meta_tag(AG_TAG_EXPR_INT);
+
+  // 2. Hole walker: TYPE_NAMED with clean TYPE_VIEW (returns false) and EXPR_HOLE non-type arg (returns false!)
+  hn: [10]AG_Node;
+  hn[1] = AG_Node.{kind = AG_TAG_EXPR_HOLE}; // non-type arg in TYPE_NAMED!
+  hn[2] = AG_Node.{kind = AG_TAG_TYPE_NAMED}; // clean type arg
+  hn[3] = AG_Node.{kind = AG_TAG_TYPE_NAMED, head = 1};
+  hn[4] = AG_Node.{kind = AG_TAG_TYPE_NAMED, head = 2};
+  hn[5] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 6};
+  hn[6] = AG_Node.{kind = AG_TAG_STMT_RETURN};
+  #assert !TEP_proc_has_hole(hn[..], 3) && !TEP_proc_has_hole(hn[..], 4) && !TEP_proc_has_hole(hn[..], 5);
+
+  // 3. Tarjan: pc == 1 self-loop, u == 1 self-loop, 3-cycle (10->11->12->10), enc == 0 cross-edge (14 -> 13 acyclic), non-CALL proc != 0
+  sn: [20]AG_Node;
+  sn[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 10};
+  sn[2] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 11};
+  sn[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 12};
+  sn[4] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 15}; // self-loop at u == 1!
+  sn[5] = AG_Node.{kind = AG_TAG_EXPR_INT, proc = 13}; // non-CALL with proc != 0!
+  sn[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 13}; // cross-edge into already-popped acyclic 13 (enc == 0)!
+  sn[10] = AG_Node.{kind = AG_TAG_PROC, b = 2};
+  sn[11] = AG_Node.{kind = AG_TAG_PROC, b = 3};
+  sn[12] = AG_Node.{kind = AG_TAG_PROC, b = 1};
+  sn[13] = AG_Node.{kind = AG_TAG_PROC, b = 5}; // acyclic!
+  sn[14] = AG_Node.{kind = AG_TAG_PROC, b = 6}; // calls 13 after 13 is popped (enc == 0)!
+  sn[15] = AG_Node.{kind = AG_TAG_PROC, b = 4}; // self-loop!
+
+  scc_r: [20]int;
+  tw: [32]int;
+  p1_self := [1]int.[15];
+  TEP_compute_call_sccs(sn[..], p1_self[..], scc_r[..], tw[..]);
+  #assert scc_r[15] == 15;
+
+  p2_u1 := [2]int.[13, 15];
+  TEP_compute_call_sccs(sn[..], p2_u1[..], scc_r[..], tw[..]);
+  #assert scc_r[13] == 0 && scc_r[15] == 15;
+
+  p5_all := [5]int.[13, 14, 10, 11, 12];
+  TEP_compute_call_sccs(sn[..], p5_all[..], scc_r[..], tw[..]);
+  #assert scc_r[13] == 0 && scc_r[14] == 0;
+  #assert scc_r[10] > 0 && scc_r[10] == scc_r[11] && scc_r[11] == scc_r[12];
+
+  // 4. Separate #foreign #total and #foreign #decreases, MeasureScan #effects(io), 2-clause text_used, witness loc, walk_stmt_decs
+  vn: [40]AG_Node;
+  diags: [16]AG_Diag;
+  tbuf: [4096]u8;
+  opts := TEP_Opts.{has_verification_contracts = true, enforce_contracts = true};
+
+  vn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 1};
+  vn[2] = AG_Node.{kind = AG_TAG_PROC, name = "ft", flags = AG_F_FLAG2 | AG_F_TOTAL_DECL, loc = AG_Loc.{line = 2}};
+  vn[3] = AG_Node.{kind = AG_TAG_PROC, name = "fd", flags = AG_F_FLAG2, decreases_head = 1, loc = AG_Loc.{line = 3}};
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+  #assert !TEP_validate_decreases_and_total(vn[..], ts_s8[..], scc_r[..], opts, 2, false, diags[..], tbuf[..], sk[..]);
+  #assert !TEP_validate_decreases_and_total(vn[..], ts_s8[..], scc_r[..], opts, 3, false, diags[..], tbuf[..], sk[..]);
+  #assert sk[0].diags_count == 2;
+
+  // MeasureScan: #effects(io) (bit 0 = 1), 2 impure decreases clauses in 1 list, 2 bad calls in 1 expr, non-uninit var, non-borrowed assign, walk_stmt_decs
+  vn[4] = AG_Node.{kind = AG_TAG_EFFECT_NAME, name = "io"};
+  vn[5] = AG_Node.{kind = AG_TAG_PROC, name = "h_io", flags = AG_F_EFFECT_PRESENT, effect_head = 4, b = 1};
+  vn[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5, loc = AG_Loc.{line = 60}};
+  vn[7] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 70}};
+  vn[8] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 6, b = 7, next = 9}; // 2 bad calls in 1 expr + 2nd clause at 9!
+  vn[9] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 1, loc = AG_Loc.{line = 90}};
+  vn[10] = AG_Node.{kind = AG_TAG_STMT_VAR, flags = 0, a = 1, next = 12}; // normal var (not uninit!)
+  vn[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "loc_x"};
+  vn[12] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 11, a = 1}; // non-borrowed assign!
+  vn[13] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10};
+  vn[14] = AG_Node.{kind = AG_TAG_PROC, name = "h_clean_body", b = 13};
+  vn[15] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 14, next = 8};
+  // Put while with decreases inside a switch arm to exercise walk_stmt_decs(n.b) and non-decreases while:
+  vn[16] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 1, c = 13, decreases_head = 0, next = 17};
+  vn[17] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 9, c = 13, decreases_head = 9, loc = AG_Loc.{line = 170}}; // expr in .a ignored by walk_stmt_decs!
+  vn[18] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 16};
+  vn[19] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 18};
+  vn[20] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 9, head = 19}; // .a is EXPR_TRY (ignored by walk_stmt_decs!)
+  vn[21] = AG_Node.{kind = AG_TAG_PROC, name = "p_multi", b = 20, decreases_head = 15};
+
+  skm := [1]TEP_OutSink.[TEP_OutSink.{}];
+  #assert !TEP_validate_decreases_and_total(vn[..], ts_s8[..], scc_r[..], opts, 21, false, diags[..], tbuf[..], skm[..]);
+  #assert skm[0].diags_count == 3;
+  #assert diags[0].loc.line == 60 && diags[0].message == "#decreases measure in 'p_multi' exceeds observer effect bound: calls 'h_io' whose #effects allow io";
+  #assert diags[1].loc.line == 90 && diags[1].message == "#decreases measure in 'p_multi' exceeds observer effect bound: 'try' is not allowed inside #decreases";
+  #assert diags[2].loc.line == 90 && diags[2].message == "#decreases measure in 'p_multi' exceeds observer effect bound: 'try' is not allowed inside #decreases";
+
+  // 5. LoopModScan: 64-entry shadow & mod caps, block/switch shadow pop, while s.c walk, non-ident/const/other-var assigns
+  mt := [1]TEP_ModTable.[TEP_ModTable.{}];
+  TEP_mod_push_shadow(mt[..], "");
+  #assert mt[0].shadow_count == 0;
+  nm_buf: [256]u8;
+  for k: 0..<70 {
+    nm_buf[2 * k] = cast(u8)(65 + (k / 10));
+    nm_buf[2 * k + 1] = cast(u8)(48 + (k % 10));
+    nm := cast(string)nm_buf[2 * k ..< 2 * k + 2];
+    TEP_mod_push_shadow(mt[..], nm);
+    TEP_mod_record(mt[..], nm, TEP_MOD_NON_DEC);
+  }
+  #assert mt[0].shadow_count == 64 && mt[0].count == 64;
+
+  mn: [28]AG_Node;
+  mn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 1};
+  mn[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "sh"};
+  mn[3] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "sh", next = 4};
+  mn[4] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 2, a = 1};
+  mn[5] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 3, next = 6}; // inner block shadows sh, then pops!
+  mn[6] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 2, a = 1, next = 11}; // outer sh += 1 MUST record!
+  mn[7] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "swv"};
+  mn[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "swv"};
+  mn[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "out_w"};
+  mn[10] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 9, a = 1}; // switch arm modifies out_w!
+  mn[11] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 12, next = 13};
+  mn[12] = AG_Node.{kind = AG_TAG_SWITCH_CASE, a = 7, b = 10};
+  mn[13] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 8, a = 1, next = 15}; // swv -= 1 AFTER switch MUST record!
+  mn[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 9, a = 2}; // out_w = sh (non-binary rhs -> ARB) inside while!
+  mn[15] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 1, c = 14, next = 18};
+  mn[16] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "z"};
+  mn[17] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_MINUS, a = 2, b = 1}; // sh - 1 (wrong lhs for z!)
+  mn[18] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 16, a = 17, next = 20};
+  mn[19] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_MINUS, a = 16, b = 2}; // z - sh (signed rhs -> ARB!)
+  mn[20] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 16, a = 19};
+  mn[21] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 5};
+
+  mt2 := [1]TEP_ModTable.[TEP_ModTable.{}];
+  TEP_mod_walk(mn[..], ts_s8[..], mt2[..], 21);
+  #assert TEP_mod_find(mt2[..], "sh") == TEP_MOD_NON_DEC;
+  #assert TEP_mod_find(mt2[..], "swv") == TEP_MOD_NON_INC;
+  #assert TEP_mod_find(mt2[..], "out_w") == TEP_MOD_ARB;
+  #assert TEP_mod_find(mt2[..], "z") == TEP_MOD_ARB;
+}
+
+#test "TEP zero-survivor final 34-witness pin-down" {
+  ts: [4]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+
+  // 1. 32-step constant chain for TEP_const_int_value depth=0 + non-ident with valid CONSTANT node
+  cn: [70]AG_Node;
+  cn[66] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 42};
+  for k: 0..<32 {
+    c_id := 2 * k + 2;
+    id_node := 2 * k + 1;
+    next_e := ifx k == 31 then 66 else (2 * (k + 1) + 1);
+    cn[c_id] = AG_Node.{kind = AG_TAG_CONSTANT, a = next_e};
+    cn[id_node] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, constant = c_id};
+  }
+  #assert TEP_eq(TEP_const_int_value(cn[..], ts[..], 1)!, TEP_from_s64(42));
+  cn[67] = AG_Node.{kind = AG_TAG_EXPR_FLOAT, type = 1, constant = 64}; // non-ident pointing at valid CONSTANT 64!
+  #assert TEP_const_int_value(cn[..], ts[..], 67) == null;
+
+  // 2. Tarjan: 2-cycle at indices [0, 1] with p1 self-loop + 3-node acyclic with dirty tw[0..<14]
+  sn: [16]AG_Node;
+  sn[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 11};
+  sn[2] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 10, next = 3};
+  sn[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 11}; // p1 self-loops so tw[3*pc + 1] == tw[4*pc - 1] == 1!
+  sn[4] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 2};
+  sn[10] = AG_Node.{kind = AG_TAG_PROC, b = 1};
+  sn[11] = AG_Node.{kind = AG_TAG_PROC, b = 4};
+  sn[12] = AG_Node.{kind = AG_TAG_PROC, b = 0};
+  sn[13] = AG_Node.{kind = AG_TAG_PROC, b = 0};
+  sn[14] = AG_Node.{kind = AG_TAG_PROC, b = 0};
+  scc_r: [16]int;
+  tw: [20]int;
+  p2 := [2]int.[10, 11];
+  TEP_compute_call_sccs(sn[..], p2[..], scc_r[..], tw[..]);
+  #assert scc_r[10] > 0 && scc_r[10] == scc_r[11];
+
+  for i: 0..<20 { tw[i] = 99; }
+  p3_acyc := [3]int.[12, 13, 14];
+  TEP_compute_call_sccs(sn[..], p3_acyc[..], scc_r[..], tw[..]);
+  #assert scc_r[12] == 0 && scc_r[13] == 0 && scc_r[14] == 0;
+
+  // 3. MeasureScan: nodes[0] foreign trap, contract_head print, block.head print, const cycle + clean const
+  vn: [36]AG_Node;
+  vn[0] = AG_Node.{kind = AG_TAG_PROC, name = "zero_for", flags = AG_F_FLAG2}; // catches proc == 0 if !valid_nid bypassed!
+  vn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 1};
+  vn[2] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0}; // clean call to proc 0!
+  vn[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 0, name = "x"}; // ident with constant 0!
+  vn[4] = AG_Node.{kind = AG_TAG_EXPR_CALL, flags = AG_F_BUILTIN_PRINT, loc = AG_Loc.{line = 4}};
+  vn[5] = AG_Node.{kind = AG_TAG_CONSTANT, a = 1}; // clean const!
+  vn[6] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 5}; // clean const ref!
+  vn[7] = AG_Node.{kind = AG_TAG_CONSTANT, a = 4}; // impure const -> print!
+  vn[8] = AG_Node.{kind = AG_TAG_EXPR_INT, constant = 7, value = 1}; // non-ident with impure constant 7 (must NOT fail)!
+  vn[9] = AG_Node.{kind = AG_TAG_EXPR_BINARY, a = 2, b = 3, c = 6, d = 8};
+  // walk_stmt_decs: TYPE_NAMED.b pointing at impure while + STMT_EXPR with decreases_head!
+  vn[10] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 1, c = 1, decreases_head = 4};
+  vn[11] = AG_Node.{kind = AG_TAG_TYPE_NAMED, b = 10};
+  vn[12] = AG_Node.{kind = AG_TAG_STMT_VAR, d = 11, decreases_head = 4}; // non-while with decreases_head + TYPE_NAMED.b!
+  vn[13] = AG_Node.{kind = AG_TAG_PROC, name = "p_ok", b = 12, decreases_head = 9};
+  diags: [16]AG_Diag;
+  tbuf: [4096]u8;
+  opts := TEP_Opts.{has_verification_contracts = true, enforce_contracts = true};
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+  #assert TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 13, false, diags[..], tbuf[..], sk[..]);
+
+  // Helper with print in contract_head (body clean!) and helper with print in STMT_BLOCK.head:
+  vn[14] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 4};
+  vn[15] = AG_Node.{kind = AG_TAG_PROC, name = "h_con", b = 1, contract_head = 14};
+  vn[16] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 15};
+  vn[17] = AG_Node.{kind = AG_TAG_PROC, name = "p_con", b = 1, decreases_head = 16};
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 17, true, diags[..], tbuf[..], sk[..]);
+
+  vn[18] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 4};
+  vn[19] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 18};
+  vn[20] = AG_Node.{kind = AG_TAG_PROC, name = "h_blk", b = 19};
+  vn[21] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 20};
+  vn[22] = AG_Node.{kind = AG_TAG_PROC, name = "p_blk", b = 1, decreases_head = 21};
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_r[..], opts, 22, true, diags[..], tbuf[..], sk[..]);
+
+  // #total: proc == scc_small.count, clean STMT_VAR with non-FLAG bit + STMT_RETURN with AG_F_FLAG, and print in STMT_BLOCK.head:
+  scc_tiny: [5]int;
+  vn[25] = AG_Node.{kind = AG_TAG_STMT_VAR, flags = AG_F_EFFECT_PRESENT, next = 26};
+  vn[26] = AG_Node.{kind = AG_TAG_STMT_RETURN, flags = AG_F_FLAG};
+  vn[27] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 25};
+  vn[5] = AG_Node.{kind = AG_TAG_PROC, name = "cal_oob", b = 27}; // id == 5 == scc_tiny.count!
+  vn[28] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 5};
+  vn[29] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 28};
+  vn[30] = AG_Node.{kind = AG_TAG_PROC, name = "t_ok", b = 29, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND};
+  #assert TEP_validate_decreases_and_total(vn[..], ts[..], scc_tiny[..], opts, 30, false, diags[..], tbuf[..], sk[..]);
+
+  vn[31] = AG_Node.{kind = AG_TAG_PROC, name = "t_blk_bad", b = 19, flags = AG_F_TOTAL_DECL | AG_F_HAS_STACK_BOUND};
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_tiny[..], opts, 31, false, diags[..], tbuf[..], sk[..]);
+
+  // 4. LoopModScan: 1-char shadow, 64th shadow lookup, count == 1, non-ident/const target, *= const, range s.c, switch only, clean call args
+  mt := [1]TEP_ModTable.[TEP_ModTable.{}];
+  nbuf: [128]u8;
+  for k: 0..<64 {
+    nbuf[2 * k] = cast(u8)(65 + (k / 10));
+    nbuf[2 * k + 1] = cast(u8)(48 + (k % 10));
+    TEP_mod_push_shadow(mt[..], cast(string)nbuf[2 * k ..< 2 * k + 2]);
+  }
+  #assert TEP_mod_shadowed(mt[..], "G3"); // 64th entry (k = 63)!
+
+  mn: [32]AG_Node;
+  mn[0] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, a = 2, b = 1}; // trap if s.a == 0 bypassed!
+  mn[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 1};
+  mn[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "i"}; // 1-char name!
+  mn[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "ro"};
+  mn[4] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 2, a = 1, next = 5}; // i += 1 (shadowed by range!)
+  mn[5] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 3, a = 1}; // ro += 1 inside range!
+  mn[6] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 4};
+  mn[7] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", c = 6, next = 10};
+  mn[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "so"};
+  mn[9] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 8, a = 1};
+  mn[10] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 11, next = 12};
+  mn[11] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 9};
+  mn[12] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 0, next = 15}; // empty switch!
+  mn[13] = AG_Node.{kind = AG_TAG_EXPR_INDEX, name = "bad_ix"}; // non-ident target!
+  mn[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 1, name = "bad_c"}; // const ident target!
+  mn[15] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 13, a = 1, next = 16};
+  mn[16] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 14, a = 1, next = 18};
+  mn[17] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "m1"};
+  mn[18] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_STAR_EQUAL, c = 17, a = 1, next = 21}; // *= 1 -> ARB!
+  mn[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "m2"};
+  mn[20] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_MINUS, a = 19, b = 1}; // m2 - 1
+  mn[21] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_STAR_EQUAL, c = 19, a = 20, next = 23}; // m2 *= (m2 - 1) -> ARB!
+  mn[22] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "m3"};
+  mn[23] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 22, a = 0, next = 26}; // s.a == 0 -> ARB!
+  mn[24] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "m4"};
+  mn[25] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, a = 1, b = 1}; // 1 + 1 (rhs.a not ident!) -> ARB!
+  mn[26] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 24, a = 25, next = 29};
+  mn[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "m5"};
+  mn[28] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_STAR, a = 27, b = 1}; // m5 * 1 -> ARB!
+  mn[29] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 27, a = 28};
+  mn[30] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 7};
+
+  mt2 := [1]TEP_ModTable.[TEP_ModTable.{}];
+  TEP_mod_walk(mn[..], ts[..], mt2[..], 30);
+  #assert mt2[0].count == 7;
+  #assert TEP_mod_find(mt2[..], "i") == 0 && TEP_mod_find(mt2[..], "bad_ix") == 0 && TEP_mod_find(mt2[..], "bad_c") == 0;
+  #assert TEP_mod_find(mt2[..], "ro") == TEP_MOD_NON_DEC && TEP_mod_find(mt2[..], "so") == TEP_MOD_NON_DEC;
+  #assert TEP_mod_find(mt2[..], "m1") == TEP_MOD_ARB && TEP_mod_find(mt2[..], "m2") == TEP_MOD_ARB;
+  #assert TEP_mod_find(mt2[..], "m3") == TEP_MOD_ARB && TEP_mod_find(mt2[..], "m4") == TEP_MOD_ARB && TEP_mod_find(mt2[..], "m5") == TEP_MOD_ARB;
+
+  // Clean .head list on expr_uses_mutated + single impure const ref + rhs.kind/rhs.a && witnesses!
+  vn[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, constant = 7}; // single visit to impure const 7!
+  vn[33] = AG_Node.{kind = AG_TAG_PROC, name = "p_c1", b = 1, decreases_head = 32};
+  #assert !TEP_validate_decreases_and_total(vn[..], ts[..], scc_tiny[..], opts, 33, true, diags[..], tbuf[..], sk[..]);
+
+  mn[31] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 2}; // "i" is unmutated!
+  #assert !TEP_expr_uses_mutated(mn[..], mt2[..], 31);
+
+  mn2: [20]AG_Node;
+  mn2[0] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x2"}; // trap if valid_nid(rhs.a) bypassed!
+  mn2[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 1};
+  mn2[2] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "x1"};
+  mn2[3] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_PLUS, a = 2, b = 1}; // non-binary with op=PLUS, a=x1, b=1!
+  mn2[4] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 2, a = 3, next = 7};
+  mn2[5] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "x2"};
+  mn2[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, a = 0, b = 1}; // rhs.a == 0!
+  mn2[7] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 5, a = 6, next = 11};
+  mn2[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "x3"};
+  mn2[9] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "x3"}; // kind != IDENT, name == "x3"!
+  mn2[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, a = 9, b = 1};
+  mn2[11] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 8, a = 10, next = 14};
+  mn2[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "x4"};
+  mn2[13] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, a = 2, b = 1}; // kind == IDENT, name == "x1" != "x4"!
+  mn2[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 12, a = 13};
+  mn2[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 4};
+  mt3 := [1]TEP_ModTable.[TEP_ModTable.{}];
+  TEP_mod_walk(mn2[..], ts[..], mt3[..], 15);
+  #assert TEP_mod_find(mt3[..], "x1") == TEP_MOD_ARB && TEP_mod_find(mt3[..], "x2") == TEP_MOD_ARB;
+  #assert TEP_mod_find(mt3[..], "x3") == TEP_MOD_ARB && TEP_mod_find(mt3[..], "x4") == TEP_MOD_ARB;
+}

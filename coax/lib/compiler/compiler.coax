@@ -26,6 +26,8 @@
 #load "ctir/tv_spirv.coax";
 #load "ctir/driver.coax";
 #load "ast-graph.coax";
+#load "passes/trap-elide.coax";
+#load "prover/ast-driver.coax";
 #load "emit/spirv-tree.coax";
 #load "emit/shader-tree.coax";
 #load "emit/compute-common.coax";

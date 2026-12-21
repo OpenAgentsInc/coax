@@ -1,0 +1,462 @@
+// #export_c procedure prover driver for #prove (R25, #34).
+#load "ast-discharge.coax";
+#authority;
+
+PVA_prove_proc :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  pid: int,
+  wrapping: bool,
+  prove_steps: u64,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  pw: [] PVA_PrepWork,
+  cone_a: [] PVA_Cone,
+  cone_b: [] PVA_Cone,
+  mdl: [] PVA_ModelData,
+  state_pool: [] PVA_SsaState,
+  ret_pool: [] PVA_ReturnEdge,
+  node_flags: [] u8,
+  text_buf: [] u8
+) -> PVA_ProveProcOut #export_c #effects(reads, writes, traps) {
+  PVA_dag_init(dag);
+  ctx[0] = PVA_VcgCtx.{root_pid = pid, wrapping = wrapping, prove_steps = prove_steps};
+  p := nodes[pid];
+  pname := p.name;
+
+  entry_st := [1]PVA_SsaState.[PVA_SsaState.{path_cond = dag[0].n_true, reachable = true}];
+  params: [PVA_MAX_LOCALS]PVA_ParamSym;
+  param_n := 0;
+  prm := p.head;
+  for _prmstep: 0..<PVA_MAX_LOCALS { // mutant: equivalent (param_n < PVA_MAX_LOCALS)
+    if !PVA_valid_nid(nodes, prm) { break; }
+    pn := nodes[prm];
+    pv := PVA_fresh_sym_val(nodes, types, scc_rep, dag, ctx, text_buf, pn.type, pn.name, true, false, true, entry_st[..], pn.loc); // mutant: equivalent (is_param unused in PVA_fresh_sym_val)
+    PVA_state_set_local(nodes, ctx, entry_st[..], pn.name, pv, pn.loc);
+    params[param_n] = PVA_ParamSym.{name = pn.name, type_id = pn.type, loc = pn.loc, val = pv};
+    param_n += 1;
+    prm = pn.next;
+  }
+
+  no_rn := [1]int.[0]; // mutant: equivalent (has_rets == false ignores try_ret_n)
+  req_traps := AG_has_flag(p.flags, AG_F_NO_TRAPS) || AG_has_flag(p.flags, AG_F_TOTAL_DECL);
+  cc := p.contract_head;
+  for _reqstep: 0..<nodes.count { // mutant: equivalent (acyclic contract list <= nodes.count)
+    if !(PVA_valid_nid(nodes, cc)) { break; }
+    if !AG_has_flag(nodes[cc].flags, AG_F_FLAG) {
+      rv := PVA_lower_expr(nodes, types, scc_rep, dag, ctx, text_buf, nodes[cc].a, entry_st[..], entry_st[0..<0], req_traps, false, ret_pool, state_pool, 0, no_rn[..], entry_st[0..<0]); // mutant: equivalent (#requires never uses old(...)/return/tx_rollback)
+      if rv.kind == PVA_SYM_SCALAR && rv.width == 1 { // mutant: equivalent (checked #requires clauses always have bool width == 1)
+        entry_st[0].path_cond = PVA_mk_and(dag, entry_st[0].path_cond, rv.node);
+        if entry_st[0].path_cond == dag[0].n_false { entry_st[0].reachable = false; }
+      }
+    }
+    cc = nodes[cc].next;
+  }
+
+  dec := p.decreases_head;
+  dloc := PVA_pick_loc(p.decreases_loc, p.loc);
+  for _decstep: 0..<nodes.count { // mutant: equivalent (acyclic decreases list <= nodes.count)
+    if !PVA_valid_nid(nodes, dec) { break; }
+    dv := PVA_lower_expr(nodes, types, scc_rep, dag, ctx, text_buf, dec, entry_st[..], entry_st[0..<0], true, false, ret_pool, state_pool, 0, no_rn[..], entry_st[0..<0]); // mutant: equivalent (#decreases never uses old(...)/return/tx_rollback)
+    if dv.is_signed {
+      PVA_add_obl(nodes, dag, ctx, entry_st[..], PVA_OBL_DECREASES_NONNEG, dloc, PVA_mk_bin(dag, PV_OP_SLE, 1, PVA_c_bv(dag, 0, dv.width), dv.node), "procedure #decreases non-negativity at entry");
+    }
+    dec = nodes[dec].next;
+  }
+
+  orig_entry := [1]PVA_SsaState.[entry_st[0]];
+  body_st := [1]PVA_SsaState.[entry_st[0]];
+  ctx[0].ret_top = PVA_MAX_RETS; // mutant: equivalent (defensive return-edge scratch partition)
+  ret_n := [1]int.[0];
+  no_bn := [1]int.[0]; // mutant: equivalent (top-level body has no outer loop breaks/continues)
+  PVA_lower_stmt(nodes, types, scc_rep, dag, ctx, text_buf, p.b, body_st[..], true, ret_pool, state_pool, 0, ret_n[..], false, 0, no_bn[..], false, 0, no_bn[..], entry_st[0..<0], orig_entry[..]); // mutant: equivalent (top-level body has no outer breaks/continues/tx_rollback)
+  if body_st[0].reachable && ret_n[0] < PVA_MAX_RETS && ret_n[0] < ret_pool.count { // mutant: equivalent (defensive return pool cap)
+    ret_pool[ret_n[0]] = PVA_ReturnEdge.{cond = body_st[0].path_cond, val = PVA_default_sym_val(nodes, types, scc_rep, dag, ctx, text_buf, PVA_T_VOID, true, body_st[..], p.loc), post_state = body_st[0]}; // mutant: equivalent (PVA_T_VOID ignores has_st)
+    ret_n[0] += 1;
+  }
+
+  ret_pt := PVA_phys_type(types, p.type);
+  is_void_ret := !PVA_valid_tid(types, ret_pt) || types[ret_pt].kind == AG_KIND_VOID;
+  for ri: 0..<ret_n[0] {
+    if ret_pool[ri].cond == dag[0].n_false || ctx[0].unsupported { continue; } // mutant: equivalent (PVA_discharge_proc_obls returns E0937 immediately on ctx.unsupported)
+    pst := [1]PVA_SsaState.[ret_pool[ri].post_state];
+    PVA_check_struct_invariants(nodes, types, scc_rep, dag, ctx, text_buf, ret_pool[ri].val, pst[..], p.loc, PVA_fmt3(ctx, text_buf, "return from '", pname, "'"));
+
+    for pi: 0..<param_n {
+      pt := PVA_phys_type(types, params[pi].type_id);
+      pv := params[pi].val;
+      if !PVA_valid_tid(types, pt) || types[pt].kind != AG_KIND_VIEW || types[pt].length != 0 || pv.kind != PVA_SYM_VIEW { continue; } // mutant: equivalent (AG_KIND_VIEW params always produce PVA_SYM_VIEW or mark unsupported)
+      elem_t := PVA_phys_type(types, types[pt].elem);
+      if !PVA_valid_tid(types, elem_t) || types[elem_t].kind != AG_KIND_STRUCT || !PVA_valid_nid(nodes, types[elem_t].decl) || !PVA_valid_nid(nodes, nodes[types[elem_t].decl].contract_head) { // mutant: equivalent (optimization pre-filter; PVA_SYM_VIEW guarantees valid elem_t/decl and PVA_check_struct_invariants is a no-op without struct contract_head)
+        continue;
+      }
+      checked_idxs: [PVA_MAX_STORE_LOG]int;
+      chk_n := [1]int.[0]; // mutant: equivalent (node 0 is width-1 n_false, never a 64-bit phys_idx)
+      for si: 0..<pst[0].store_count {
+        sop := pst[0].store_log[si];
+        belongs := false;
+        for c: 0..<pv.col_count {
+          if dag[0].col_aids[pv.col_start + c] == sop.aid { belongs = true; break; }
+        }
+        if belongs && !PVA_int_in_slice(checked_idxs[..], chk_n[0], sop.idx_node) {
+          checked_idxs[chk_n[0]] = sop.idx_node;
+          chk_n[0] += 1; // mutant: equivalent (skipped zero slots hold node 0 != any 64-bit phys_idx)
+          rel_idx := PVA_mk_bin(dag, PV_OP_BV_SUB, 64, sop.idx_node, pv.offset_node);
+          elem := PVA_read_view_elem(nodes, types, scc_rep, dag, ctx, text_buf, pv, rel_idx, true, pst[..], p.loc);
+          PVA_check_struct_invariants(nodes, types, scc_rep, dag, ctx, text_buf, elem, pst[..], p.loc, PVA_fmt3(ctx, text_buf, "writable slice '", params[pi].name, "' on exit"));
+        }
+      }
+    }
+
+    ens_num := 0;
+    cc = p.contract_head;
+    for _ensstep: 0..<nodes.count { // mutant: equivalent (acyclic contract list <= nodes.count)
+      if !PVA_valid_nid(nodes, cc) { break; }
+      if AG_has_flag(nodes[cc].flags, AG_F_FLAG) {
+        ens_num += 1;
+        ens_st := [1]PVA_SsaState.[pst[0]];
+        ens_st[0].locals = orig_entry[0].locals;
+        ens_st[0].local_count = orig_entry[0].local_count;
+        if !is_void_ret { PVA_state_set_local(nodes, ctx, ens_st[..], "result", ret_pool[ri].val, nodes[cc].loc); }
+        ev := PVA_lower_expr(nodes, types, scc_rep, dag, ctx, text_buf, nodes[cc].a, ens_st[..], orig_entry[..], true, false, ret_pool, state_pool, 0, no_rn[..], entry_st[0..<0]); // mutant: equivalent (#ensures never uses return/tx_rollback)
+        if ev.kind == PVA_SYM_SCALAR && ev.width == 1 { // mutant: equivalent (checked #ensures clauses always have bool width == 1)
+          PVA_add_obl(nodes, dag, ctx, pst[..], PVA_OBL_PROC_ENSURES, nodes[cc].loc, ev.node, PVA_fmt_idx_msg(ctx, text_buf, "#ensures clause ", ens_num, " of '", pname, "'"));
+        }
+      }
+      cc = nodes[cc].next;
+    }
+  }
+
+  return PVA_discharge_proc_obls(nodes, types, scc_rep, dag, ctx, pw, cone_a, cone_b, mdl, text_buf, pid, params[..], param_n, prove_steps, node_flags);
+}
+
+#test "PVA ast-driver 1: PVA_prove_proc contracts, #no_traps/#total #requires, #decreases, and writable struct slice exit" {
+  tbuf: [65536]u8;
+  ns: [130]AG_Node;
+  ts: [30]AG_Type;
+  scc_r: [130]int;
+  nflags: [130]u8;
+  ts[PVA_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[PVA_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true, name = "s8"};
+  ts[PVA_T_INT] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int", size = 8};
+  ts[PVA_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false, name = "u8", size = 1};
+
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "bal", type = PVA_T_INT};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 20};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "bal", field_index = 0, type = PVA_T_INT, a = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = PVA_T_INT};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 4, b = 5};
+  ns[7] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_STRUCT, name = "Acct", head = 2, contract_head = 7};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 8, name = "Acct", size = 8};
+  ts[21] = AG_Type.{kind = AG_KIND_VIEW, elem = 20, length = 0, name = "[]Acct"};
+  ts[22] = AG_Type.{kind = AG_KIND_ARRAY, elem = 20, length = 2, name = "[2]Acct"};
+  ts[23] = AG_Type.{kind = AG_KIND_VIEW, elem = PVA_T_U8, length = 0, name = "[]u8"};
+
+  dag: [1]PVA_Dag; ctx: [1]PVA_VcgCtx; pw: [1]PVA_PrepWork; ca: [1]PVA_Cone; cb: [1]PVA_Cone; mdl: [1]PVA_ModelData;
+  sp: [256]PVA_SsaState; rp: [256]PVA_ReturnEdge;
+
+  ns[10] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 8, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_PARAM, name = "u", type = PVA_T_U8};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 8};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = 8};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = 8};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_PLUS, type = 8, a = 12, b = 13};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GT, type = PVA_T_BOOL, a = 15, b = 14};
+  ns[17] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 16};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  ns[19] = AG_Node.{kind = AG_TAG_PROC, name = "req_nt", type = PVA_T_VOID, head = 10, contract_head = 17, b = 18, flags = AG_F_PROVE_DECL | AG_F_NO_TRAPS};
+  ns[20] = AG_Node.{kind = AG_TAG_PROC, name = "req_tt", type = PVA_T_VOID, head = 10, contract_head = 17, b = 18, flags = AG_F_PROVE_DECL | AG_F_TOTAL_DECL};
+  ns[21] = AG_Node.{kind = AG_TAG_PROC, name = "req_ok", type = PVA_T_VOID, head = 10, contract_head = 17, b = 18, flags = AG_F_PROVE_DECL};
+  #assert !PVA_prove_proc(ns[..], ts[..], scc_r[..], 19, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nflags[..], tbuf[..]).ok;
+  #assert !PVA_prove_proc(ns[..], ts[..], scc_r[..], 20, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nflags[..], tbuf[..]).ok;
+  #assert PVA_prove_proc(ns[..], ts[..], scc_r[..], 21, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nflags[..], tbuf[..]).ok;
+
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_BOOL, value = 0, type = PVA_T_BOOL};
+  ns[23] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 22};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_DEFER};
+  ns[25] = AG_Node.{kind = AG_TAG_PROC, name = "vac_p", type = PVA_T_VOID, contract_head = 23, b = 24, flags = AG_F_PROVE_DECL};
+  #assert PVA_prove_proc(ns[..], ts[..], scc_r[..], 25, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nflags[..], tbuf[..]).ok;
+
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = 8, next = 27};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "u", type = PVA_T_U8};
+  ns[28] = AG_Node.{kind = AG_TAG_PROC, name = "dec_u", type = PVA_T_VOID, head = 10, b = 18, decreases_head = 27, flags = AG_F_PROVE_DECL};
+  #assert PVA_prove_proc(ns[..], ts[..], scc_r[..], 28, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nflags[..], tbuf[..]).obligations == 0;
+  ns[29] = AG_Node.{kind = AG_TAG_PROC, name = "dec_s", type = PVA_T_VOID, head = 10, b = 18, decreases_head = 26, decreases_loc = AG_Loc.{line = 88}, flags = AG_F_PROVE_DECL};
+  rd_s := PVA_prove_proc(ns[..], ts[..], scc_r[..], 29, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nflags[..], tbuf[..]);
+  #assert !rd_s.ok && rd_s.diag.code == "E0936" && rd_s.diag.loc.line == 88;
+
+  ns[30] = AG_Node.{kind = AG_TAG_PARAM, name = "xs", type = 21};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "xs", type = 21};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", type = PVA_T_INT, a = 31};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "s", type = PVA_T_INT, a = 5, next = 39};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s", type = PVA_T_INT};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "i", type = PVA_T_INT};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 20, a = 31, b = 35};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "bal", field_index = 0, type = PVA_T_INT, a = 36};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 34, a = 37};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", type = PVA_T_INT, a = 5, b = 32, c = 38, next = 40};
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 34};
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 33};
+  ns[42] = AG_Node.{kind = AG_TAG_PROC, name = "sum_bals", type = PVA_T_INT, flags = AG_F_PURE_DECL, head = 30, b = 41};
+
+  ns[43] = AG_Node.{kind = AG_TAG_PARAM, name = "ar", type = 22, next = 44};
+  ns[44] = AG_Node.{kind = AG_TAG_PARAM, name = "bs", type = 23, next = 45};
+  ns[45] = AG_Node.{kind = AG_TAG_PARAM, name = "xs", type = 21};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "bs", type = 23};
+  ns[47] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", type = PVA_T_INT, a = 46};
+  ns[48] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GT, type = PVA_T_BOOL, a = 32, b = 5};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GT, type = PVA_T_BOOL, a = 47, b = 5};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 42, type = PVA_T_INT, head = 31};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 100, type = PVA_T_INT};
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_LT, type = PVA_T_BOOL, a = 50, b = 51};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 20, a = 31, b = 5};
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "bal", field_index = 0, type = PVA_T_INT, a = 53};
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_LT, type = PVA_T_BOOL, a = 54, b = 51};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "result", type = 20};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "bal", field_index = 0, type = PVA_T_INT, a = 56};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_OLD, type = PVA_T_INT, a = 54};
+  ns[59] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GT, type = PVA_T_BOOL, a = 57, b = 58};
+  ns[60] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 48, next = 61};
+  ns[61] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 49, next = 62};
+  ns[62] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 52, next = 63};
+  ns[63] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 55, next = 64};
+  ns[64] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 59};
+  ns[65] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = PVA_T_U8, a = 46, b = 5};
+  ns[66] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = PVA_T_U8};
+  ns[67] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = PVA_T_INT};
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 65, a = 66, next = 69};
+  ns[69] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 54, a = 67, next = 70};
+  ns[70] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 54, a = 67, next = 71};
+  ns[71] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 53};
+  ns[72] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 68};
+  ns[73] = AG_Node.{kind = AG_TAG_PROC, name = "upd", type = 20, head = 43, contract_head = 60, b = 72, flags = AG_F_PROVE_DECL};
+  r_upd := PVA_prove_proc(ns[..], ts[..], scc_r[..], 73, true, 100000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nflags[..], tbuf[..]);
+  #assert r_upd.ok && ctx[0].wrapping && r_upd.obligations >= 3;
+
+  ns[74] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_MINUS_EQUAL, c = 54, a = 67};
+  ns[75] = AG_Node.{kind = AG_TAG_PROC, name = "bad_upd", type = PVA_T_VOID, head = 45, contract_head = 60, b = 74, flags = AG_F_PROVE_DECL};
+  ns[60] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 48};
+  r_bad_u := PVA_prove_proc(ns[..], ts[..], scc_r[..], 75, true, 50000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nflags[..], tbuf[..]);
+  #assert !r_bad_u.ok && r_bad_u.diag.code == "E0936";
+}
+
+#test "PVA ast-driver 2: prove_proc 2-term decreases, 2nd ensures, return invariant, and 2-col writable slice" {
+  tbuf: [65536]u8;
+  ns: [90]AG_Node; ts: [36]AG_Type; scc_r: [90]int; nf: [90]u8;
+  ts[PVA_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[29] = AG_Type.{kind = AG_KIND_VOID, name = "alt_void"};
+  ts[PVA_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[PVA_T_INT] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int", size = 8};
+  ts[PVA_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false, name = "u8", size = 1};
+  ts[18] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = PVA_T_INT};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 13};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "b", field_index = 0, type = PVA_T_INT, a = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = PVA_T_INT};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 4, b = 5};
+  ns[7] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_STRUCT, name = "Acct13", head = 2, contract_head = 7};
+  ts[13] = AG_Type.{kind = AG_KIND_STRUCT, decl = 8, name = "Acct13", size = 8};
+  ns[10] = AG_Node.{kind = AG_TAG_FIELD, name = "hi", type = PVA_T_INT, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, name = "lo", type = PVA_T_INT, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, name = "un_p", type = PVA_T_INT};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 20};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "hi", field_index = 0, type = PVA_T_INT, a = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "lo", field_index = 1, type = PVA_T_INT, a = 13};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "un_p", field_index = 2, type = PVA_T_INT, a = 13};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 15, b = 5};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 14, b = 15};
+  ns[19] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 16, b = 5};
+  ns[20] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 17, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 18, next = 22};
+  ns[22] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 19};
+  ns[23] = AG_Node.{kind = AG_TAG_STRUCT, name = "RevSpan", head = 10, contract_head = 20};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 23, name = "RevSpan"};
+  ts[21] = AG_Type.{kind = AG_KIND_VIEW, elem = 20, name = "[]RevSpan"};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  dag: [1]PVA_Dag; ctx: [1]PVA_VcgCtx; pw: [1]PVA_PrepWork; ca: [1]PVA_Cone; cb: [1]PVA_Cone; mdl: [1]PVA_ModelData;
+  sp: [256]PVA_SsaState; rp: [256]PVA_ReturnEdge;
+
+  ns[30] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = PVA_T_INT, next = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_PARAM, name = "y", type = PVA_T_INT};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = PVA_T_INT, next = 33};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "y", type = PVA_T_INT};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 32, b = 5};
+  ns[35] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 34};
+  ns[37] = AG_Node.{kind = AG_TAG_PROC, name = "p_dec2", type = 29, head = 30, contract_head = 35, decreases_head = 32, b = 25, flags = AG_F_PROVE_DECL};
+  #assert !PVA_prove_proc(ns[..], ts[..], scc_r[..], 37, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]).ok;
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = PVA_T_INT};
+  #assert PVA_prove_proc(ns[..], ts[..], scc_r[..], 37, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]).ok;
+
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "result", type = PVA_T_INT};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GT, type = PVA_T_BOOL, a = 40, b = 32};
+  ns[42] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 34, next = 43};
+  ns[43] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 41};
+  ns[44] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 34, next = 42};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 32};
+  ns[46] = AG_Node.{kind = AG_TAG_PROC, name = "p_ens", type = PVA_T_INT, head = 30, contract_head = 44, b = 45, flags = AG_F_PROVE_DECL};
+  rens := PVA_prove_proc(ns[..], ts[..], scc_r[..], 46, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]);
+  #assert !rens.ok && rens.diag.code == "E0936" && rens.diag.message == "#prove falsified #ensures clause 2 of 'p_ens' in 'p_ens' — counterexample: x = 0, y = 0";
+
+  ns[50] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "ac", type = 13, next = 54};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ac", type = 13};
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "b", field_index = 0, type = PVA_T_INT, a = 51};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = PVA_TOK_MINUS, type = PVA_T_INT, a = 60};
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = PVA_T_INT};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 52, a = 53, next = 55};
+  ns[55] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 51};
+  ns[56] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 50};
+  ns[57] = AG_Node.{kind = AG_TAG_PROC, name = "bad_ret", type = 13, b = 56, flags = AG_F_PROVE_DECL};
+  r_br := PVA_prove_proc(ns[..], ts[..], scc_r[..], 57, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]);
+  #assert !r_br.ok && r_br.diag.code == "E0936" && r_br.diag.message == "#prove falsified struct #invariant(1) of 'Acct13' at return from 'bad_ret' in 'bad_ret'";
+
+  ns[70] = AG_Node.{kind = AG_TAG_PARAM, name = "ss", type = 18, next = 71};
+  ns[71] = AG_Node.{kind = AG_TAG_PARAM, name = "rv", type = 21};
+  ns[72] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "rv", type = 21};
+  ns[73] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", type = PVA_T_INT, a = 72};
+  ns[74] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = PVA_T_INT};
+  ns[75] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 73, b = 74};
+  ns[76] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 75};
+  ns[77] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 20, a = 72, b = 60};
+  ns[78] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "lo", field_index = 1, type = PVA_T_INT, a = 77};
+  ns[79] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 78, a = 5, next = 80};
+  ns[80] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 78, a = 5};
+  ns[81] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 79};
+  ns[82] = AG_Node.{kind = AG_TAG_PROC, name = "wr_rv", type = -1, head = 70, contract_head = 76, b = 81, flags = AG_F_PROVE_DECL};
+  r_wr := PVA_prove_proc(ns[..], ts[..], scc_r[..], 82, false, 50000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]);
+  #assert r_wr.ok && r_wr.obligations == 4;
+}
+
+#test "PVA ast-driver 3: prove_proc param invariants, user non-shrink, orig_entry ensures, and writable slice dedup" {
+  tbuf: [65536]u8;
+  ns: [180]AG_Node; ts: [36]AG_Type; scc_r: [180]int; nf: [180]u8;
+  ts[PVA_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[PVA_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[PVA_T_INT] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int", size = 8};
+  ts[PVA_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false, name = "u8", size = 1};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = PVA_T_INT};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 13};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "b", field_index = 0, type = PVA_T_INT, a = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = PVA_T_INT};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 4, b = 5};
+  ns[7] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_STRUCT, name = "Acct13", head = 2, contract_head = 7};
+  ts[13] = AG_Type.{kind = AG_KIND_STRUCT, decl = 8, name = "Acct13", size = 8};
+  ns[10] = AG_Node.{kind = AG_TAG_FIELD, name = "hi", type = PVA_T_INT, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, name = "lo", type = PVA_T_INT};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 20};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "hi", field_index = 0, type = PVA_T_INT, a = 13};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "lo", field_index = 1, type = PVA_T_INT, a = 13};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 15, b = 5};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 14, b = 15};
+  ns[20] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 17, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 18};
+  ns[23] = AG_Node.{kind = AG_TAG_STRUCT, name = "RevSpan", head = 10, contract_head = 20};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 23, name = "RevSpan"};
+  ts[21] = AG_Type.{kind = AG_KIND_VIEW, elem = 20, name = "[]RevSpan"};
+  ts[22] = AG_Type.{kind = AG_KIND_VIEW, elem = -1, name = "[]e_neg"};
+  ts[23] = AG_Type.{kind = AG_KIND_STRUCT, decl = -1, name = "BadD"};
+  ts[24] = AG_Type.{kind = AG_KIND_VIEW, elem = 23, name = "[]BadD"};
+  ns[24] = AG_Node.{kind = AG_TAG_STRUCT, name = "BadC", head = 2, contract_head = -1};
+  ts[25] = AG_Type.{kind = AG_KIND_STRUCT, decl = 24, name = "BadC"};
+  ts[26] = AG_Type.{kind = AG_KIND_VIEW, elem = 25, name = "[]BadC"};
+  ts[27] = AG_Type.{kind = AG_KIND_VIEW, elem = PVA_T_U8, name = "[]u8"};
+  ts[28] = AG_Type.{kind = AG_KIND_ARRAY, elem = 13, length = 2, name = "[2]Acct13"};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+  dag: [1]PVA_Dag; ctx: [1]PVA_VcgCtx; pw: [1]PVA_PrepWork; ca: [1]PVA_Cone; cb: [1]PVA_Cone; mdl: [1]PVA_ModelData;
+  sp: [256]PVA_SsaState; rp: [256]PVA_ReturnEdge;
+
+  ns[30] = AG_Node.{kind = AG_TAG_PARAM, name = "a", type = 13};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "a", type = 13};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "b", field_index = 0, type = PVA_T_INT, a = 31};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 32, b = 5};
+  ns[34] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 33};
+  ns[35] = AG_Node.{kind = AG_TAG_PROC, name = "p_ac", type = PVA_T_VOID, head = 30, contract_head = 34, decreases_head = 31, b = 25, flags = AG_F_PROVE_DECL};
+  rp[1] = PVA_ReturnEdge.{cond = 1};
+  #assert PVA_prove_proc(ns[..], ts[..], scc_r[..], 35, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]).ok;
+
+  ns[36] = AG_Node.{kind = AG_TAG_PARAM, name = "b", type = PVA_T_BOOL, next = 37};
+  ns[37] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = PVA_T_INT};
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "b", type = PVA_T_BOOL};
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x", type = PVA_T_INT};
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 50, type = PVA_T_INT};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_EQEQ, type = PVA_T_BOOL, a = 39, b = 40};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_OROR, type = PVA_T_BOOL, a = 38, b = 41};
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_EQEQ, type = PVA_T_BOOL, a = 39, b = 5};
+  ns[45] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 43, next = 46};
+  ns[46] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 44};
+  ns[47] = AG_Node.{kind = AG_TAG_PROC, name = "p_ns", type = PVA_T_VOID, head = 36, contract_head = 45, b = 25, flags = AG_F_PROVE_DECL};
+  r_pns := PVA_prove_proc(ns[..], ts[..], scc_r[..], 47, false, 50000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]);
+  #assert !r_pns.ok && mdl[0].var_bits[1] != 0;
+
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 99, type = PVA_T_INT};
+  lnames := [63]string.[
+    "body_loc", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11", "l12", "l13", "l14", "l15",
+    "l16", "l17", "l18", "l19", "l20", "l21", "l22", "l23", "l24", "l25", "l26", "l27", "l28", "l29", "l30", "l31",
+    "l32", "l33", "l34", "l35", "l36", "l37", "l38", "l39", "l40", "l41", "l42", "l43", "l44", "l45", "l46", "l47",
+    "l48", "l49", "l50", "l51", "l52", "l53", "l54", "l55", "l56", "l57", "l58", "l59", "l60", "l61", "l62"
+  ];
+  for li: 0..<63 {
+    nid_l := 110 + li;
+    nxt_l := ifx li + 1 < 63 then 110 + li + 1 else 52;
+    ns[nid_l] = AG_Node.{kind = AG_TAG_STMT_VAR, name = lnames[li], type = PVA_T_INT, a = 50, next = nxt_l};
+  }
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 39, a = 50, next = 53};
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 39};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 110};
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_EQEQ, type = PVA_T_BOOL, a = 39, b = 5};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "result", type = PVA_T_INT};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_PLUS, type = PVA_T_INT, a = 39, b = 50};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_EQEQ, type = PVA_T_BOOL, a = 56, b = 57};
+  ns[59] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 55, next = 60};
+  ns[60] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 58};
+  ns[61] = AG_Node.{kind = AG_TAG_PROC, name = "p_orig", type = PVA_T_INT, head = 37, contract_head = 59, b = 54, flags = AG_F_PROVE_DECL};
+  #assert PVA_prove_proc(ns[..], ts[..], scc_r[..], 61, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]).ok;
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "body_loc", type = PVA_T_INT};
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_EQEQ, type = PVA_T_BOOL, a = 56, b = 62};
+  ns[60] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 63};
+  #assert PVA_prove_proc(ns[..], ts[..], scc_r[..], 61, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]).diag.code == "E0937";
+
+  ns[64] = AG_Node.{kind = AG_TAG_PARAM, name = "p_neg", type = -1, next = 65};
+  ns[65] = AG_Node.{kind = AG_TAG_PARAM, name = "p_eneg", type = 22, next = 66};
+  ns[66] = AG_Node.{kind = AG_TAG_PARAM, name = "p_bd", type = 24, next = 67};
+  ns[67] = AG_Node.{kind = AG_TAG_PARAM, name = "p_bc", type = 26, next = 70};
+  ns[70] = AG_Node.{kind = AG_TAG_PARAM, name = "bs", type = 27, next = 71};
+  ns[71] = AG_Node.{kind = AG_TAG_PARAM, name = "ar", type = 28, next = 72};
+  ns[72] = AG_Node.{kind = AG_TAG_PARAM, name = "rv", type = 21};
+  ns[73] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "bs", type = 27};
+  ns[74] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "rv", type = 21};
+  ns[75] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", type = PVA_T_INT, a = 73};
+  ns[76] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", type = PVA_T_INT, a = 74};
+  ns[77] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 2, type = PVA_T_INT};
+  ns[78] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 75, b = 77};
+  ns[79] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 76, b = 77};
+  ns[80] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 78, next = 81};
+  ns[81] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 79};
+  ns[82] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = PVA_T_U8, a = 73, b = 5};
+  ns[83] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = PVA_T_U8};
+  ns[84] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1, type = PVA_T_INT};
+  ns[85] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 20, a = 74, b = 84};
+  ns[86] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "hi", field_index = 0, type = PVA_T_INT, a = 85};
+  ns[87] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "lo", field_index = 1, type = PVA_T_INT, a = 85};
+  ns[88] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 5, type = PVA_T_INT};
+  ns[89] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 82, a = 83, next = 90};
+  ns[90] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 86, a = 88, next = 91};
+  ns[91] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 87, a = 84};
+  ns[92] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 89};
+  ns[93] = AG_Node.{kind = AG_TAG_PROC, name = "wr_all", type = PVA_T_VOID, head = 67, contract_head = 80, b = 92, flags = AG_F_PROVE_DECL};
+  r_wa := PVA_prove_proc(ns[..], ts[..], scc_r[..], 93, false, 50000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]);
+  ns[94] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 86, a = 39, next = 91};
+  ns[95] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = PVA_T_INT, next = 67};
+  ns[96] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 39, b = 88};
+  ns[97] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 96, next = 80};
+  ns[89] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 82, a = 83, next = 94};
+  ns[93] = AG_Node.{kind = AG_TAG_PROC, name = "wr_all", type = PVA_T_VOID, head = 95, contract_head = 97, b = 92, flags = AG_F_PROVE_DECL};
+  r_wa2 := PVA_prove_proc(ns[..], ts[..], scc_r[..], 93, false, 50000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]);
+  #assert r_wa.ok && r_wa2.ok && r_wa2.obligations == 4;
+  ns[93] = AG_Node.{kind = AG_TAG_PROC, name = "wr_neg", type = PVA_T_VOID, head = 64, b = 25, flags = AG_F_PROVE_DECL};
+  #assert PVA_prove_proc(ns[..], ts[..], scc_r[..], 93, false, 10000, dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], sp[..], rp[..], nf[..], tbuf[..]).diag.code == "E0937";
+}

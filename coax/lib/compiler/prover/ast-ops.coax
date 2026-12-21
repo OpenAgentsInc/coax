@@ -1,0 +1,943 @@
+// Checked arithmetic trap obligations, wrapping quick_entails, casts, ByteIntrinsics,
+// lexicographic #decreases IR, and loop modified-place scanner for #prove (R25, #34).
+#load "ast-state.coax";
+#authority;
+
+PVA_quick_entails :: (dag: [] PVA_Dag, path_cond: int, goal: int) -> bool #effects(reads, writes, traps) {
+  pnode := path_cond;
+  gnode := goal;
+  if gnode >= 0 && dag[0].nodes[gnode].op == PV_OP_IMP { // mutant: equivalent (node 0 is CONST n_false, never PV_OP_IMP)
+    pnode = PVA_mk_and(dag, pnode, dag[0].nodes[gnode].a);
+    gnode = dag[0].nodes[gnode].b; // mutant: equivalent ((P && A) |= (A => B) iff (P && A) |= B; rewrite_node folds IMP(true, B) to B)
+  }
+  pw := [1]PVA_PrepWork.[PVA_PrepWork.{}];
+  pr := PVA_prepare_vc_pair(dag, pw[..], pnode, gnode);
+  if pr.goal == dag[0].n_true || pr.path == dag[0].n_false { return true; } // mutant: equivalent (fast path; PV_solve returns UNSAT on false)
+  sp := PVA_slice_relevant_path(dag, pr.path, pr.goal);
+  nvc := PVA_mk_and(dag, sp, PVA_mk_not(dag, pr.goal));
+  cone := [1]PVA_Cone.[PVA_Cone.{}];
+  PVA_extract_cone(dag, nvc, pr.goal, cone[..]);
+  if cone[0].overflow { return false; }
+  vmod: [PV_MAX_USER_VARS]u64;
+  rmod: [4]PV_ReadWitness;
+  vc_cnt := ifx cone[0].var_count > 0 then cone[0].var_count else 1; // mutant: equivalent (PV_solve writes only 0..<var_count)
+  r := PV_solve(cone[0].nodes[0..<cone[0].node_count], cone[0].root, cone[0].var_count, 8192, vmod[0..<vc_cnt], rmod[..]); // mutant: equivalent (heuristic step budget)
+  return r.status == PV_STATUS_UNSAT;
+}
+
+PVA_make_linear_no_ovf :: (
+  dag: [] PVA_Dag,
+  op: u32,
+  w: u32,
+  sgn: bool,
+  a_node: int,
+  bn: int,
+  no_ovf: int,
+  hi_out: [] int,
+  lo_out: [] int
+) -> bool #effects(reads, writes, traps) {
+  if !(sgn && w == 64 && (op == PVA_TOK_PLUS || op == PVA_TOK_MINUS)) { return false; }
+  z64 := PVA_c_bv(dag, 0, 64);
+  a_ge0 := PVA_mk_bin(dag, PV_OP_SLE, 1, z64, a_node);
+  a_neg := PVA_mk_bin(dag, PV_OP_SLT, 1, a_node, z64);
+  b_pos := PVA_mk_bin(dag, PV_OP_SLT, 1, z64, bn);
+  b_neg := PVA_mk_bin(dag, PV_OP_SLT, 1, bn, z64);
+
+  h_val: u64 = cast(u64)1 << 62;
+  h64 := PVA_c_bv(dag, h_val, 64);
+  h1_64 := PVA_c_bv(dag, h_val - 1, 64);
+  m_vid := PVA_alloc_var(dag, PVA_VarMeta.{name = "$ovf_mid", type_id = PVA_T_INT, width = 64, is_signed = true, is_internal = true});
+  m_node := PVA_var_node(dag, m_vid);
+  m_eq := PVA_mk_bin(dag, PV_OP_EQ, 1, m_node, PVA_mk_bin(dag, PV_OP_BV_SUB, 64, a_node, h64));
+  if op == PVA_TOK_PLUS {
+    hi_out[0] = PVA_mk_imp(dag, PVA_mk_and(dag, PVA_mk_and(dag, a_ge0, b_pos), m_eq), PVA_mk_bin(dag, PV_OP_SLE, 1, m_node, PVA_mk_bin(dag, PV_OP_BV_SUB, 64, h1_64, bn)));
+    lo_out[0] = PVA_mk_imp(dag, PVA_mk_and(dag, a_neg, b_neg), no_ovf);
+  } else {
+    hi_out[0] = PVA_mk_imp(dag, PVA_mk_and(dag, PVA_mk_and(dag, a_ge0, b_neg), m_eq), PVA_mk_bin(dag, PV_OP_SLE, 1, m_node, PVA_mk_bin(dag, PV_OP_BV_ADD, 64, h1_64, bn)));
+    lo_out[0] = PVA_mk_imp(dag, PVA_mk_and(dag, a_neg, b_pos), no_ovf);
+  }
+  return true;
+}
+
+PVA_eval_int_binop :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  text_buf: [] u8,
+  op: u32,
+  a: PVA_SymVal,
+  b: PVA_SymVal,
+  res_tid: int,
+  st: [] PVA_SsaState,
+  loc: AG_Loc,
+  emit_traps: bool
+) -> PVA_SymVal #effects(reads, writes, traps) {
+  w := a.width;
+  sgn := a.is_signed;
+  out := PVA_SymVal.{type_id = PVA_phys_type(types, res_tid)};
+  if op == PVA_TOK_SHL || op == PVA_TOK_SHR {
+    if emit_traps {
+      ok_s := ifx b.is_signed
+        then PVA_mk_and(dag, PVA_mk_bin(dag, PV_OP_SLE, 1, PVA_c_bv(dag, 0, b.width), b.node), PVA_mk_bin(dag, PV_OP_SLT, 1, b.node, PVA_c_bv(dag, cast(u64)w, b.width)))
+        else PVA_mk_bin(dag, PV_OP_ULT, 1, b.node, PVA_c_bv(dag, cast(u64)w, b.width));
+      PVA_add_obl(nodes, dag, ctx, st, PVA_OBL_NO_TRAPS, loc, ok_s, PVA_fmt_idx_msg(ctx, text_buf, "shift amount in 0..<", cast(int)w, "", "", ""));
+    }
+    sh := PVA_cast_bv(dag, b.node, b.width, false, w);
+    pv := cast(u32)(ifx op == PVA_TOK_SHL then PV_OP_BV_SHL else (ifx sgn then PV_OP_BV_ASHR else PV_OP_BV_LSHR));
+    out.kind = PVA_SYM_SCALAR;
+    out.width = w;
+    out.is_signed = sgn;
+    out.node = PVA_mk_bin(dag, pv, w, a.node, sh);
+    return out;
+  }
+
+  bn := PVA_cast_bv(dag, b.node, b.width, b.is_signed, w);
+  if op == PVA_TOK_EQEQ || op == PVA_TOK_NOTEQ || op == PVA_TOK_LT || op == PVA_TOK_LE || op == PVA_TOK_GT || op == PVA_TOK_GE {
+    out.kind = PVA_SYM_SCALAR;
+    out.width = 1;
+    if op == PVA_TOK_EQEQ {
+      out.node = PVA_mk_bin(dag, PV_OP_EQ, 1, a.node, bn);
+    } else if op == PVA_TOK_NOTEQ {
+      out.node = PVA_mk_bin(dag, PV_OP_NE, 1, a.node, bn);
+    } else if op == PVA_TOK_LT {
+      out.node = PVA_mk_bin(dag, cast(u32)(ifx sgn then PV_OP_SLT else PV_OP_ULT), 1, a.node, bn);
+    } else if op == PVA_TOK_LE {
+      out.node = PVA_mk_bin(dag, cast(u32)(ifx sgn then PV_OP_SLE else PV_OP_ULE), 1, a.node, bn);
+    } else if op == PVA_TOK_GT {
+      out.node = PVA_mk_bin(dag, cast(u32)(ifx sgn then PV_OP_SLT else PV_OP_ULT), 1, bn, a.node);
+    } else {
+      out.node = PVA_mk_bin(dag, cast(u32)(ifx sgn then PV_OP_SLE else PV_OP_ULE), 1, bn, a.node);
+    }
+    return out;
+  }
+
+  out.kind = PVA_SYM_SCALAR;
+  out.width = w;
+  out.is_signed = sgn;
+  if op == PVA_TOK_AMP   { out.node = PVA_mk_bin(dag, PV_OP_BV_AND, w, a.node, bn); return out; }
+  if op == PVA_TOK_PIPE  { out.node = PVA_mk_bin(dag, PV_OP_BV_OR,  w, a.node, bn); return out; }
+  if op == PVA_TOK_CARET { out.node = PVA_mk_bin(dag, PV_OP_BV_XOR, w, a.node, bn); return out; }
+
+  if op == PVA_TOK_PLUS || op == PVA_TOK_MINUS || op == PVA_TOK_STAR {
+    ovf_op := cast(u32)(ifx op == PVA_TOK_PLUS then (ifx sgn then PV_OP_ADD_OVF_S else PV_OP_ADD_OVF_U)
+      else ifx op == PVA_TOK_MINUS then (ifx sgn then PV_OP_SUB_OVF_S else PV_OP_SUB_OVF_U)
+      else (ifx sgn then PV_OP_MUL_OVF_S else PV_OP_MUL_OVF_U));
+    no_ovf := PVA_mk_not(dag, PVA_mk_bin(dag, ovf_op, 1, a.node, bn));
+    hi_ok: [1]int;
+    lo_ok: [1]int;
+    if !ctx[0].wrapping {
+      if emit_traps {
+        has_lin := PVA_make_linear_no_ovf(dag, op, w, sgn, a.node, bn, no_ovf, hi_ok[..], lo_ok[..]);
+        obl_no_ovf := ifx has_lin then PVA_mk_or(dag, no_ovf, PVA_mk_and(dag, hi_ok[0], lo_ok[0])) else no_ovf;
+        op_s := ifx op == PVA_TOK_PLUS then "+" else ifx op == PVA_TOK_MINUS then "-" else "*";
+        PVA_add_obl(nodes, dag, ctx, st, PVA_OBL_NO_TRAPS, loc, obl_no_ovf, PVA_fmt3(ctx, text_buf, "integer overflow check on '", op_s, "'"));
+      }
+      st[0].path_cond = PVA_mk_and(dag, st[0].path_cond, no_ovf);
+      st[0].contract_wd = ifx st[0].contract_wd >= 0 then PVA_mk_and(dag, st[0].contract_wd, no_ovf) else no_ovf;
+    } else if st[0].reachable && (op == PVA_TOK_PLUS || op == PVA_TOK_MINUS) {
+      has_lin := PVA_make_linear_no_ovf(dag, op, w, sgn, a.node, bn, no_ovf, hi_ok[..], lo_ok[..]);
+      proved_no_ovf := ifx has_lin
+        then (PVA_quick_entails(dag, st[0].path_cond, hi_ok[0]) && PVA_quick_entails(dag, st[0].path_cond, lo_ok[0]))
+        else PVA_quick_entails(dag, st[0].path_cond, no_ovf);
+      if proved_no_ovf {
+        st[0].path_cond = PVA_mk_and(dag, st[0].path_cond, no_ovf);
+        st[0].contract_wd = ifx st[0].contract_wd >= 0 then PVA_mk_and(dag, st[0].contract_wd, no_ovf) else no_ovf;
+      }
+    }
+    bv_op := cast(u32)(ifx op == PVA_TOK_PLUS then PV_OP_BV_ADD else ifx op == PVA_TOK_MINUS then PV_OP_BV_SUB else PV_OP_BV_MUL);
+    out.node = PVA_mk_bin(dag, bv_op, w, a.node, bn);
+    return out;
+  }
+
+  if op == PVA_TOK_SLASH || op == PVA_TOK_PERCENT {
+    if emit_traps {
+      nz := PVA_mk_bin(dag, PV_OP_NE, 1, bn, PVA_c_bv(dag, 0, w));
+      if sgn {
+        tmin := cast(u64)1 << cast(u64)(w - 1);
+        no_min_ovf := PVA_mk_not(dag, PVA_mk_and(dag, PVA_mk_bin(dag, PV_OP_EQ, 1, a.node, PVA_c_bv(dag, tmin, w)), PVA_mk_bin(dag, PV_OP_EQ, 1, bn, PVA_c_bv(dag, PV_mask(w), w))));
+        nz = PVA_mk_and(dag, nz, no_min_ovf);
+      }
+      PVA_add_obl(nodes, dag, ctx, st, PVA_OBL_NO_TRAPS, loc, nz, "division/remainder safety check");
+    }
+    bv_op := cast(u32)(ifx op == PVA_TOK_SLASH then (ifx sgn then PV_OP_BV_SDIV else PV_OP_BV_UDIV) else (ifx sgn then PV_OP_BV_SREM else PV_OP_BV_UREM));
+    out.node = PVA_mk_bin(dag, bv_op, w, a.node, bn);
+    return out;
+  }
+
+  PVA_mark_unsupported(nodes, ctx, loc, "unsupported binary operator in #prove");
+  return PVA_SymVal.{};
+}
+
+PVA_eval_cast_val :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  text_buf: [] u8,
+  a: PVA_SymVal,
+  et_in: int,
+  is_trunc: bool,
+  st: [] PVA_SsaState,
+  loc: AG_Loc,
+  emit_traps: bool
+) -> PVA_SymVal #effects(reads, writes, traps) {
+  et := PVA_phys_type(types, et_in);
+  if a.kind == PVA_SYM_VIEW && PVA_valid_tid(types, et) && (types[et].kind == AG_KIND_VIEW || types[et].kind == AG_KIND_STRING) {
+    out := a;
+    out.type_id = et;
+    out.is_fixed_array = false;
+    return out;
+  }
+  if PVA_valid_tid(types, et) && types[et].kind == AG_KIND_OPTIONAL && a.kind != PVA_SYM_OPTIONAL {
+    fs := PVA_alloc_sym_fields(dag, 1);
+    dag[0].sym_fields[fs] = a;
+    return PVA_SymVal.{kind = PVA_SYM_OPTIONAL, type_id = et, node = dag[0].n_true, field_start = fs, field_count = 1};
+  }
+  tsi := PVA_scalar_type_info(types, et);
+  if a.kind == PVA_SYM_SCALAR && tsi.ok {
+    tw := tsi.width;
+    tsgn := tsi.is_signed;
+    if emit_traps && !is_trunc && !ctx[0].wrapping && a.width > 1 && tw > 1 { // mutant: equivalent (valid scalar widths are 1, 8, 16, 32, 64)
+      ok_c := dag[0].n_true;
+      if a.is_signed && !tsgn {
+        ok_c = PVA_mk_bin(dag, PV_OP_SLE, 1, PVA_c_bv(dag, 0, a.width), a.node);
+        if tw < a.width {
+          ok_c = PVA_mk_and(dag, ok_c, PVA_mk_bin(dag, PV_OP_SLE, 1, a.node, PVA_c_bv(dag, PV_mask(tw), a.width)));
+        }
+      } else if !a.is_signed && tsgn {
+        if tw <= a.width {
+          ok_c = PVA_mk_bin(dag, PV_OP_ULE, 1, a.node, PVA_c_bv(dag, (cast(u64)1 << cast(u64)(tw - 1)) - 1, a.width));
+        }
+      } else if a.is_signed && tw < a.width {
+        tmin := PV_sext_u64(cast(u64)1 << cast(u64)(tw - 1), tw);
+        tmax := (cast(u64)1 << cast(u64)(tw - 1)) - 1;
+        ok_c = PVA_mk_and(dag, PVA_mk_bin(dag, PV_OP_SLE, 1, PVA_c_bv(dag, tmin, a.width), a.node), PVA_mk_bin(dag, PV_OP_SLE, 1, a.node, PVA_c_bv(dag, tmax, a.width)));
+      } else if tw < a.width {
+        ok_c = PVA_mk_bin(dag, PV_OP_ULE, 1, a.node, PVA_c_bv(dag, PV_mask(tw), a.width));
+      }
+      tname := types[et].name;
+      PVA_add_obl(nodes, dag, ctx, st, PVA_OBL_NO_TRAPS, loc, ok_c, PVA_fmt3(ctx, text_buf, "checked cast range to '", tname, "'"));
+    }
+    return PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = et, width = tw, is_signed = tsgn, node = PVA_cast_bv(dag, a.node, a.width, a.is_signed, tw)};
+  }
+  tname := ifx PVA_valid_tid(types, et) then types[et].name else "?";
+  PVA_mark_unsupported(nodes, ctx, loc, PVA_fmt3(ctx, text_buf, "unsupported cast to '", tname, "' in #prove"));
+  return PVA_SymVal.{};
+}
+
+PVA_eval_byte_intrinsic :: (
+  nodes: [] const AG_Node,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  text_buf: [] u8,
+  bi: u32,
+  ename: string,
+  et: int,
+  args: [] const PVA_SymVal,
+  arg_n: int,
+  loc: AG_Loc
+) -> PVA_SymVal #effects(reads, writes, traps) {
+  if (bi == PVA_BI_IS_OK || bi == PVA_BI_IS_ERR) && arg_n == 1 && args[0].kind == PVA_SYM_RESULT {
+    nd := ifx bi == PVA_BI_IS_OK then args[0].node else PVA_mk_not(dag, args[0].node);
+    return PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_BOOL, width = 1, node = nd};
+  }
+  if bi == PVA_BI_VALUE_BARRIER && arg_n == 1 {
+    return args[0];
+  }
+  if arg_n == 2 && args[0].kind == PVA_SYM_SCALAR && args[1].kind == PVA_SYM_SCALAR {
+    w := args[0].width;
+    sgn := args[0].is_signed;
+    a := args[0].node;
+    b := PVA_cast_bv(dag, args[1].node, args[1].width, args[1].is_signed, w);
+    if bi == PVA_BI_ADD_WRAP || bi == PVA_BI_SUB_WRAP || bi == PVA_BI_MUL_WRAP {
+      op := cast(u32)(ifx bi == PVA_BI_ADD_WRAP then PV_OP_BV_ADD else ifx bi == PVA_BI_SUB_WRAP then PV_OP_BV_SUB else PV_OP_BV_MUL);
+      out := args[0];
+      out.node = PVA_mk_bin(dag, op, w, a, b);
+      return out;
+    }
+    if bi == PVA_BI_ADD_CHECKED || bi == PVA_BI_SUB_CHECKED || bi == PVA_BI_MUL_CHECKED {
+      op := cast(u32)(ifx bi == PVA_BI_ADD_CHECKED then PV_OP_BV_ADD else ifx bi == PVA_BI_SUB_CHECKED then PV_OP_BV_SUB else PV_OP_BV_MUL);
+      ov := cast(u32)(ifx bi == PVA_BI_ADD_CHECKED then (ifx sgn then PV_OP_ADD_OVF_S else PV_OP_ADD_OVF_U)
+        else ifx bi == PVA_BI_SUB_CHECKED then (ifx sgn then PV_OP_SUB_OVF_S else PV_OP_SUB_OVF_U)
+        else (ifx sgn then PV_OP_MUL_OVF_S else PV_OP_MUL_OVF_U));
+      inner := args[0];
+      inner.node = PVA_mk_bin(dag, op, w, a, b);
+      fs := PVA_alloc_sym_fields(dag, 1);
+      dag[0].sym_fields[fs] = inner;
+      return PVA_SymVal.{kind = PVA_SYM_OPTIONAL, type_id = et, node = PVA_mk_not(dag, PVA_mk_bin(dag, ov, 1, a, b)), field_start = fs, field_count = 1};
+    }
+    if bi == PVA_BI_ROTL || bi == PVA_BI_ROTR {
+      sh := PVA_mk_bin(dag, PV_OP_BV_AND, w, b, PVA_c_bv(dag, cast(u64)(w - 1), w));
+      inv := PVA_mk_bin(dag, PV_OP_BV_AND, w, PVA_mk_bin(dag, PV_OP_BV_SUB, w, PVA_c_bv(dag, cast(u64)w, w), sh), PVA_c_bv(dag, cast(u64)(w - 1), w));
+      l := PVA_mk_bin(dag, cast(u32)(ifx bi == PVA_BI_ROTL then PV_OP_BV_SHL else PV_OP_BV_LSHR), w, a, sh);
+      r := PVA_mk_bin(dag, cast(u32)(ifx bi == PVA_BI_ROTL then PV_OP_BV_LSHR else PV_OP_BV_SHL), w, a, inv);
+      out := args[0];
+      out.node = PVA_mk_bin(dag, PV_OP_BV_OR, w, l, r);
+      return out;
+    }
+  }
+  PVA_mark_unsupported(nodes, ctx, loc, PVA_fmt3(ctx, text_buf, "intrinsic '", ename, "' outside #prove fragment"));
+  return PVA_SymVal.{};
+}
+
+PVA_check_lex_decreases_ir :: (
+  nodes: [] const AG_Node,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  text_buf: [] u8,
+  st: [] const PVA_SsaState,
+  m_old: [] const PVA_SymVal,
+  old_n: int,
+  m_new: [] const PVA_SymVal,
+  new_n: int,
+  loc: AG_Loc,
+  what: string
+) -> bool #effects(reads, writes, traps) {
+  if old_n <= 0 || old_n != new_n { return false; }
+  for k: 0..<new_n {
+    if m_new[k].kind != PVA_SYM_SCALAR { return false; }
+    nonneg := ifx m_new[k].is_signed then PVA_mk_bin(dag, PV_OP_SLE, 1, PVA_c_bv(dag, 0, m_new[k].width), m_new[k].node) else dag[0].n_true;
+    PVA_add_obl(nodes, dag, ctx, st, PVA_OBL_DECREASES_NONNEG, loc, nonneg, PVA_fmt3(ctx, text_buf, "#decreases non-negativity on ", what, ""));
+  }
+  eq_prefix := dag[0].n_true;
+  lex_lt := dag[0].n_false;
+  for k: 0..<old_n {
+    w := ifx m_old[k].width > m_new[k].width then m_old[k].width else m_new[k].width; // mutant: equivalent (equal widths select identical w)
+    sgn := m_old[k].is_signed || m_new[k].is_signed;
+    a := PVA_cast_bv(dag, m_old[k].node, m_old[k].width, m_old[k].is_signed, w);
+    b := PVA_cast_bv(dag, m_new[k].node, m_new[k].width, m_new[k].is_signed, w);
+    lt_k := PVA_mk_bin(dag, cast(u32)(ifx sgn then PV_OP_SLT else PV_OP_ULT), 1, b, a);
+    lex_lt = PVA_mk_or(dag, lex_lt, PVA_mk_and(dag, eq_prefix, lt_k));
+    eq_prefix = PVA_mk_and(dag, eq_prefix, PVA_mk_bin(dag, PV_OP_EQ, 1, a, b));
+  }
+  PVA_add_obl(nodes, dag, ctx, st, PVA_OBL_DECREASES_STEP, loc, lex_lt, PVA_fmt3(ctx, text_buf, "#decreases strict decrease on ", what, ""));
+  return true;
+}
+
+PVA_str_in_slice :: (xs: [] const string, n: int, s: string) -> bool #effects(reads, traps) {
+  for i: 0..<n { if xs[i] == s { return true; } }
+  return false;
+}
+
+PVA_int_in_slice :: (xs: [] const int, n: int, v: int) -> bool #effects(reads, traps) {
+  for i: 0..<n { if xs[i] == v { return true; } }
+  return false;
+}
+
+PVA_add_mod_aid :: (mod_aids: [] int, mod_aid_n: [] int, aid: int) #effects(reads, writes, traps) {
+  if !PVA_int_in_slice(mod_aids, mod_aid_n[0], aid) && mod_aid_n[0] < mod_aids.count { // mutant: equivalent (defensive cap)
+    mod_aids[mod_aid_n[0]] = aid;
+    mod_aid_n[0] += 1;
+  }
+}
+
+PVA_add_mod_local :: (mod_locals: [] string, mod_local_n: [] int, name: string) #effects(reads, writes, traps) {
+  if !PVA_str_in_slice(mod_locals, mod_local_n[0], name) && mod_local_n[0] < mod_locals.count { // mutant: equivalent (defensive cap)
+    mod_locals[mod_local_n[0]] = name;
+    mod_local_n[0] += 1;
+  }
+}
+
+PVA_scan_expr_mod_calls :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  dag: [] const PVA_Dag,
+  ctx: [] const PVA_VcgCtx,
+  st: [] const PVA_SsaState,
+  eid: int,
+  mod_aids: [] int,
+  mod_aid_n: [] int
+) #effects(reads, writes, traps) {
+  if !PVA_valid_nid(nodes, eid) { return; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_CALL && PVA_valid_nid(nodes, e.proc) && PVA_proc_may_write(nodes, e.proc) {
+    prm := nodes[e.proc].head;
+    ae := e.head;
+    for _pstep: 0..<nodes.count { // mutant: equivalent (acyclic param/arg list <= nodes.count)
+      if !(PVA_valid_nid(nodes, prm) && PVA_valid_nid(nodes, ae)) { break; }
+      pt := PVA_phys_type(types, nodes[prm].type);
+      if PVA_valid_tid(types, pt) && types[pt].kind == AG_KIND_VIEW && types[pt].length == 0 {
+        cur_ae := ae;
+        for _sstep: 0..<nodes.count { // mutant: equivalent (acyclic slice chain <= nodes.count)
+          if !(PVA_valid_nid(nodes, cur_ae) && nodes[cur_ae].kind == AG_TAG_EXPR_SLICE) { break; }
+          cur_ae = nodes[cur_ae].a;
+        }
+        if PVA_valid_nid(nodes, cur_ae) && nodes[cur_ae].kind == AG_TAG_EXPR_IDENT {
+          li := PVA_state_find_local(ctx, st, nodes[cur_ae].name);
+          if li >= 0 && st[0].locals[li].val.kind == PVA_SYM_VIEW {
+            vw := st[0].locals[li].val;
+            for c: 0..<vw.col_count {
+              PVA_add_mod_aid(mod_aids, mod_aid_n, dag[0].col_aids[vw.col_start + c]);
+            }
+          }
+        }
+      }
+      prm = nodes[prm].next;
+      ae = nodes[ae].next;
+    }
+  }
+  PVA_scan_expr_mod_calls(nodes, types, dag, ctx, st, e.a, mod_aids, mod_aid_n);
+  PVA_scan_expr_mod_calls(nodes, types, dag, ctx, st, e.b, mod_aids, mod_aid_n);
+  PVA_scan_expr_mod_calls(nodes, types, dag, ctx, st, e.c, mod_aids, mod_aid_n);
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    arg := e.head;
+    for _astep: 0..<nodes.count { // mutant: equivalent (acyclic arg/elem list <= nodes.count)
+      if !PVA_valid_nid(nodes, arg) { break; }
+      PVA_scan_expr_mod_calls(nodes, types, dag, ctx, st, arg, mod_aids, mod_aid_n);
+      arg = nodes[arg].next;
+    }
+  } else if e.kind == AG_TAG_EXPR_STRUCT {
+    fi := e.head;
+    for _fistep: 0..<nodes.count { // mutant: equivalent (acyclic field-init list <= nodes.count)
+      if !PVA_valid_nid(nodes, fi) { break; }
+      PVA_scan_expr_mod_calls(nodes, types, dag, ctx, st, nodes[fi].a, mod_aids, mod_aid_n);
+      fi = nodes[fi].next;
+    }
+  }
+}
+
+PVA_collect_modified_places :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  dag: [] const PVA_Dag,
+  ctx: [] const PVA_VcgCtx,
+  st: [] const PVA_SsaState,
+  sid: int,
+  mod_locals: [] string,
+  mod_local_n: [] int,
+  mod_aids: [] int,
+  mod_aid_n: [] int
+) #effects(reads, writes, traps) {
+  if !PVA_valid_nid(nodes, sid) { return; }
+  s := nodes[sid];
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    root := s.c;
+    has_index := false;
+    for _lstep: 0..<nodes.count { // mutant: equivalent (acyclic lvalue chain <= nodes.count)
+      if !(PVA_valid_nid(nodes, root) && (nodes[root].kind == AG_TAG_EXPR_FIELD || nodes[root].kind == AG_TAG_EXPR_INDEX)) { break; }
+      if nodes[root].kind == AG_TAG_EXPR_INDEX { has_index = true; }
+      root = nodes[root].a;
+    }
+    if PVA_valid_nid(nodes, root) && nodes[root].kind == AG_TAG_EXPR_IDENT && !PVA_valid_nid(nodes, nodes[root].constant) {
+      rname := nodes[root].name;
+      li := PVA_state_find_local(ctx, st, rname);
+      if li >= 0 && st[0].locals[li].val.kind == PVA_SYM_VIEW && has_index {
+        vw := st[0].locals[li].val;
+        for c: 0..<vw.col_count {
+          PVA_add_mod_aid(mod_aids, mod_aid_n, dag[0].col_aids[vw.col_start + c]);
+        }
+      } else {
+        PVA_add_mod_local(mod_locals, mod_local_n, rname);
+      }
+    }
+    PVA_scan_expr_mod_calls(nodes, types, dag, ctx, st, s.a, mod_aids, mod_aid_n);
+    PVA_scan_expr_mod_calls(nodes, types, dag, ctx, st, s.c, mod_aids, mod_aid_n);
+    return;
+  }
+  PVA_scan_expr_mod_calls(nodes, types, dag, ctx, st, s.a, mod_aids, mod_aid_n);
+  PVA_scan_expr_mod_calls(nodes, types, dag, ctx, st, s.b, mod_aids, mod_aid_n);
+  if s.kind == AG_TAG_STMT_BLOCK {
+    ch := s.head;
+    for _bstep: 0..<nodes.count { // mutant: equivalent (acyclic block stmt list <= nodes.count)
+      if !PVA_valid_nid(nodes, ch) { break; }
+      PVA_collect_modified_places(nodes, types, dag, ctx, st, ch, mod_locals, mod_local_n, mod_aids, mod_aid_n);
+      ch = nodes[ch].next;
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_SWITCH {
+    arm := s.head;
+    for _swstep: 0..<nodes.count { // mutant: equivalent (acyclic switch arm list <= nodes.count)
+      if !PVA_valid_nid(nodes, arm) { break; }
+      PVA_collect_modified_places(nodes, types, dag, ctx, st, nodes[arm].b, mod_locals, mod_local_n, mod_aids, mod_aid_n);
+      arm = nodes[arm].next;
+    }
+    return;
+  }
+  if s.kind == AG_TAG_STMT_IF || s.kind == AG_TAG_STMT_WHILE || s.kind == AG_TAG_STMT_RANGE || s.kind == AG_TAG_STMT_EACH || s.kind == AG_TAG_STMT_TRANSACTION {
+    PVA_collect_modified_places(nodes, types, dag, ctx, st, s.c, mod_locals, mod_local_n, mod_aids, mod_aid_n);
+    PVA_collect_modified_places(nodes, types, dag, ctx, st, s.d, mod_locals, mod_local_n, mod_aids, mod_aid_n);
+  }
+}
+
+#test "PVA ast-ops: make_linear_no_ovf, eval_int_binop, casts, ByteIntrinsics, lex decreases, and modified places" {
+  tbuf: [8192]u8;
+  ns: [80]AG_Node;
+  ts: [28]AG_Type;
+  ts[PVA_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[PVA_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true, name = "s8"};
+  ts[9] = AG_Type.{kind = AG_KIND_INTEGER, bits = 16, is_signed = true, name = "s16"};
+  ts[PVA_T_INT] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int"};
+  ts[PVA_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false, name = "u8"};
+  ts[13] = AG_Type.{kind = AG_KIND_INTEGER, bits = 16, is_signed = false, name = "u16"};
+  ts[14] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = false, name = "u64"};
+  ts[16] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32, name = "f32"};
+  ts[17] = AG_Type.{kind = AG_KIND_VIEW, elem = PVA_T_U8, length = 0, name = "[]u8"};
+  ts[18] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+  ts[19] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 8, name = "s8?"};
+  ts[20] = AG_Type.{kind = AG_KIND_RESULT, elem = 8, sum_error = PVA_T_U8, name = "s8!u8"};
+  ts[21] = AG_Type.{kind = AG_KIND_ARRAY, elem = PVA_T_U8, length = 4, name = "[4]u8"};
+  ts[22] = AG_Type.{kind = AG_KIND_VIEW, elem = PVA_T_U8, length = 4, name = "const_view"};
+
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag[..]);
+  ctx := [1]PVA_VcgCtx.[PVA_VcgCtx.{}];
+  st := [1]PVA_SsaState.[PVA_SsaState.{path_cond = dag[0].n_true, reachable = true}];
+
+  vx64 := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_INT, width = 64, is_signed = true, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x", width = 64, is_signed = true}))};
+  vy64 := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_INT, width = 64, is_signed = true, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "y", width = 64, is_signed = true}))};
+  vs8  := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = 8, width = 8, is_signed = true, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "a", width = 8, is_signed = true}))};
+  ws8  := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = 8, width = 8, is_signed = true, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "b", width = 8, is_signed = true}))};
+  vu8  := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_U8, width = 8, is_signed = false, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u", width = 8}))};
+  wu8  := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_U8, width = 8, is_signed = false, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "w", width = 8}))};
+  vb1  := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_BOOL, width = 1, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p", width = 1, is_bool = true}))};
+  loc := AG_Loc.{line = 10};
+
+  // make_linear_no_ovf exact node-structure checks:
+  hi_o := [1]int.[-1];
+  lo_o := [1]int.[-1];
+  #assert !PVA_make_linear_no_ovf(dag[..], PVA_TOK_PLUS, 64, false, vx64.node, vy64.node, vb1.node, hi_o[..], lo_o[..]);
+  #assert !PVA_make_linear_no_ovf(dag[..], PVA_TOK_PLUS, 8, true, vs8.node, ws8.node, vb1.node, hi_o[..], lo_o[..]);
+  #assert !PVA_make_linear_no_ovf(dag[..], PVA_TOK_STAR, 64, true, vx64.node, vy64.node, vb1.node, hi_o[..], lo_o[..]);
+  #assert PVA_make_linear_no_ovf(dag[..], PVA_TOK_PLUS, 64, true, vx64.node, vy64.node, vb1.node, hi_o[..], lo_o[..]);
+  mv1 := dag[0].var_count - 1;
+  mn1 := PVA_var_node(dag[..], mv1);
+  #assert dag[0].vars[mv1].type_id == PVA_T_INT && dag[0].vars[mv1].is_signed && dag[0].vars[mv1].is_internal;
+  z64 := PVA_c_bv(dag[..], 0, 64);
+  h_val: u64 = cast(u64)1 << 62;
+  h64 := PVA_c_bv(dag[..], h_val, 64);
+  h1_64 := PVA_c_bv(dag[..], h_val - 1, 64);
+  a_ge0 := PVA_mk_bin(dag[..], PV_OP_SLE, 1, z64, vx64.node);
+  a_neg := PVA_mk_bin(dag[..], PV_OP_SLT, 1, vx64.node, z64);
+  b_pos := PVA_mk_bin(dag[..], PV_OP_SLT, 1, z64, vy64.node);
+  b_neg := PVA_mk_bin(dag[..], PV_OP_SLT, 1, vy64.node, z64);
+  m_eq1 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, mn1, PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, vx64.node, h64));
+  #assert hi_o[0] == PVA_mk_imp(dag[..], PVA_mk_and(dag[..], PVA_mk_and(dag[..], a_ge0, b_pos), m_eq1), PVA_mk_bin(dag[..], PV_OP_SLE, 1, mn1, PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, h1_64, vy64.node)));
+  #assert lo_o[0] == PVA_mk_imp(dag[..], PVA_mk_and(dag[..], a_neg, b_neg), vb1.node);
+  #assert PVA_make_linear_no_ovf(dag[..], PVA_TOK_MINUS, 64, true, vx64.node, vy64.node, vb1.node, hi_o[..], lo_o[..]);
+  mv2 := dag[0].var_count - 1;
+  mn2 := PVA_var_node(dag[..], mv2);
+  m_eq2 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, mn2, PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, vx64.node, h64));
+  #assert hi_o[0] == PVA_mk_imp(dag[..], PVA_mk_and(dag[..], PVA_mk_and(dag[..], a_ge0, b_neg), m_eq2), PVA_mk_bin(dag[..], PV_OP_SLE, 1, mn2, PVA_mk_bin(dag[..], PV_OP_BV_ADD, 64, h1_64, vy64.node)));
+  #assert lo_o[0] == PVA_mk_imp(dag[..], PVA_mk_and(dag[..], a_neg, b_pos), vb1.node);
+
+  // Shifts (exact obligations, kind, ZEXT shift amount):
+  ctx[0].obl_count = 0;
+  r_shl := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_SHL, vx64, vs8, PVA_T_INT, st[..], loc, true);
+  #assert r_shl.kind == PVA_SYM_SCALAR && r_shl.width == 64 && r_shl.is_signed && dag[0].nodes[r_shl.node].op == PV_OP_BV_SHL && dag[0].nodes[dag[0].nodes[r_shl.node].b].op == PV_OP_BV_ZEXT;
+  #assert ctx[0].obl_count == 2 && ctx[0].obligations[0].cond_node == PVA_mk_bin(dag[..], PV_OP_SLE, 1, PVA_c_bv(dag[..], 0, 8), vs8.node) && ctx[0].obligations[1].cond_node == PVA_mk_bin(dag[..], PV_OP_SLT, 1, vs8.node, PVA_c_bv(dag[..], 64, 8));
+  r_ashr := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_SHR, vx64, vu8, PVA_T_INT, st[..], loc, true);
+  #assert dag[0].nodes[r_ashr.node].op == PV_OP_BV_ASHR && ctx[0].obl_count == 3 && ctx[0].obligations[2].cond_node == PVA_mk_bin(dag[..], PV_OP_ULT, 1, vu8.node, PVA_c_bv(dag[..], 64, 8));
+  r_lshr := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_SHR, vu8, wu8, PVA_T_U8, st[..], loc, false);
+  #assert r_lshr.width == 8 && !r_lshr.is_signed && dag[0].nodes[r_lshr.node].op == PV_OP_BV_LSHR && ctx[0].obl_count == 3;
+
+  // Comparisons (exact kind, node width==1, op, operand order on GT/GE):
+  r_eq := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_EQEQ, vx64, vs8, PVA_T_BOOL, st[..], loc, true);
+  #assert r_eq.kind == PVA_SYM_SCALAR && r_eq.width == 1 && !r_eq.is_signed && dag[0].nodes[r_eq.node].op == PV_OP_EQ && dag[0].nodes[r_eq.node].width == 1;
+  r_ne := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_NOTEQ, vs8, ws8, PVA_T_BOOL, st[..], loc, true);
+  #assert dag[0].nodes[r_ne.node].op == PV_OP_NE && dag[0].nodes[r_ne.node].width == 1;
+  r_slt := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_LT, vs8, ws8, PVA_T_BOOL, st[..], loc, true);
+  r_ult := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_LT, vu8, wu8, PVA_T_BOOL, st[..], loc, true);
+  #assert dag[0].nodes[r_slt.node].op == PV_OP_SLT && dag[0].nodes[r_slt.node].width == 1 && dag[0].nodes[r_slt.node].a == vs8.node && dag[0].nodes[r_ult.node].op == PV_OP_ULT && dag[0].nodes[r_ult.node].width == 1;
+  r_sle := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_LE, vs8, ws8, PVA_T_BOOL, st[..], loc, true);
+  r_ule := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_LE, vu8, wu8, PVA_T_BOOL, st[..], loc, true);
+  #assert dag[0].nodes[r_sle.node].op == PV_OP_SLE && dag[0].nodes[r_sle.node].width == 1 && dag[0].nodes[r_ule.node].op == PV_OP_ULE && dag[0].nodes[r_ule.node].width == 1;
+  r_sgt := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_GT, vs8, ws8, PVA_T_BOOL, st[..], loc, true);
+  r_ugt := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_GT, vu8, wu8, PVA_T_BOOL, st[..], loc, true);
+  #assert dag[0].nodes[r_sgt.node].op == PV_OP_SLT && dag[0].nodes[r_sgt.node].width == 1 && dag[0].nodes[r_sgt.node].a == ws8.node && dag[0].nodes[r_ugt.node].op == PV_OP_ULT && dag[0].nodes[r_ugt.node].width == 1 && dag[0].nodes[r_ugt.node].a == wu8.node;
+  r_sge := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_GE, vs8, ws8, PVA_T_BOOL, st[..], loc, true);
+  r_uge := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_GE, vu8, wu8, PVA_T_BOOL, st[..], loc, true);
+  #assert dag[0].nodes[r_sge.node].op == PV_OP_SLE && dag[0].nodes[r_sge.node].width == 1 && dag[0].nodes[r_sge.node].a == ws8.node && dag[0].nodes[r_uge.node].op == PV_OP_ULE && dag[0].nodes[r_uge.node].width == 1 && dag[0].nodes[r_uge.node].a == wu8.node;
+
+  // Bitwise & checked arithmetic / division:
+  r_amp := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_AMP, vs8, ws8, 8, st[..], loc, true);
+  #assert r_amp.kind == PVA_SYM_SCALAR && r_amp.width == 8 && r_amp.is_signed && dag[0].nodes[r_amp.node].op == PV_OP_BV_AND;
+  #assert dag[0].nodes[PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PIPE, vu8, wu8, PVA_T_U8, st[..], loc, true).node].op == PV_OP_BV_OR;
+  #assert dag[0].nodes[PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_CARET, vs8, ws8, 8, st[..], loc, true).node].op == PV_OP_BV_XOR;
+
+  st[0].path_cond = dag[0].n_true;
+  st[0].contract_wd = -1;
+  ctx[0].obl_count = 0;
+  r_add := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PLUS, vs8, ws8, 8, st[..], loc, true);
+  exp_no_adds := PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_ADD_OVF_S, 1, vs8.node, ws8.node));
+  #assert dag[0].nodes[r_add.node].op == PV_OP_BV_ADD && st[0].path_cond == exp_no_adds && st[0].contract_wd == exp_no_adds && ctx[0].obligations[0].description == "integer overflow check on '+'";
+  // contract_wd == 0 (n_false) preserved via >= 0 check:
+  st[0].contract_wd = 0;
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PLUS, vu8, wu8, PVA_T_U8, st[..], loc, true);
+  #assert st[0].contract_wd == 0 && ctx[0].obligations[1].cond_node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_ADD_OVF_U, 1, vu8.node, wu8.node));
+  ctx[0].obl_count = 0;
+  r_sub_s := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_MINUS, vs8, ws8, 8, st[..], loc, true);
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_MINUS, vu8, wu8, PVA_T_U8, st[..], loc, true);
+  r_mul_s := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_STAR, vs8, ws8, 8, st[..], loc, true);
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_STAR, vu8, wu8, PVA_T_U8, st[..], loc, true);
+  #assert dag[0].nodes[r_sub_s.node].op == PV_OP_BV_SUB && dag[0].nodes[r_mul_s.node].op == PV_OP_BV_MUL;
+  #assert ctx[0].obligations[0].description == "integer overflow check on '-'" && ctx[0].obligations[0].cond_node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_SUB_OVF_S, 1, vs8.node, ws8.node));
+  #assert ctx[0].obligations[1].cond_node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_SUB_OVF_U, 1, vu8.node, wu8.node));
+  #assert ctx[0].obligations[2].description == "integer overflow check on '*'" && ctx[0].obligations[2].cond_node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_MUL_OVF_S, 1, vs8.node, ws8.node));
+  #assert ctx[0].obligations[3].cond_node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_MUL_OVF_U, 1, vu8.node, wu8.node));
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PLUS, vx64, vy64, PVA_T_INT, st[..], loc, true);
+  #assert ctx[0].obl_count == 6;
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PLUS, vx64, vy64, PVA_T_INT, st[..], loc, false);
+  #assert ctx[0].obl_count == 6;
+
+  st[0].path_cond = dag[0].n_true;
+  ctx[0].obl_count = 0;
+  r_sdiv := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_SLASH, vs8, ws8, 8, st[..], loc, true);
+  #assert ctx[0].obl_count == 2 && ctx[0].obligations[0].cond_node == PVA_mk_bin(dag[..], PV_OP_NE, 1, ws8.node, PVA_c_bv(dag[..], 0, 8));
+  #assert ctx[0].obligations[1].cond_node == PVA_mk_not(dag[..], PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, vs8.node, PVA_c_bv(dag[..], 128, 8)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, ws8.node, PVA_c_bv(dag[..], 255, 8))));
+  r_udiv := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_SLASH, vu8, wu8, PVA_T_U8, st[..], loc, true);
+  #assert ctx[0].obl_count == 3 && ctx[0].obligations[2].cond_node == PVA_mk_bin(dag[..], PV_OP_NE, 1, wu8.node, PVA_c_bv(dag[..], 0, 8));
+  r_srem := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PERCENT, vs8, ws8, 8, st[..], loc, false);
+  r_urem := PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PERCENT, vu8, wu8, PVA_T_U8, st[..], loc, false);
+  #assert ctx[0].obl_count == 3 && dag[0].nodes[r_sdiv.node].op == PV_OP_BV_SDIV && dag[0].nodes[r_udiv.node].op == PV_OP_BV_UDIV && dag[0].nodes[r_srem.node].op == PV_OP_BV_SREM && dag[0].nodes[r_urem.node].op == PV_OP_BV_UREM;
+  #assert PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 999, vu8, wu8, PVA_T_U8, st[..], loc, true).kind == PVA_SYM_INVALID && ctx[0].unsupported;
+  ctx[0].unsupported = false;
+
+  // Casts (exact obligation cond_nodes, view/string/optional, same-width, unsupported):
+  vw_v := PVA_SymVal.{kind = PVA_SYM_VIEW, type_id = 17, is_fixed_array = true};
+  #assert !PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vw_v, 18, false, st[..], loc, true).is_fixed_array;
+  #assert PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vw_v, 22, false, st[..], loc, true).type_id == 22;
+  #assert PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vw_v, 16, false, st[..], loc, true).kind == PVA_SYM_INVALID;
+  ctx[0].unsupported = false;
+  #assert PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vs8, 18, false, st[..], loc, true).kind == PVA_SYM_INVALID;
+  ctx[0].unsupported = false;
+  ft0 := dag[0].sym_field_top;
+  opt_s8 := PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vs8, 19, false, st[..], loc, true);
+  #assert opt_s8.kind == PVA_SYM_OPTIONAL && opt_s8.node == dag[0].n_true && opt_s8.field_count == 1 && dag[0].sym_field_top == ft0 + 1 && dag[0].sym_fields[opt_s8.field_start].node == vs8.node;
+  vu16 := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = 13, width = 16, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u16", width = 16}))};
+  vs16 := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = 9, width = 16, is_signed = true, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "s16", width = 16, is_signed = true}))};
+  ctx[0].obl_count = 0;
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vs8, PVA_T_U8, false, st[..], loc, true);
+  #assert ctx[0].obl_count == 1;
+  ctx[0].obl_count = 0;
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vx64, PVA_T_U8, false, st[..], loc, true);
+  #assert ctx[0].obl_count == 2 && ctx[0].obligations[0].cond_node == PVA_mk_bin(dag[..], PV_OP_SLE, 1, z64, vx64.node) && ctx[0].obligations[1].cond_node == PVA_mk_bin(dag[..], PV_OP_SLE, 1, vx64.node, PVA_c_bv(dag[..], 255, 64));
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vu8, 8, false, st[..], loc, true);
+  #assert ctx[0].obl_count == 3 && ctx[0].obligations[2].cond_node == PVA_mk_bin(dag[..], PV_OP_ULE, 1, vu8.node, PVA_c_bv(dag[..], 127, 8));
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vx64, 8, false, st[..], loc, true);
+  #assert ctx[0].obl_count == 5 && ctx[0].obligations[3].cond_node == PVA_mk_bin(dag[..], PV_OP_SLE, 1, PVA_c_bv(dag[..], PV_sext_u64(128, 8), 64), vx64.node) && ctx[0].obligations[4].cond_node == PVA_mk_bin(dag[..], PV_OP_SLE, 1, vx64.node, PVA_c_bv(dag[..], 127, 64));
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vu16, PVA_T_U8, false, st[..], loc, true);
+  #assert ctx[0].obl_count == 6 && ctx[0].obligations[5].cond_node == PVA_mk_bin(dag[..], PV_OP_ULE, 1, vu16.node, PVA_c_bv(dag[..], 255, 16));
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vs8, 8, false, st[..], loc, true);
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vu8, PVA_T_U8, false, st[..], loc, true);
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vu8, 9, false, st[..], loc, true);
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vs8, PVA_T_INT, false, st[..], loc, true);
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vu8, 13, false, st[..], loc, true);
+  _ = PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vx64, 8, true, st[..], loc, true);
+  #assert ctx[0].obl_count == 6;
+  #assert PVA_eval_cast_val(ns[..], ts[..], dag[..], ctx[..], tbuf[..], vx64, -1, false, st[..], loc, true).kind == PVA_SYM_INVALID && ctx[0].unsupported;
+  ctx[0].unsupported = false;
+
+  // ByteIntrinsics (exact op/ovf/width/field_top, mixed arg widths, shift by 9, invalid arg counts/kinds):
+  rv_s := PVA_SymVal.{kind = PVA_SYM_RESULT, type_id = 20, node = vb1.node};
+  a1 := [1]PVA_SymVal.[rv_s];
+  r_ok := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_IS_OK, "is_ok", PVA_T_BOOL, a1[..], 1, loc);
+  #assert r_ok.type_id == PVA_T_BOOL && r_ok.width == 1 && r_ok.node == vb1.node;
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_IS_ERR, "is_err", PVA_T_BOOL, a1[..], 1, loc).node == PVA_mk_not(dag[..], vb1.node);
+  a1s := [1]PVA_SymVal.[vs8];
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_IS_OK, "is_ok", PVA_T_BOOL, a1s[..], 1, loc).kind == PVA_SYM_INVALID;
+  ctx[0].unsupported = false;
+  a2r := [2]PVA_SymVal.[rv_s, rv_s];
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_IS_OK, "is_ok", PVA_T_BOOL, a2r[..], 2, loc).kind == PVA_SYM_INVALID;
+  ctx[0].unsupported = false;
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_VALUE_BARRIER, "vb", 8, a1s[..], 1, loc).node == vs8.node;
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_VALUE_BARRIER, "vb", 8, a2r[..], 2, loc).kind == PVA_SYM_INVALID;
+  ctx[0].unsupported = false;
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ADD_WRAP, "aw", 8, a2r[..], 2, loc).kind == PVA_SYM_INVALID;
+  ctx[0].unsupported = false;
+  bad_2a := [2]PVA_SymVal.[vw_v, vs8];
+  bad_2b := [2]PVA_SymVal.[vs8, vw_v];
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ADD_WRAP, "aw", 8, bad_2a[..], 2, loc).kind == PVA_SYM_INVALID;
+  ctx[0].unsupported = false;
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ADD_WRAP, "aw", 8, bad_2b[..], 2, loc).kind == PVA_SYM_INVALID;
+  ctx[0].unsupported = false;
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ADD_WRAP, "aw", 8, a1s[..], 1, loc).kind == PVA_SYM_INVALID;
+  ctx[0].unsupported = false;
+  k8_133 := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_U8, width = 8, node = PVA_c_bv(dag[..], 133, 8)};
+  k8_0   := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_U8, width = 8, node = PVA_c_bv(dag[..], 0, 8)};
+  k16_9  := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = 13, width = 16, node = PVA_c_bv(dag[..], 9, 16)};
+  k2c := [2]PVA_SymVal.[k8_133, k16_9];
+  rl := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ROTL, "rotl", PVA_T_U8, k2c[..], 2, loc);
+  rr := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ROTR, "rotr", PVA_T_U8, k2c[..], 2, loc);
+  #assert rl.width == 8 && dag[0].nodes[rl.node].imm == 11 && rr.width == 8 && dag[0].nodes[rr.node].imm == 194;
+  sym_rot1 := [2]PVA_SymVal.[vu8, k16_9];
+  sym_rot0 := [2]PVA_SymVal.[vu8, k8_0];
+  #assert dag[0].nodes[PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ROTL, "rotl", PVA_T_U8, sym_rot1[..], 2, loc).node].op == PV_OP_BV_OR;
+  r_rot0 := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ROTL, "rotl", PVA_T_U8, sym_rot0[..], 2, loc);
+  #assert dag[0].nodes[dag[0].nodes[dag[0].nodes[r_rot0.node].b].b].imm == 0;
+  mix_su := [2]PVA_SymVal.[vs16, vu8];
+  a2s := [2]PVA_SymVal.[vs8, ws8];
+  a2u := [2]PVA_SymVal.[vu8, wu8];
+  aw_m := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ADD_WRAP, "aw", 9, mix_su[..], 2, loc);
+  #assert aw_m.width == 16 && aw_m.is_signed && dag[0].nodes[aw_m.node].op == PV_OP_BV_ADD;
+  #assert dag[0].nodes[PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_SUB_WRAP, "sw", 8, a2s[..], 2, loc).node].op == PV_OP_BV_SUB;
+  #assert dag[0].nodes[PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_MUL_WRAP, "mw", 8, a2s[..], 2, loc).node].op == PV_OP_BV_MUL;
+  ft1 := dag[0].sym_field_top;
+  ca_s := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ADD_CHECKED, "ac", 19, mix_su[..], 2, loc);
+  #assert ca_s.field_count == 1 && dag[0].sym_field_top == ft1 + 1 && dag[0].sym_fields[ca_s.field_start].width == 16 && dag[0].nodes[dag[0].sym_fields[ca_s.field_start].node].op == PV_OP_BV_ADD && ca_s.node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_ADD_OVF_S, 1, vs16.node, PVA_cast_bv(dag[..], vu8.node, 8, false, 16)));
+  ca_u := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_ADD_CHECKED, "ac", 19, a2u[..], 2, loc);
+  #assert ca_u.node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_ADD_OVF_U, 1, vu8.node, wu8.node));
+  cs_s := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_SUB_CHECKED, "sc", 19, a2s[..], 2, loc);
+  cs_u := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_SUB_CHECKED, "sc", 19, a2u[..], 2, loc);
+  #assert dag[0].nodes[dag[0].sym_fields[cs_s.field_start].node].op == PV_OP_BV_SUB && cs_s.node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_SUB_OVF_S, 1, vs8.node, ws8.node)) && cs_u.node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_SUB_OVF_U, 1, vu8.node, wu8.node));
+  cm_s := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_MUL_CHECKED, "mc", 19, a2s[..], 2, loc);
+  cm_u := PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], PVA_BI_MUL_CHECKED, "mc", 19, a2u[..], 2, loc);
+  #assert dag[0].nodes[dag[0].sym_fields[cm_s.field_start].node].op == PV_OP_BV_MUL && cm_s.node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_MUL_OVF_S, 1, vs8.node, ws8.node)) && cm_u.node == PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_MUL_OVF_U, 1, vu8.node, wu8.node));
+  #assert PVA_eval_byte_intrinsic(ns[..], dag[..], ctx[..], tbuf[..], 99, "bad", 8, a2u[..], 2, loc).kind == PVA_SYM_INVALID && ctx[0].unsupported;
+  ctx[0].unsupported = false;
+
+  // Lex decreases (1-component unsigned & mixed signedness, 2-component exact nonneg + eq_prefix + lt_k):
+  mo := [2]PVA_SymVal.[vx64, vu8];
+  mn := [2]PVA_SymVal.[vs8, wu8];
+  bad_m := [1]PVA_SymVal.[vw_v];
+  #assert !PVA_check_lex_decreases_ir(ns[..], dag[..], ctx[..], tbuf[..], st[..], mo[..], 0, mn[..], 0, loc, "rec");
+  #assert !PVA_check_lex_decreases_ir(ns[..], dag[..], ctx[..], tbuf[..], st[..], mo[..], 2, mn[..], 1, loc, "rec");
+  #assert !PVA_check_lex_decreases_ir(ns[..], dag[..], ctx[..], tbuf[..], st[..], bad_m[..], 1, bad_m[..], 1, loc, "rec");
+  st[0].path_cond = dag[0].n_true;
+  ctx[0].obl_count = 0;
+  u1_o := [1]PVA_SymVal.[vu8];
+  u1_n := [1]PVA_SymVal.[wu8];
+  us1_n := [1]PVA_SymVal.[vs8];
+  #assert PVA_check_lex_decreases_ir(ns[..], dag[..], ctx[..], tbuf[..], st[..], u1_o[..], 1, u1_n[..], 1, loc, "u1");
+  #assert ctx[0].obl_count == 1 && ctx[0].obligations[0].cond_node == PVA_mk_bin(dag[..], PV_OP_ULT, 1, wu8.node, vu8.node);
+  ctx[0].obl_count = 0;
+  #assert PVA_check_lex_decreases_ir(ns[..], dag[..], ctx[..], tbuf[..], st[..], u1_o[..], 1, us1_n[..], 1, loc, "us1");
+  #assert ctx[0].obl_count == 2 && ctx[0].obligations[0].cond_node == PVA_mk_bin(dag[..], PV_OP_SLE, 1, PVA_c_bv(dag[..], 0, 8), vs8.node) && dag[0].nodes[ctx[0].obligations[1].cond_node].op == PV_OP_SLT;
+  ctx[0].obl_count = 0;
+  #assert PVA_check_lex_decreases_ir(ns[..], dag[..], ctx[..], tbuf[..], st[..], mo[..], 2, mn[..], 2, loc, "rec") && ctx[0].obl_count == 3;
+  #assert ctx[0].obligations[1].cond_node == PVA_mk_bin(dag[..], PV_OP_EQ, 1, vx64.node, PVA_cast_bv(dag[..], vs8.node, 8, true, 64)) && ctx[0].obligations[2].cond_node == PVA_mk_bin(dag[..], PV_OP_ULT, 1, wu8.node, vu8.node);
+  #assert PVA_check_lex_decreases_ir(ns[..], dag[..], ctx[..], tbuf[..], st[..], mn[..], 2, mo[..], 2, loc, "rec");
+
+  // collect_modified_places & scan_expr_mod_calls (all branches, 2-col view at li==0, 2-param mut_fn, IFX/ARRAY/STRUCT/SWITCH/IF/WHILE/RANGE/EACH/TRANSACTION):
+  _ = PVA_alloc_sym_cols(dag[..], 1); // col_start > 0!
+  aid_m0 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "s0", elem_width = 8});
+  aid_m1 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "s1", elem_width = 8});
+  aid_m2 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "s2", elem_width = 8});
+  aid_m3 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "s3", elem_width = 8});
+  cs := PVA_alloc_sym_cols(dag[..], 2);
+  cs2 := PVA_alloc_sym_cols(dag[..], 2);
+  dag[0].col_aids[cs] = aid_m0; dag[0].col_aids[cs + 1] = aid_m1;
+  dag[0].col_aids[cs2] = aid_m2; dag[0].col_aids[cs2 + 1] = aid_m3;
+  st[0].local_count = 0;
+  PVA_state_set_local(ns[..], ctx[..], st[..], "s", PVA_SymVal.{kind = PVA_SYM_VIEW, type_id = 17, col_start = cs, col_count = 2}, loc);
+  PVA_state_set_local(ns[..], ctx[..], st[..], "s2", PVA_SymVal.{kind = PVA_SYM_VIEW, type_id = 17, col_start = cs2, col_count = 2}, loc);
+  PVA_state_set_local(ns[..], ctx[..], st[..], "sc", vs8, loc);
+
+  ns[1] = AG_Node.{kind = AG_TAG_PARAM, name = "fixed", type = 22, next = 2}; // length==4 skipped!
+  ns[2] = AG_Node.{kind = AG_TAG_PARAM, name = "dst", type = 17, next = 23}; // writable view at param #2!
+  ns[23] = AG_Node.{kind = AG_TAG_PARAM, name = "nonv", type = 8, next = 60};
+  ns[60] = AG_Node.{kind = AG_TAG_PARAM, name = "badt", type = -1};
+  ns[3] = AG_Node.{kind = AG_TAG_PROC, name = "mut_fn", head = 1};
+  ns[24] = AG_Node.{kind = AG_TAG_PROC, name = "pure_fn", flags = AG_F_PURE_DECL, head = 2};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s"};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s2"};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = 4, next = 61};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s2", next = 62}; // arg #3 -> nonv (s8), skipped!
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s2"}; // arg #4 -> badt (-1), skipped!
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s2", next = 5}; // arg #1 -> fixed (s2 skipped!), arg #2 -> s[..] (aid_m0, aid_m1!)
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3, head = 25}; // mut_fn(s2, s[..], s2, s2) -> ONLY aid_m0, aid_m1!
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 24, head = 5};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = -1, head = 5};
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_INT, proc = 3, head = 25}; // non-call expr with proc=3 -> ignored!
+  ns[64] = AG_Node.{kind = AG_TAG_EXPR_SLICE, a = -1, next = -1};
+  ns[65] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s2", next = 64};
+  ns[66] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3, head = 65}; // 2 args to 4-param proc (ae hits -1 while prm valid!)
+  ns[67] = AG_Node.{kind = AG_TAG_PARAM, name = "only1", type = 8, next = -1};
+  ns[68] = AG_Node.{kind = AG_TAG_PROC, name = "one_p", head = 67};
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 68, head = 25}; // 4 args to 1-param proc (prm hits -1 while ae valid!)
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sc", next = 29};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sc"};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3, head = 28};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, next = 32};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1};
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3, head = 31};
+  ns[34] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "unres", next = 35};
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "unres"};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 3, head = 34};
+
+  ml: [16]string;
+  ml_n := [1]int.[0];
+  ma: [16]int;
+  ma_n := [1]int.[0];
+  for ge: [9]int.[26, 27, 30, 33, 36, 63, 66, 69, -1] {
+    PVA_scan_expr_mod_calls(ns[..], ts[..], dag[..], ctx[..], st[..], ge, ma[..], ma_n[..]);
+  }
+  #assert ma_n[0] == 0;
+  // Nested EXPR_CALL with 2 args where arg #2 is mut_fn(...) (tests EXPR_CALL head loop & arg.next!):
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, next = 6};
+  ns[71] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 24, head = 70};
+  PVA_scan_expr_mod_calls(ns[..], ts[..], dag[..], ctx[..], st[..], 71, ma[..], ma_n[..]);
+  #assert ma_n[0] == 2 && ma[0] == aid_m0 && ma[1] == aid_m1;
+  ma_n[0] = 0;
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 6};
+  PVA_scan_expr_mod_calls(ns[..], ts[..], dag[..], ctx[..], st[..], 37, ma[..], ma_n[..]);
+  #assert ma_n[0] == 2;
+  ma_n[0] = 0;
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IFX, b = 6};
+  PVA_scan_expr_mod_calls(ns[..], ts[..], dag[..], ctx[..], st[..], 37, ma[..], ma_n[..]);
+  #assert ma_n[0] == 2;
+  ma_n[0] = 0;
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 6};
+  PVA_scan_expr_mod_calls(ns[..], ts[..], dag[..], ctx[..], st[..], 37, ma[..], ma_n[..]);
+  #assert ma_n[0] == 2;
+  ma_n[0] = 0;
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 6};
+  PVA_scan_expr_mod_calls(ns[..], ts[..], dag[..], ctx[..], st[..], 38, ma[..], ma_n[..]);
+  #assert ma_n[0] == 2;
+  ma_n[0] = 0;
+  ns[39] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 31, next = 40};
+  ns[40] = AG_Node.{kind = AG_TAG_FIELD_INIT, a = 6};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 39};
+  PVA_scan_expr_mod_calls(ns[..], ts[..], dag[..], ctx[..], st[..], 41, ma[..], ma_n[..]);
+  #assert ma_n[0] == 2;
+
+  // Separate STMT_ASSIGN checks: (1a) `s[0] = 0` (pure index), (1b) `s.f = 0` (field without index on view -> mod_locals!), (1c) `s[0].f = 0`, (2) `sc = mut_fn(...)`, (3) `sc[mut_fn(...)] = 0`, (4) STMT_BLOCK:
+  ma_n[0] = 0; ml_n[0] = 0;
+  ns[72] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 4, b = 31};
+  ns[78] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 72, a = 31}; // s[0] = 0!
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 78, ml[..], ml_n[..], ma[..], ma_n[..]);
+  #assert ml_n[0] == 0 && ma_n[0] == 2 && ma[0] == aid_m0 && ma[1] == aid_m1;
+  ma_n[0] = 0; ml_n[0] = 0;
+  ns[79] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 4};
+  ns[73] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 79, a = 31}; // s.f = 0 (field without index -> mod_locals!)
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 73, ml[..], ml_n[..], ma[..], ma_n[..]);
+  #assert ml_n[0] == 1 && ml[0] == "s" && ma_n[0] == 0;
+  ma_n[0] = 0; ml_n[0] = 0;
+  ns[73] = AG_Node.{kind = AG_TAG_EXPR_FIELD, a = 72};
+  ns[74] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 73, a = 31}; // s[0].f = 0 -> ONLY lvalue adds aid_m0, aid_m1!
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 74, ml[..], ml_n[..], ma[..], ma_n[..]);
+  #assert ml_n[0] == 0 && ma_n[0] == 2 && ma[0] == aid_m0 && ma[1] == aid_m1;
+
+  ma_n[0] = 0; ml_n[0] = 0;
+  ns[75] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sc"};
+  ns[76] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 75, a = 6}; // sc = mut_fn(...) -> s.a scan!
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 76, ml[..], ml_n[..], ma[..], ma_n[..]);
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 76, ml[..], ml_n[..], ma[..], ma_n[..]); // duplicate "sc" deduped!
+  #assert ml_n[0] == 1 && ml[0] == "sc" && ma_n[0] == 2;
+
+  ma_n[0] = 0; ml_n[0] = 0;
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 75, b = 6}; // sc[mut_fn(...)] = 0 -> s.c scan!
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 42, a = 31};
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 43, ml[..], ml_n[..], ma[..], ma_n[..]);
+  #assert ml_n[0] == 1 && ma_n[0] == 2;
+
+  ma_n[0] = 0; ml_n[0] = 0;
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 4, a = 31, next = 76}; // block: `s = 0; sc = mut_fn(...);`
+  ns[77] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 44};
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 77, ml[..], ml_n[..], ma[..], ma_n[..]);
+  #assert ml_n[0] == 2 && ml[0] == "s" && ml[1] == "sc" && ma_n[0] == 2;
+  ns[44].next = 0;
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "kconst", constant = 2};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 45, a = 31};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 31, a = 31};
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 46, ml[..], ml_n[..], ma[..], ma_n[..]);
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 47, ml[..], ml_n[..], ma[..], ma_n[..]);
+  #assert ml_n[0] == 2;
+
+  // s.a and s.b scans + SWITCH (2 arms) + IF/WHILE/RANGE/EACH/TRANSACTION (.c and .d) vs RETURN (ignores .c/.d):
+  ma_n[0] = 0;
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 6, c = 44, d = 44};
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 48, ml[..], ml_n[..], ma[..], ma_n[..]);
+  #assert ma_n[0] == 2 && ml_n[0] == 2;
+  ma_n[0] = 0;
+  ns[49] = AG_Node.{kind = AG_TAG_STMT_RETURN, b = 6};
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 49, ml[..], ml_n[..], ma[..], ma_n[..]);
+  #assert ma_n[0] == 2;
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sw2"};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 50, a = 31};
+  ns[52] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 46, next = 53};
+  ns[53] = AG_Node.{kind = AG_TAG_SWITCH_CASE, b = 51};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_SWITCH, head = 52};
+  PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 54, ml[..], ml_n[..], ma[..], ma_n[..]);
+  #assert ml_n[0] == 3 && ml[2] == "sw2";
+  for sk: [5]u32.[AG_TAG_STMT_IF, AG_TAG_STMT_WHILE, AG_TAG_STMT_RANGE, AG_TAG_STMT_EACH, AG_TAG_STMT_TRANSACTION] {
+    ml_n[0] = 0;
+    ns[55] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "lc"};
+    ns[56] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 55, a = 31};
+    ns[57] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "ld"};
+    ns[58] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 57, a = 31};
+    ns[59] = AG_Node.{kind = sk, c = 56, d = 58};
+    PVA_collect_modified_places(ns[..], ts[..], dag[..], ctx[..], st[..], 59, ml[..], ml_n[..], ma[..], ma_n[..]);
+    #assert ml_n[0] == 2 && ml[0] == "lc" && ml[1] == "ld";
+  }
+}
+
+#test "PVA ast-ops: PVA_quick_entails and wrapping proved_no_ovf" {
+  tbuf: [512]u8;
+  ns: [8]AG_Node;
+  ts: [16]AG_Type;
+  ts[PVA_T_INT] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int"};
+  ts[PVA_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false, name = "u8"};
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag[..]);
+  ctx := [1]PVA_VcgCtx.[PVA_VcgCtx.{wrapping = true}];
+  vx64 := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_INT, width = 64, is_signed = true, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x", width = 64, is_signed = true}))};
+  vu8  := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_U8, width = 8, is_signed = false, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u", width = 8}))};
+  vb1  := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_BOOL, width = 1, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p", width = 1, is_bool = true}))};
+  loc := AG_Loc.{line = 1};
+
+  vq1  := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_BOOL, width = 1, node = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "q", width = 1, is_bool = true}))};
+  #assert PVA_quick_entails(dag[..], dag[0].n_false, vb1.node);
+  #assert PVA_quick_entails(dag[..], vb1.node, dag[0].n_true);
+  #assert PVA_quick_entails(dag[..], dag[0].n_true, PVA_mk_imp(dag[..], vb1.node, vb1.node));
+  #assert !PVA_quick_entails(dag[..], dag[0].n_true, PVA_mk_imp(dag[..], vb1.node, vq1.node));
+  #assert !PVA_quick_entails(dag[..], dag[0].n_true, PVA_mk_ite(dag[..], vb1.node, vb1.node, dag[0].n_false));
+  #assert !PVA_quick_entails(dag[..], dag[0].n_true, PVA_mk_bin(dag[..], PV_OP_EQ, 1, vu8.node, PVA_c_bv(dag[..], 5, 8)));
+
+  stw := [1]PVA_SsaState.[PVA_SsaState.{
+    path_cond = PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_SLE, 1, PVA_c_bv(dag[..], 0, 64), vx64.node), PVA_mk_bin(dag[..], PV_OP_SLE, 1, vx64.node, PVA_c_bv(dag[..], 10, 64))),
+    reachable = true
+  }];
+  p0 := stw[0].path_cond;
+  c64_1 := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_INT, width = 64, is_signed = true, node = PVA_c_bv(dag[..], 1, 64)};
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PLUS, vx64, c64_1, PVA_T_INT, stw[..], loc, true);
+  #assert stw[0].contract_wd >= 0 && stw[0].path_cond != p0;
+  stw[0].contract_wd = 0;
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_MINUS, vx64, c64_1, PVA_T_INT, stw[..], loc, true);
+  #assert stw[0].contract_wd == 0;
+  // Unreachable state or STAR skips quick_entails:
+  stw_unr := [1]PVA_SsaState.[PVA_SsaState.{path_cond = p0, reachable = false}];
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PLUS, vx64, c64_1, PVA_T_INT, stw_unr[..], loc, true);
+  #assert stw_unr[0].contract_wd == -1;
+  stw_mul := [1]PVA_SsaState.[PVA_SsaState.{path_cond = p0, reachable = true}];
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_STAR, vx64, c64_1, PVA_T_INT, stw_mul[..], loc, true);
+  #assert stw_mul[0].contract_wd == -1;
+  // hi_ok vacuously true (x < 0) while lo_ok false (x - 1 can underflow at i64_min) -> contract_wd stays -1:
+  stw_neg := [1]PVA_SsaState.[PVA_SsaState.{path_cond = PVA_mk_bin(dag[..], PV_OP_SLT, 1, vx64.node, PVA_c_bv(dag[..], 0, 64)), reachable = true}];
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_MINUS, vx64, c64_1, PVA_T_INT, stw_neg[..], loc, true);
+  #assert stw_neg[0].contract_wd == -1;
+  // Unsigned wrapping proved vs unproved:
+  stw_u := [1]PVA_SsaState.[PVA_SsaState.{path_cond = PVA_mk_bin(dag[..], PV_OP_ULT, 1, vu8.node, PVA_c_bv(dag[..], 10, 8)), reachable = true}];
+  c8_1 := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_U8, width = 8, node = PVA_c_bv(dag[..], 1, 8)};
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PLUS, vu8, c8_1, PVA_T_U8, stw_u[..], loc, true);
+  #assert stw_u[0].contract_wd >= 0;
+  stw_bad := [1]PVA_SsaState.[PVA_SsaState.{path_cond = dag[0].n_true, reachable = true}];
+  _ = PVA_eval_int_binop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], PVA_TOK_PLUS, vu8, c8_1, PVA_T_U8, stw_bad[..], loc, true);
+  #assert stw_bad[0].contract_wd == -1;
+
+  // Cone overflow (> PV_MAX_USER_VARS == 256, balanced depth-9 tree so evaluator call depth <= 18!) returns false even on tautological OR:
+  lvl: [260]int;
+  for vi: 0..<260 {
+    lvl[vi] = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "ov", width = 1, is_bool = true}));
+  }
+  cnt := 260;
+  for _lv: 0..<9 {
+    if cnt <= 1 { break; }
+    nxt := 0;
+    k := 0;
+    while k + 1 < cnt {
+      lvl[nxt] = PVA_mk_and(dag[..], lvl[k], lvl[k + 1]);
+      nxt += 1;
+      k += 2;
+    }
+    if k < cnt { lvl[nxt] = lvl[k]; nxt += 1; }
+    cnt = nxt;
+  }
+  taut_ovf := PVA_mk_or(dag[..], PVA_mk_or(dag[..], vb1.node, PVA_mk_not(dag[..], vb1.node)), lvl[0]);
+  _ = taut_ovf;
+  // Raw OR(OR(vb1, vq1), lvl[0]) with path = OR(vb1, vq1) is valid, yet overflows cone -> MUST return false!
+  or_pq := PVA_mk_or(dag[..], vb1.node, vq1.node);
+  #assert !PVA_quick_entails(dag[..], or_pq, PVA_mk_or(dag[..], or_pq, lvl[0]));
+}

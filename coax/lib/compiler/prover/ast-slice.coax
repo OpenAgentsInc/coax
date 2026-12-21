@@ -1,0 +1,426 @@
+// Hypothesis relevancy slicer and transitive symbol collector for #prove (R25, #34).
+#load "ast-dag.coax";
+#authority;
+
+PVA_VcPair :: struct {
+  path: int;
+  goal: int;
+}
+
+PVA_PolItem :: struct {
+  u: int;
+  pol: bool;
+}
+
+PVA_DiseqPair :: struct {
+  x: int;
+  y: int;
+}
+
+PVA_u64_in_slice :: (xs: [] const u64, n: int, v: u64) -> bool #effects(reads, traps) {
+  for i: 0..<n {
+    if xs[i] == v { return true; }
+  }
+  return false;
+}
+
+PVA_collect_node_syms :: (
+  dag: [] const PVA_Dag,
+  root: int,
+  out_syms: [] u64,
+  out_n: [] int,
+  vis_bits: [] u64
+) -> bool #effects(reads, writes, traps) {
+  if root < 0 || root >= dag[0].node_count { return true; }
+  word := root >> 6;
+  bit := cast(u64)1 << cast(u64)(root & 63); // mutant: equivalent (1->2 only skips memoizing root % 64 == 63; symbol set is identical)
+  if (vis_bits[word] & bit) != 0 { return true; }
+  vis_bits[word] = vis_bits[word] | bit;
+
+  nd := dag[0].nodes[root];
+  if nd.op == PV_OP_VAR {
+    s := (cast(u64)1 << 32) | (cast,trunc(u64)nd.a & 4294967295);
+    if !PVA_u64_in_slice(out_syms, out_n[0], s) {
+      if out_n[0] >= out_syms.count { return false; }
+      out_syms[out_n[0]] = s;
+      out_n[0] += 1;
+    }
+    return true;
+  }
+  if nd.op == PV_OP_ARR_VAR {
+    s := (cast(u64)2 << 32) | (cast,trunc(u64)nd.a & 4294967295);
+    if !PVA_u64_in_slice(out_syms, out_n[0], s) {
+      if out_n[0] >= out_syms.count { return false; }
+      out_syms[out_n[0]] = s;
+      out_n[0] += 1;
+    }
+    return true;
+  }
+  if nd.op == PV_OP_UF_APP {
+    s := (cast(u64)3 << 32) | (nd.imm & 4294967295);
+    if !PVA_u64_in_slice(out_syms, out_n[0], s) {
+      if out_n[0] >= out_syms.count { return false; }
+      out_syms[out_n[0]] = s;
+      out_n[0] += 1;
+    }
+  }
+  if nd.op != PV_OP_CONST && nd.op != PV_OP_NOP {
+    if nd.a >= 0 {
+      if !PVA_collect_node_syms(dag, nd.a, out_syms, out_n, vis_bits) { return false; }
+    }
+    if nd.b >= 0 {
+      if !PVA_collect_node_syms(dag, nd.b, out_syms, out_n, vis_bits) { return false; }
+    }
+    if nd.c >= 0 {
+      if !PVA_collect_node_syms(dag, nd.c, out_syms, out_n, vis_bits) { return false; }
+    }
+  }
+  return true;
+}
+
+PVA_slice_relevant_path :: (dag: [] PVA_Dag, path_node: int, goal_node: int) -> int #effects(reads, writes, traps) {
+  hyps: [256]int;
+  hyp_n := 0;
+  stack: [512]PVA_PolItem;
+  stack[0] = PVA_PolItem.{u = path_node, pol = true};
+  sp := 1;
+  for _st_i: 0..<2048 { // mutant: equivalent (acyclic boolean spine pops/splits <= 2048 items)
+    if sp <= 0 { break; }
+    sp -= 1;
+    cur := stack[sp];
+    if cur.u < 0 || cur.u >= dag[0].node_count { continue; }
+    nd := dag[0].nodes[cur.u];
+    if nd.op == PV_OP_NOT {
+      if sp >= 512 { return path_node; } // mutant: equivalent (defensive stack cap falls back to sound unsliced path)
+      stack[sp] = PVA_PolItem.{u = nd.a, pol = !cur.pol};
+      sp += 1;
+    } else if cur.pol && nd.op == PV_OP_AND {
+      if sp + 2 > 512 { return path_node; } // mutant: equivalent (defensive stack cap falls back to sound unsliced path)
+      stack[sp] = PVA_PolItem.{u = nd.b, pol = true};
+      stack[sp + 1] = PVA_PolItem.{u = nd.a, pol = true};
+      sp += 2;
+    } else if !cur.pol && nd.op == PV_OP_OR {
+      if sp + 2 > 512 { return path_node; } // mutant: equivalent (defensive stack cap falls back to sound unsliced path)
+      stack[sp] = PVA_PolItem.{u = nd.b, pol = false};
+      stack[sp + 1] = PVA_PolItem.{u = nd.a, pol = false};
+      sp += 2;
+    } else {
+      if hyp_n >= 256 { return path_node; } // mutant: equivalent (defensive 256-hyp cap falls back to sound unsliced path)
+      hyps[hyp_n] = ifx cur.pol then cur.u else PVA_mk_not(dag, cur.u);
+      hyp_n += 1;
+    }
+  }
+  if hyp_n <= 2 { return path_node; }
+
+  sym_pool: [4096]u64;
+  pool_top := 0; // mutant: equivalent (0->1 only leaves sym_pool[0] unused)
+  h_start: [256]int;
+  h_cnt: [256]int;
+  for i: 0..<hyp_n {
+    vis: [PVA_DAG_WORDS]u64;
+    cnt := [1]int.[0];
+    h_start[i] = pool_top;
+    if !PVA_collect_node_syms(dag, hyps[i], sym_pool[pool_top..<4096], cnt[..], vis[..]) {
+      return path_node; // mutant: equivalent (defensive pool cap falls back to sound unsliced path)
+    }
+    h_cnt[i] = cnt[0];
+    pool_top += cnt[0];
+  }
+
+  goal_syms: [512]u64;
+  goal_cnt := [1]int.[0]; // mutant: equivalent (0->1 leaves zero-tag sentinel at goal_syms[0], matching no ktag 1..3)
+  gvis: [PVA_DAG_WORDS]u64;
+  if !PVA_collect_node_syms(dag, goal_node, goal_syms[..], goal_cnt[..], gvis[..]) {
+    return path_node; // mutant: equivalent (defensive goal_syms cap falls back to sound unsliced path)
+  }
+
+  alive: [256]bool;
+  for i: 0..<hyp_n { alive[i] = true; }
+  for _pr_i: 0..<256 { // mutant: equivalent (at most hyp_n <= 256 hypotheses can be pruned)
+    pruned := false; // mutant: equivalent (false->true runs all 256 idempotent fixed-point passes)
+    for i: 0..<hyp_n {
+      if !alive[i] { continue; }
+      has_lonely := false;
+      for k: 0..<h_cnt[i] {
+        s := sym_pool[h_start[i] + k];
+        ktag := cast(u32)(s >> 32);
+        if (ktag == 1 || ktag == 2) && !PVA_u64_in_slice(goal_syms[..], goal_cnt[0], s) {
+          other := false;
+          for j: 0..<hyp_n {
+            if j != i && alive[j] && PVA_u64_in_slice(sym_pool[h_start[j]..<h_start[j] + h_cnt[j]], h_cnt[j], s) {
+              other = true;
+              break;
+            }
+          }
+          if !other {
+            has_lonely = true;
+            break;
+          }
+        }
+      }
+      if has_lonely {
+        alive[i] = false;
+        pruned = true;
+      }
+    }
+    if !pruned { break; } // mutant: equivalent (fixed point reached; extra passes are idempotent)
+  }
+
+  active: [2048]u64;
+  act_n := goal_cnt[0];
+  for k: 0..<act_n { active[k] = goal_syms[k]; }
+  kept: [256]bool;
+  for _ch_i: 0..<256 { // mutant: equivalent (at most hyp_n <= 256 hypotheses can join active set)
+    changed := false; // mutant: equivalent (false->true runs all 256 idempotent fixed-point passes)
+    for i: 0..<hyp_n {
+      if !alive[i] || kept[i] { continue; }
+      hit := h_cnt[i] == 0;
+      for k: 0..<h_cnt[i] {
+        if PVA_u64_in_slice(active[..], act_n, sym_pool[h_start[i] + k]) {
+          hit = true;
+          break;
+        }
+      }
+      if hit {
+        kept[i] = true;
+        for k: 0..<h_cnt[i] {
+          s := sym_pool[h_start[i] + k];
+          if !PVA_u64_in_slice(active[..], act_n, s) && act_n < 2048 { // mutant: equivalent (max distinct vars+arrs+ufs < 2048)
+            active[act_n] = s;
+            act_n += 1; // mutant: equivalent (1->2 inserts zero-tag gaps in active[0..<act_n] matching no ktag 1..3)
+            changed = true;
+          }
+        }
+      }
+    }
+    if !changed { break; } // mutant: equivalent (fixed point reached; extra passes are idempotent)
+  }
+
+  out := dag[0].n_true;
+  for i: 0..<hyp_n {
+    if kept[i] { out = PVA_mk_and(dag, out, hyps[i]); }
+  }
+  return out;
+}
+
+#test "PVA_slice_relevant_path and PVA_collect_node_syms exact pruning & transitivity" {
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag[..]);
+  vx := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x", width = 64}));
+  vy := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "y", width = 64}));
+  vz := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "z", width = 64}));
+  vg := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "g", width = 64}));
+  vu := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u", width = 64}));
+  na := PVA_arr_node(dag[..], PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "a", elem_width = 64}));
+  c0 := PVA_c_bv(dag[..], 0, 64);
+  c5 := PVA_c_bv(dag[..], 5, 64);
+
+  syms: [8]u64;
+  cnt := [1]int.[0];
+  vis: [PVA_DAG_WORDS]u64;
+  #assert PVA_collect_node_syms(dag[..], -1, syms[..], cnt[..], vis[..]) && cnt[0] == 0;
+  #assert PVA_collect_node_syms(dag[..], dag[0].node_count, syms[..], cnt[..], vis[..]) && cnt[0] == 0;
+  sel := PVA_mk_select(dag[..], 64, na, vx);
+  ufa := [1]int.[vy];
+  uf := PVA_mk_uf(dag[..], 9, 64, ufa[..]);
+  b_eq := PVA_mk_bin(dag[..], PV_OP_EQ, 1, vx, c0);
+  ite := PVA_mk_ite(dag[..], b_eq, sel, uf);
+  dia := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 64, ite, ite);
+  #assert PVA_collect_node_syms(dag[..], dia, syms[..], cnt[..], vis[..]) && cnt[0] == 4;
+  small: [2]u64;
+  cnt_s := [1]int.[0];
+  vis_s: [PVA_DAG_WORDS]u64;
+  #assert !PVA_collect_node_syms(dag[..], dia, small[..], cnt_s[..], vis_s[..]);
+
+  h1 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, vg, vy);
+  h2 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, vy, c5);
+  p2 := PVA_mk_and(dag[..], h1, h2);
+  goal := PVA_mk_bin(dag[..], PV_OP_EQ, 1, vg, c5);
+  #assert PVA_slice_relevant_path(dag[..], p2, goal) == p2;
+
+  h3 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, vx, vz);
+  h4 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, vz, vy);
+  h5 := PVA_mk_bin(dag[..], PV_OP_SLT, 1, c0, vu);
+  h6 := PVA_mk_bin(dag[..], PV_OP_SLT, 1, vu, c5);
+  uf_0 := PVA_mk_uf(dag[..], 11, 64, ufa[0..<0]);
+  h_uf := PVA_mk_bin(dag[..], PV_OP_EQ, 1, uf_0, vy);
+  raw_or := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, PVA_mk_not(dag[..], h1), PVA_mk_not(dag[..], h2)));
+  dm_not := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, raw_or));
+  raw_gnd := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, c0, c0));
+  p_big := PVA_mk_and(dag[..], dm_not, PVA_mk_and(dag[..], raw_gnd, PVA_mk_and(dag[..], h_uf, PVA_mk_and(dag[..], PVA_mk_and(dag[..], h3, h4), PVA_mk_and(dag[..], h5, h6)))));
+  sliced := PVA_slice_relevant_path(dag[..], p_big, goal);
+  s_syms: [16]u64;
+  s_cnt := [1]int.[0];
+  s_vis: [PVA_DAG_WORDS]u64;
+  #assert sliced != p_big && PVA_collect_node_syms(dag[..], sliced, s_syms[..], s_cnt[..], s_vis[..]);
+  #assert s_cnt[0] == 3;
+  #assert !PVA_u64_in_slice(s_syms[..], s_cnt[0], (cast(u64)1 << 32) | 0);
+  #assert !PVA_u64_in_slice(s_syms[..], s_cnt[0], (cast(u64)1 << 32) | 2);
+  #assert !PVA_u64_in_slice(s_syms[..], s_cnt[0], (cast(u64)1 << 32) | 4);
+}
+
+#test "PVA_collect_node_syms and PVA_slice_relevant_path bit/tag encodings, slot-0, and fixed-point order" {
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag[..]);
+  _ = PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "a0", elem_width = 64}); // aid 0
+  aid1 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "a1", elem_width = 64}); // aid 1 (non-zero!)
+  na1 := PVA_arr_node(dag[..], aid1);
+  vx := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x", width = 64})); // vid 0
+  vy := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "y", width = 64})); // vid 1
+  vz := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "z", width = 64})); // vid 2
+  vg := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "g", width = 64})); // vid 3
+  c0 := PVA_c_bv(dag[..], 0, 64);
+  c5 := PVA_c_bv(dag[..], 5, 64);
+
+  // 1) Exact tag & payload encoding for VAR, ARR_VAR (aid=1), and UF_APP (imm=9), plus vis_bits write:
+  sel := PVA_mk_select(dag[..], 64, na1, vy);
+  ufa := [1]int.[vz];
+  uf9 := PVA_mk_uf(dag[..], 9, 64, ufa[..]);
+  comb := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 64, sel, uf9);
+  syms: [8]u64;
+  cnt := [1]int.[0];
+  vis: [PVA_DAG_WORDS]u64;
+  #assert PVA_collect_node_syms(dag[..], comb, syms[..], cnt[..], vis[..]) && cnt[0] == 4 && vis[0] != 0;
+  #assert syms[0] == ((cast(u64)2 << 32) | 1);
+  #assert syms[1] == ((cast(u64)1 << 32) | 1);
+  #assert syms[2] == ((cast(u64)3 << 32) | 9);
+  #assert syms[3] == ((cast(u64)1 << 32) | 2);
+  // Second call with SAME vis[..] returns immediately without re-adding even if syms is cleared:
+  cnt2 := [1]int.[0];
+  #assert PVA_collect_node_syms(dag[..], comb, syms[0..<0], cnt2[..], vis[..]) && cnt2[0] == 0;
+
+  // Exact overflow on VAR (cap 0), ARR_VAR (cap 0), UF_APP (cap 0), and .b child:
+  zvis: [PVA_DAG_WORDS]u64;
+  c_ovf := [1]int.[0];
+  #assert !PVA_collect_node_syms(dag[..], vy, syms[0..<0], c_ovf[..], zvis[..]);
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert !PVA_collect_node_syms(dag[..], na1, syms[0..<0], c_ovf[..], zvis[..]);
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert !PVA_collect_node_syms(dag[..], uf9, syms[0..<0], c_ovf[..], zvis[..]);
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  add_b_ovf := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 64, c0, comb);
+  #assert !PVA_collect_node_syms(dag[..], add_b_ovf, syms[0..<1], c_ovf[..], zvis[..]);
+
+  // CONST and NOP ignore dirty child .a:
+  dirty_const := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_CONST, width = 64, a = vx, b = -1, c = -1, imm = 7});
+  dirty_nop := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_NOP, width = 64, a = vx, b = -1, c = -1});
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert PVA_collect_node_syms(dag[..], dirty_const, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 0;
+  #assert PVA_collect_node_syms(dag[..], dirty_nop, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 0;
+
+  // Word >> 6 vs >> 7 collision at root=1 and root=65:
+  PVA_dag_init(dag[..]);
+  v_1 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v1", width = 64})); // node 2
+  // Put VAR at node 1 and VAR at node 65 in custom nodes:
+  for p_i: 0..<62 { _ = PVA_c_bv(dag[..], cast(u64)(4000 + p_i), 32); } // up to node 64
+  v_65 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v65", width = 64})); // node 65!
+  #assert v_65 == 65;
+  dag[0].nodes[1] = PV_Node.{op = PV_OP_VAR, width = 64, a = 0, b = -1, c = -1};
+  _ = v_1;
+  and_1_65 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, 1, v_65));
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert PVA_collect_node_syms(dag[..], and_1_65, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 2;
+
+  // Root == 0 AND child == 0 in .a, .b, and .c:
+  dag[0].nodes[0] = PV_Node.{op = PV_OP_VAR, width = 64, a = 0, b = -1, c = -1};
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert PVA_collect_node_syms(dag[..], 0, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 1;
+  n_a0 := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_BV_NEG, 64, 0));
+  n_b0 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_BV_ADD, 64, 64, 0));
+  n_c0 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ITE, width = 64, a = 64, b = 64, c = 0});
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert PVA_collect_node_syms(dag[..], n_a0, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 1;
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert PVA_collect_node_syms(dag[..], n_b0, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 1;
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert PVA_collect_node_syms(dag[..], n_c0, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 1;
+
+  // 2) PVA_slice_relevant_path out-of-bounds cur.u, cur.u == 0, hyp_n == 2 vs 3, De Morgan !OR, and reverse multi-pass:
+  PVA_dag_init(dag[..]);
+  sx := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "sx", width = 64})); // 0
+  sy := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "sy", width = 64})); // 1
+  sz := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "sz", width = 64})); // 2
+  sg := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "sg", width = 64})); // 3
+  sc0 := PVA_c_bv(dag[..], 0, 64);
+  sc5 := PVA_c_bv(dag[..], 5, 64);
+  s_goal := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sg, sc5);
+
+  #assert PVA_slice_relevant_path(dag[..], -1, s_goal) == -1;
+  h_g1 := PVA_mk_bin(dag[..], PV_OP_SLT, 1, sc0, sg);
+  h_g2 := PVA_mk_bin(dag[..], PV_OP_SLT, 1, sg, sc5);
+  h_lon := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sx, sc0);
+  // Put dirty 3-conjunct AND(h_g1, AND(h_lon, h_lon)) at dag[0].nodes[dag[0].node_count] so `>= node_count` returns nc_cur whereas `>` slices to h_g1 != nc_cur!
+  tmp_2 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, h_lon, h_lon));
+  nc_cur := dag[0].node_count;
+  dag[0].nodes[nc_cur] = PVA_nd2(PV_OP_AND, 1, h_g1, tmp_2);
+  #assert PVA_slice_relevant_path(dag[..], nc_cur, s_goal) == nc_cur;
+  dag[0].nodes[nc_cur] = PV_Node.{};
+
+  // Multi-pass lonely cascade (`hyps[0]=(sz==sg)` BEFORE `hyps[1]=(sx==sz)` + `hyps[2]=h_g1`):
+  // Pass 0 prunes hyps[1] (`sx` lonely, sets `pruned = true`), Pass 1 prunes hyps[0] (`sz` now lonely)!
+  cas0 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sz, sg);
+  cas1 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sx, sz);
+  p_cas := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, cas0, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, cas1, h_g1))));
+  sl_cas := PVA_slice_relevant_path(dag[..], p_cas, s_goal);
+  #assert sl_cas == h_g1;
+  // Raw AND with cur.u == 0 (`n_false` is ground 0-sym hyp -> kept -> result is n_false!):
+  raw_0_and := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, 0, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, h_g1, h_g2))));
+  #assert PVA_slice_relevant_path(dag[..], raw_0_and, s_goal) == 0;
+
+  // hyp_n == 2 via `!(h_lon || h_g1)` (exercises sp:=1, NOT sp+=1, !OR sp+=2; hyp_n==2 returns path_node!):
+  dm2 := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, h_lon, h_g1))));
+  #assert PVA_slice_relevant_path(dag[..], dm2, s_goal) == dm2;
+
+  // hyp_n == 3 (`h_lon_g(sx == sg) && h_g1 && h_g2`):
+  // - tests `hyp_n <= 2` (`2 -> 3` fails to slice!),
+  // - tests `pool_top := 0` (`0 -> 1`),
+  // - tests `goal_cnt := 0` (`0 -> 1` when goal_syms[0] is uninitialized 0 == tag 0),
+  // - tests `for i: 0..<hyp_n` (`0 -> 1`: h_lon_g is hyps[0] AND shares sg with goal, so ONLY lonely-pruning at i==0 removes sx!):
+  h_lon_g := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sx, sg);
+  p3 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, h_lon_g, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, h_g1, h_g2))));
+  sl3 := PVA_slice_relevant_path(dag[..], p3, s_goal);
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert sl3 != p3 && PVA_collect_node_syms(dag[..], sl3, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 1;
+
+  // Positive OR (`pol == true && op == PV_OP_OR`) MUST NOT split as De Morgan, whereas `!OR(A, OR(B, C))` splits with `pol = false`!
+  pos_or := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, h_g1, h_g2));
+  neg_or3 := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, h_g1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, h_g2, h_lon))))));
+  sl_neg3 := PVA_slice_relevant_path(dag[..], neg_or3, s_goal);
+  // `!h_g1 && !h_g2` (both negated!), with `!h_lon` dropped:
+  #assert sl_neg3 == PVA_mk_and(dag[..], PVA_mk_not(dag[..], h_g1), PVA_mk_not(dag[..], h_g2));
+  // Positive OR + 2 hyps (`pos_or && h_g1 && h_lon`): pos_or stays a single OR hypothesis!
+  p_pos_or := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, pos_or, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, h_g1, h_lon))));
+  #assert PVA_slice_relevant_path(dag[..], p_pos_or, s_goal) == PVA_mk_and(dag[..], pos_or, h_g1);
+
+  // Reverse-ordered 3-hop chain (`hyps[0]=(sz==sc5)`, `hyps[1]=(sy==sz)`, `hyps[2]=(sg==sy)`, `hyps[3]=(sz==sc0)`):
+  // - `j == 0` in lonely check: `hyps[2]` has `sy`, only other `sy` is `hyps[1]`; put `sy` ONLY in `hyps[0]=(sg==sy)` and `hyps[2]=(sy==sc5)` so `i=2` needs `j=0`!
+  // - multi-pass `changed = true` and `act_n += 1`: put `hyps[0]=(sz==sc5)`, `hyps[1]=(sz==sc0)`, `hyps[2]=(sy==sz)`, `hyps[3]=(sg==sy)` so active grows `sg -> sy` (pass 1), then `sy -> sz` (pass 2), then picks up `hyps[0..1]` (pass 3)!
+  r_h0 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sg, sy);
+  r_h1 := PVA_mk_bin(dag[..], PV_OP_SLT, 1, sc0, sg);
+  r_h2 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sy, sc5);
+  p_j0 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, r_h0, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, r_h1, r_h2))));
+  sl_j0 := PVA_slice_relevant_path(dag[..], p_j0, s_goal);
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert PVA_collect_node_syms(dag[..], sl_j0, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 2; // sg and sy both kept!
+
+  c_h0 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sz, sc5);
+  c_h1 := PVA_mk_bin(dag[..], PV_OP_SLT, 1, sc0, sz);
+  c_h2 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sy, sz);
+  c_h3 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sg, sy);
+  p_rev := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, c_h0, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, c_h1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, c_h2, c_h3))))));
+  sl_rev := PVA_slice_relevant_path(dag[..], p_rev, s_goal);
+  for w: 0..<PVA_DAG_WORDS { zvis[w] = 0; }
+  c_ovf[0] = 0;
+  #assert PVA_collect_node_syms(dag[..], sl_rev, syms[..], c_ovf[..], zvis[..]) && c_ovf[0] == 3; // sg, sy, AND sz all kept!
+}

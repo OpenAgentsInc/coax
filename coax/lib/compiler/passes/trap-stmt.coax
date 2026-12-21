@@ -1,0 +1,1517 @@
+// Control-flow, range/each/while loop, and host statement trap elision (R25, #34).
+#load "trap-var.coax";
+#authority;
+
+TEP_havoc_while_vars :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  ps: [] TEP_ProcState,
+  syms: [] TEP_SymInfo,
+  dom_pool: [] TEP_RelDomain,
+  did: int,
+  cond_id: int,
+  body_sid: int,
+  node_flags: [] u8,
+  elided_counts: [] int,
+  retained_out: [] TEP_RetainedSite,
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink
+) #effects(reads, writes, traps) {
+  mt := [1]TEP_ModTable.[TEP_ModTable.{}];
+  TEP_mod_walk(nodes, types, mt[..], body_sid);
+  empty: [1]s32;
+  if !ps[0].opts.wrapping || ps[0].silent_trial {
+    TEP_havoc_loop_vars_with_cands(ps, syms, dom_pool, did, mt[..], empty[0..<0], 0); // mutant: equivalent (cand_n is 0 so slice bounds are unused)
+    return;
+  }
+  cands: [64]s32;
+  cand_n := 0;
+  for i: 0..<mt[0].count {
+    dir := mt[0].dirs[i];
+    if dir == TEP_MOD_NON_DEC || dir == TEP_MOD_NON_INC {
+      isym := TEP_find_sym(ps, mt[0].names[i], TEP_BIND_INT);
+      if isym >= 0 && !TEP_s32_in_slice(cands[..], cand_n, isym) && cand_n < 64 { // mutant: equivalent (64 matches TEP_ModTable fixed capacity)
+        cands[cand_n] = isym;
+        cand_n += 1;
+      }
+    }
+  }
+  saved_outer_top := ps[0].dom_top;
+  for _att: 0..<2 {
+    if cand_n <= 0 { break; }
+    ps[0].dom_top = saved_outer_top;
+    dom_cand := TEP_clone_dom(ps, dom_pool, did);
+    TEP_havoc_loop_vars_with_cands(ps, syms, dom_pool, dom_cand, mt[..], cands[..], cand_n);
+    trial_body := TEP_clone_dom(ps, dom_pool, dom_cand);
+    TEP_refine_cond(nodes, types, scc_rep, ps, syms, dom_pool, trial_body, cond_id, true, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+
+    saved_ps := ps[0];
+    ps[0].silent_trial = true;
+    ps[0].wrapped_n = 0;
+    TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, trial_body, body_sid, true, node_flags, elided_counts, retained_out, diags, text_buf, sink); // mutant: equivalent (silent_trial suppresses site/retained recording so in_loop is unused)
+    w_n := ps[0].wrapped_n;
+    w_arr := ps[0].wrapped_syms;
+    ps[0] = saved_ps;
+
+    any_hit := false;
+    out_n := 0;
+    for ci: 0..<cand_n {
+      if TEP_s32_in_slice(w_arr[..], w_n, cands[ci]) {
+        any_hit = true;
+      } else {
+        cands[out_n] = cands[ci];
+        out_n += 1;
+      }
+    }
+    cand_n = out_n;
+    if !any_hit {
+      TEP_dom_copy(dom_pool, did, dom_cand);
+      TEP_dom_ensure(dom_pool, did, syms, ps[0].sym_count);
+      ps[0].dom_top = saved_outer_top;
+      return;
+    }
+  }
+  ps[0].dom_top = saved_outer_top;
+  TEP_havoc_loop_vars_with_cands(ps, syms, dom_pool, did, mt[..], empty[0..<0], 0); // mutant: equivalent (cand_n is 0 so slice bounds are unused)
+}
+
+TEP_analyze_stmt :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  ps: [] TEP_ProcState,
+  syms: [] TEP_SymInfo,
+  dom_pool: [] TEP_RelDomain,
+  did: int,
+  sid: int,
+  in_loop: bool,
+  node_flags: [] u8,
+  elided_counts: [] int,
+  retained_out: [] TEP_RetainedSite,
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink
+) #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, sid) || dom_pool[did].unreachable { return; }
+  s := nodes[sid];
+
+  if s.kind == AG_TAG_STMT_BLOCK {
+    TEP_push_scope(ps);
+    defers: [64]int;
+    def_n := 0;
+    cur := s.head;
+    while TEP_valid_nid(nodes, cur) {
+      if nodes[cur].kind == AG_TAG_STMT_DEFER {
+        if def_n < 64 { defers[def_n] = nodes[cur].c; def_n += 1; } // mutant: equivalent (defensive 64-defer per-block buffer cap)
+      } else {
+        TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, did, cur, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+      }
+      cur = nodes[cur].next;
+    }
+    if !dom_pool[did].unreachable {
+      for rev: 0..<def_n {
+        TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, did, defers[def_n - 1 - rev], in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+      }
+    }
+    TEP_pop_scope(ps, syms, dom_pool, did);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_EXPR {
+    _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.a, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_VAR {
+    TEP_analyze_var_stmt(nodes, types, scc_rep, ps, syms, dom_pool, did, sid, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_ASSIGN {
+    TEP_analyze_assign_stmt(nodes, types, scc_rep, ps, syms, dom_pool, did, sid, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_ASSERT {
+    TEP_analyze_assert_stmt(nodes, types, scc_rep, ps, syms, dom_pool, did, sid, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_RETURN {
+    _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.a, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    dom_pool[did].unreachable = true;
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_BREAK {
+    dom_pool[did].unreachable = true;
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_CONTINUE {
+    d := ps[0].loop_depth;
+    if d > 0 && ps[0].loop_is_while[d - 1] && ps[0].cont_top < 64 { // mutant: equivalent (defensive 64-continue buffer cap)
+      cd := TEP_clone_dom(ps, dom_pool, did);
+      ps[0].cont_dids[ps[0].cont_top] = cd;
+      ps[0].cont_top += 1;
+    }
+    dom_pool[did].unreachable = true;
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_DEFER {
+    return;
+  }
+
+  TEP_analyze_stmt_cf_and_loops(nodes, types, scc_rep, ps, syms, dom_pool, did, sid, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+}
+
+TEP_analyze_stmt_cf_and_loops :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  ps: [] TEP_ProcState,
+  syms: [] TEP_SymInfo,
+  dom_pool: [] TEP_RelDomain,
+  did: int,
+  sid: int,
+  in_loop: bool,
+  node_flags: [] u8,
+  elided_counts: [] int,
+  retained_out: [] TEP_RetainedSite,
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink
+) #effects(reads, writes, traps) {
+  s := nodes[sid];
+
+  if s.kind == AG_TAG_STMT_IF {
+    _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.a, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    saved_top := ps[0].dom_top;
+    dt := TEP_clone_dom(ps, dom_pool, did);
+    df := TEP_clone_dom(ps, dom_pool, did);
+    TEP_refine_cond(nodes, types, scc_rep, ps, syms, dom_pool, dt, s.a, true, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_refine_cond(nodes, types, scc_rep, ps, syms, dom_pool, df, s.a, false, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, dt, s.c, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, df, s.d, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_dom_join(dom_pool, did, dt, df);
+    TEP_dom_ensure(dom_pool, did, syms, ps[0].sym_count);
+    ps[0].dom_top = saved_top;
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_SWITCH {
+    sv := TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.a, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    saved_top := ps[0].dom_top;
+    j0 := TEP_alloc_dom(ps, dom_pool);
+    j1 := TEP_alloc_dom(ps, dom_pool);
+    da := TEP_alloc_dom(ps, dom_pool);
+    dom_pool[j0] = TEP_RelDomain.{unreachable = true};
+    int_sw := TEP_valid_nid(nodes, s.a) && TEP_is_int_type(types, nodes[s.a].type);
+    sc := s.head;
+    while TEP_valid_nid(nodes, sc) {
+      arm := nodes[sc];
+      TEP_dom_copy(dom_pool, da, did);
+      if int_sw && sv.has_lin {
+        tv := ifx arm.sum_variant >= 0 then cast(s64)arm.sum_variant else cast,trunc(s64)arm.value;
+        eq := sv.lin;
+        eq.constant = TEP_sub(eq.constant, TEP_from_s64(tv));
+        TEP_dom_add_eq0(dom_pool, da, eq);
+      }
+      TEP_push_scope(ps);
+      if TEP_valid_nid(nodes, arm.a) {
+        TEP_declare_binding(types, ps, syms, dom_pool, da, nodes[arm.a].name, nodes[arm.a].type);
+      }
+      TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, da, arm.b, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+      TEP_pop_scope(ps, syms, dom_pool, da);
+      TEP_dom_join(dom_pool, j1, j0, da);
+      TEP_dom_copy(dom_pool, j0, j1);
+      sc = arm.next;
+    }
+    TEP_dom_copy(dom_pool, did, j0);
+    TEP_dom_ensure(dom_pool, did, syms, ps[0].sym_count);
+    ps[0].dom_top = saved_top;
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_RANGE {
+    lo_b := TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.a, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    hi_b := TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.b, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    mt := [1]TEP_ModTable.[TEP_ModTable.{}];
+    TEP_mod_walk(nodes, types, mt[..], s.c);
+    idx_mut := TEP_mod_find(mt[..], s.name) != 0;
+    lo_stable := !TEP_expr_uses_mutated(nodes, mt[..], s.a);
+    hi_stable := !TEP_expr_uses_mutated(nodes, mt[..], s.b);
+
+    saved_top := ps[0].dom_top;
+    dom_body := TEP_clone_dom(ps, dom_pool, did);
+    empty_c: [1]s32;
+    TEP_havoc_loop_vars_with_cands(ps, syms, dom_pool, dom_body, mt[..], empty_c[0..<0], 0); // mutant: equivalent (cand_n is 0 so slice bounds are unused)
+    TEP_push_scope(ps);
+    TEP_declare_binding(types, ps, syms, dom_pool, dom_body, s.name, s.type);
+    isym := TEP_find_sym(ps, s.name, TEP_BIND_INT);
+    if !idx_mut {
+      if isym >= 0 {
+        one := TEP_from_s64(1);
+        m1 := TEP_from_s64(-1);
+        if lo_stable {
+          TEP_dom_tighten(dom_pool, dom_body, isym, lo_b.lo, TEP_hi_inf());
+          if lo_b.has_lin {
+            switch TEP_lin_add(lo_b.lin, TEP_lin_sym(isym, one), m1) {
+              case some(d) { TEP_dom_add_leq0(dom_pool, dom_body, d); }
+              case none {}
+            }
+          }
+        }
+        if hi_stable {
+          TEP_dom_tighten(dom_pool, dom_body, isym, TEP_lo_inf(), TEP_sub(hi_b.hi, one));
+          if hi_b.has_lin {
+            switch TEP_lin_add(TEP_lin_sym(isym, one), hi_b.lin, m1) {
+              case some(d) {
+                f := d;
+                f.constant = TEP_add(f.constant, one);
+                TEP_dom_add_leq0(dom_pool, dom_body, f);
+              }
+              case none {}
+            }
+          }
+        }
+      }
+    }
+    TEP_push_loop_frame(ps, false);
+    TEP_eval_and_refine_invariants(nodes, types, scc_rep, ps, syms, dom_pool, dom_body, s.contract_head, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_record_for_loop_inv(nodes, ps, sid, s.contract_head, node_flags, retained_out, diags, text_buf, sink);
+    TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, dom_body, s.c, true, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    _ = TEP_pop_loop_frame(ps);
+    TEP_pop_scope(ps, syms, dom_pool, dom_body);
+    ps[0].dom_top = saved_top;
+
+    TEP_havoc_loop_vars_with_cands(ps, syms, dom_pool, did, mt[..], empty_c[0..<0], 0); // mutant: equivalent (cand_n is 0 so slice bounds are unused)
+    TEP_dom_ensure(dom_pool, did, syms, ps[0].sym_count);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_EACH {
+    _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.a, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    mt := [1]TEP_ModTable.[TEP_ModTable.{}];
+    TEP_mod_walk(nodes, types, mt[..], s.c);
+    col_stable := !(TEP_valid_nid(nodes, s.a) && nodes[s.a].kind == AG_TAG_EXPR_IDENT && TEP_mod_find(mt[..], nodes[s.a].name) != 0);
+    idx_stable := s.name2.count == 0 || TEP_mod_find(mt[..], s.name2) == 0;
+
+    saved_top := ps[0].dom_top;
+    dom_body := TEP_clone_dom(ps, dom_pool, did);
+    empty_c: [1]s32;
+    TEP_havoc_loop_vars_with_cands(ps, syms, dom_pool, dom_body, mt[..], empty_c[0..<0], 0); // mutant: equivalent (cand_n is 0 so slice bounds are unused)
+    TEP_push_scope(ps);
+    TEP_declare_binding(types, ps, syms, dom_pool, dom_body, s.name, s.type);
+    if s.name2.count > 0 {
+      TEP_declare_binding(types, ps, syms, dom_pool, dom_body, s.name2, 0);
+      isym := TEP_new_sym(ps, syms, dom_pool, dom_body, TEP_from_s64(-9223372036854775807 - 1), TEP_from_s64(9223372036854775807));
+      if isym >= 0 && ps[0].bind_count < 256 { // mutant: equivalent (defensive 256-binding & 256-symbol capacity cap)
+        ps[0].bindings[ps[0].bind_count] = TEP_Binding.{name = s.name2, kind = TEP_BIND_INT, sym = isym};
+        ps[0].bind_count += 1;
+        if idx_stable {
+          TEP_dom_tighten(dom_pool, dom_body, isym, TEP_zero(), TEP_hi_inf());
+          if col_stable {
+            si := TEP_slice_len_info(nodes, types, ps, dom_pool, dom_body, s.a);
+            one := TEP_from_s64(1);
+            TEP_dom_tighten(dom_pool, dom_body, isym, TEP_lo_inf(), TEP_sub(si.hi, one));
+            if si.has_lin {
+              switch TEP_lin_add(TEP_lin_sym(isym, one), si.lin, TEP_from_s64(-1)) {
+                case some(d) {
+                  f := d;
+                  f.constant = TEP_add(f.constant, one);
+                  TEP_dom_add_leq0(dom_pool, dom_body, f);
+                }
+                case none {}
+              }
+            }
+          }
+        }
+      }
+    }
+    TEP_push_loop_frame(ps, false);
+    TEP_eval_and_refine_invariants(nodes, types, scc_rep, ps, syms, dom_pool, dom_body, s.contract_head, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_record_for_loop_inv(nodes, ps, sid, s.contract_head, node_flags, retained_out, diags, text_buf, sink);
+    TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, dom_body, s.c, true, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    _ = TEP_pop_loop_frame(ps);
+    TEP_pop_scope(ps, syms, dom_pool, dom_body);
+    ps[0].dom_top = saved_top;
+
+    TEP_havoc_loop_vars_with_cands(ps, syms, dom_pool, did, mt[..], empty_c[0..<0], 0); // mutant: equivalent (cand_n is 0 so slice bounds are unused)
+    TEP_dom_ensure(dom_pool, did, syms, ps[0].sym_count);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_WHILE {
+    TEP_analyze_while_stmt(nodes, types, scc_rep, ps, syms, dom_pool, did, sid, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_TRANSACTION {
+    TEP_record_retained(nodes, ps, s.loc, "#transaction undo-log runtime trap", "non-transactional path", in_loop, retained_out, diags, text_buf, sink);
+    TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, did, s.c, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_LEASE {
+    _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.a, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_push_scope(ps);
+    TEP_declare_binding(types, ps, syms, dom_pool, did, s.name, s.type);
+    TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, did, s.c, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_pop_scope(ps, syms, dom_pool, did);
+    _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.b, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    return;
+  }
+
+  if s.kind == AG_TAG_STMT_PARALLEL_FOR {
+    _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.a, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.b, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, did, s.d, true, in_loop, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_record_retained(nodes, ps, s.loc, "parallel_for range/slice trap", "parallel_for admission", in_loop, retained_out, diags, text_buf, sink);
+    TEP_push_scope(ps);
+    vs := s.head;
+    while TEP_valid_nid(nodes, vs) {
+      TEP_declare_binding(types, ps, syms, dom_pool, did, nodes[vs].name, nodes[vs].type);
+      vs = nodes[vs].next;
+    }
+    TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, did, s.c, true, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    TEP_pop_scope(ps, syms, dom_pool, did);
+  }
+}
+
+TEP_analyze_while_stmt :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  ps: [] TEP_ProcState,
+  syms: [] TEP_SymInfo,
+  dom_pool: [] TEP_RelDomain,
+  did: int,
+  sid: int,
+  node_flags: [] u8,
+  elided_counts: [] int,
+  retained_out: [] TEP_RetainedSite,
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink
+) #effects(reads, writes, traps) {
+  s := nodes[sid];
+  pflags := nodes[ps[0].pid].flags;
+  pname := nodes[ps[0].pid].name;
+  if !ps[0].silent_trial && AG_has_flag(pflags, AG_F_TOTAL_DECL) && !TEP_valid_nid(nodes, s.decreases_head) {
+    TEP_emit_msg5(diags, text_buf, sink, s.loc, "E0922", "while loop inside #total procedure '", pname, "' requires a #decreases(...) termination measure", "", "");
+    ps[0].ok = false;
+  }
+
+  saved_outer_top := ps[0].dom_top;
+  dom_inv := TEP_clone_dom(ps, dom_pool, did);
+  TEP_havoc_while_vars(nodes, types, scc_rep, ps, syms, dom_pool, dom_inv, s.a, s.c, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+  TEP_eval_and_refine_invariants(nodes, types, scc_rep, ps, syms, dom_pool, dom_inv, s.contract_head, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+  _ = TEP_eval_expr(nodes, types, scc_rep, ps, syms, dom_pool, dom_inv, s.a, true, true, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+
+  dom_body := TEP_clone_dom(ps, dom_pool, dom_inv);
+  TEP_refine_cond(nodes, types, scc_rep, ps, syms, dom_pool, dom_body, s.a, true, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+
+  dec_cnt := AG_list_count(nodes, s.decreases_head, 16); // mutant: equivalent (defensive 16-component lexicographic #decreases cap)
+  m_entry: [16]TEP_BoundVal;
+  has_m_entry: bool;
+  m_entry_nonneg: bool;
+  m_entry_static_neg: bool;
+
+  if !ps[0].silent_trial {
+    if TEP_valid_nid(nodes, s.decreases_head) {
+      if !dom_pool[dom_body].unreachable {
+        has_m_entry = true;
+        orig_n := ps[0].sym_count;
+        snap_sym: [256]s32;
+        TEP_snapshot_entry_syms(ps, syms, dom_pool, dom_body, orig_n, snap_sym[..]);
+        de := TEP_eval_decreases_list(nodes, types, scc_rep, ps, syms, dom_pool, dom_body, s.decreases_head, dec_cnt, true, m_entry[..], node_flags, elided_counts, retained_out, diags, text_buf, sink);
+        m_entry_nonneg = de.all_nonneg;
+        m_entry_static_neg = de.static_neg;
+        for k: 0..<dec_cnt { m_entry[k] = TEP_rewrite_snap_bv(m_entry[k], orig_n, snap_sym[..]); }
+        if m_entry_static_neg {
+          TEP_emit_diag(diags, sink, TEP_pick_loc(s.decreases_loc, s.loc), "E0921", "#decreases termination measure on 'while' loop is negative");
+          ps[0].ok = false;
+        }
+      }
+    }
+  }
+
+  TEP_push_loop_frame(ps, !ps[0].silent_trial);
+  TEP_analyze_stmt(nodes, types, scc_rep, ps, syms, dom_pool, dom_body, s.c, true, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+  cont_base := TEP_pop_loop_frame(ps);
+  cont_end := ps[0].cont_top;
+  ps[0].cont_top = cont_base;
+
+  if !ps[0].silent_trial && TEP_valid_nid(nodes, s.contract_head) {
+    inv_pres_ok := TEP_check_inv_holds(nodes, types, scc_rep, ps, syms, dom_pool, did, s.contract_head, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    for ci: cont_base..<cont_end {
+      if !TEP_check_inv_holds(nodes, types, scc_rep, ps, syms, dom_pool, ps[0].cont_dids[ci], s.contract_head, node_flags, elided_counts, retained_out, diags, text_buf, sink) {
+        inv_pres_ok = false;
+      }
+    }
+    if !TEP_check_inv_holds(nodes, types, scc_rep, ps, syms, dom_pool, dom_body, s.contract_head, node_flags, elided_counts, retained_out, diags, text_buf, sink) {
+      inv_pres_ok = false;
+    }
+    if inv_pres_ok || AG_has_flag(pflags, AG_F_PROVE_DECL) {
+      TEP_set_node_flag(ps, sid, TEP_F_PROVED_LOOP_INV, node_flags);
+    } else {
+      TEP_record_retained(nodes, ps, nodes[s.contract_head].loc, "loop #invariant trap", "inductive loop #invariant", true, retained_out, diags, text_buf, sink);
+    }
+  }
+
+  if !ps[0].silent_trial && has_m_entry && !m_entry_static_neg {
+    back_dids: [65]int;
+    bn := 0;
+    for ci: cont_base..<cont_end {
+      if bn < 64 { back_dids[bn] = ps[0].cont_dids[ci]; bn += 1; } // mutant: equivalent (cont_top <= 64 so cont_end - cont_base <= 64)
+    }
+    if !dom_pool[dom_body].unreachable { back_dids[bn] = dom_body; bn += 1; }
+
+    all_back_proved := m_entry_nonneg;
+    any_back_ge := false;
+    bd_cont := TEP_alloc_dom(ps, dom_pool);
+    for bi: 0..<bn {
+      bd := back_dids[bi];
+      if dom_pool[bd].unreachable { continue; }
+      TEP_dom_copy(dom_pool, bd_cont, bd);
+      TEP_refine_cond(nodes, types, scc_rep, ps, syms, dom_pool, bd_cont, s.a, true, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+      if !dom_pool[bd_cont].unreachable {
+        m_cont: [16]TEP_BoundVal;
+        dc_ev := TEP_eval_decreases_list(nodes, types, scc_rep, ps, syms, dom_pool, bd_cont, s.decreases_head, dec_cnt, true, m_cont[..], node_flags, elided_counts, retained_out, diags, text_buf, sink);
+        lex := TEP_check_lex_decrease(dom_pool, bd_cont, m_entry[0..<dec_cnt], m_cont[0..<dec_cnt]);
+        if lex == TEP_LEX_GE || dc_ev.static_neg { any_back_ge = true; }
+        if !(dc_ev.all_nonneg && lex == TEP_LEX_LT) { all_back_proved = false; }
+      }
+    }
+    dloc := TEP_pick_loc(s.decreases_loc, s.loc);
+    if any_back_ge {
+      TEP_emit_diag(diags, sink, dloc, "E0921", "#decreases termination measure on 'while' loop does not strictly decrease");
+      ps[0].ok = false;
+    } else if all_back_proved {
+      TEP_set_node_flag(ps, sid, TEP_F_PROVED_WHILE_DEC, node_flags);
+    } else if ps[0].enforce_no_traps {
+      dir := ifx AG_has_flag(pflags, AG_F_TOTAL_DECL) then "#total" else "#no_traps";
+      TEP_emit_msg5(diags, text_buf, sink, dloc, "E0921", "unproved #decreases non-negativity or strict decrease in ", dir, " procedure '", pname, "'");
+      ps[0].ok = false;
+    }
+  }
+
+  TEP_dom_copy(dom_pool, did, dom_inv);
+  TEP_refine_cond(nodes, types, scc_rep, ps, syms, dom_pool, did, s.a, false, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+  TEP_dom_ensure(dom_pool, did, syms, ps[0].sym_count);
+  ps[0].dom_top = saved_outer_top;
+}
+
+#test "TEP trap-stmt: block/defer, dispatch, if/switch, and host stmts" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  ts[15] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 8};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 8, length = 10};
+
+  ns: [96]AG_Node;
+  scc_r: [96]int;
+  syms: [64]TEP_SymInfo;
+  pool: [16]TEP_RelDomain;
+  nflags: [96]u8;
+  ecnts: [4]int;
+  rets: [32]TEP_RetainedSite;
+  diags: [32]AG_Diag;
+  tbuf: [8192]u8;
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "p", flags = AG_F_NO_TRAPS};
+  ps := [1]TEP_ProcState.[TEP_ProcState.{pid = 1, proc_idx = 0, enforce_no_traps = true, ok = true}];
+  d0 := TEP_alloc_dom(ps[..], pool[..]);
+  TEP_dom_init(pool[..], d0, syms[..], 0);
+  TEP_push_scope(ps[..]);
+
+  // Invalid sid=-1 and unreachable d:
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, -1, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 7};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 2, b = 2}; // 3 + 3 elided!
+  ns[5] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 4};
+  pool[d0].unreachable = true;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 5, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert nflags[4] == 0;
+  pool[d0].unreachable = false;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 5, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[4] & TEP_F_ELIDED_EXPR) != 0;
+
+  // VAR, ASSIGN, ASSERT, standalone DEFER:
+  ns[6] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "x", type = 8, a = 2}; // x := 3
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "x"};
+  ns[8] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 7, a = 3}; // x = 7
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_EQEQ, type = 2, a = 7, b = 3}; // x == 7
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 9};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 7, a = 2}; // x = 3
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 11};
+  for sid: [4]int.[6, 8, 10, 12] {
+    TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, sid, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  }
+  sx := TEP_find_sym(ps[..], "x", TEP_BIND_INT);
+  #assert (nflags[10] & TEP_F_PROVED_ASSERT) != 0 && TEP_eq(pool[d0].lo[cast(int)sx], TEP_from_s64(7));
+
+  // BLOCK: scope pop removes inner var, LIFO defers (defer1: x=3, defer2: x=7 -> LIFO runs 7 then 3 -> x==3!), unreachable skips defers:
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 11, next = 14}; // defer x = 3 (runs 2nd!)
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 8, next = 15};  // defer x = 7 (runs 1st!)
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "inner", type = 8, a = 2};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 13};
+  sc_d := ps[0].scope_depth;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 16, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].scope_depth == sc_d && TEP_find_sym(ps[..], "inner", TEP_BIND_INT) < 0 && TEP_eq(pool[d0].hi[cast(int)sx], TEP_from_s64(3));
+  // Unreachable block via RETURN (evaluates s.a!) skips defer:
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 2, b = 3}; // 3 + 7 elided!
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 17};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 8, next = 18}; // defer x = 7; return 3+7;
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 19};
+  d_ret := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d_ret, 20, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert pool[d_ret].unreachable && (nflags[17] & TEP_F_ELIDED_EXPR) != 0 && TEP_eq(pool[d_ret].hi[cast(int)sx], TEP_from_s64(3));
+
+  // BREAK & CONTINUE (d==0, d==1 non-while, d==1 while):
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_BREAK};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_CONTINUE};
+  d_b := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d_b, 21, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert pool[d_b].unreachable;
+  d_c0 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d_c0, 22, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert pool[d_c0].unreachable && ps[0].cont_top == 0;
+  TEP_push_loop_frame(ps[..], false);
+  d_c1 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d_c1, 22, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].cont_top == 0;
+  _ = TEP_pop_loop_frame(ps[..]);
+  TEP_push_loop_frame(ps[..], true);
+  d_c2 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d_c2, 22, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].cont_top == 1 && pool[d_c2].unreachable;
+  ps[0].cont_top = TEP_pop_loop_frame(ps[..]);
+
+  // IF: cond eval + dt/df refinement (if x == 3 { x = 7 } else { x = 100+100 } when x in [-5,10], wait: if x == 7 { _ = arr[x] } else { x = 7 } -> x == 7!):
+  TEP_dom_havoc_sym(pool[..], d0, sx, syms[cast(int)sx]);
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, name = "arr"};
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 24, b = 7}; // arr[x] elided ONLY if dt refined x == 7!
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 25};
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 2, b = 2}; // 3+3 in cond!
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_EQEQ, type = 2, a = 7, b = 27}; // x == 3+3 (6)
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_IF, a = 28, c = 26, d = 8}; // then: arr[x] (x==6), else: x = 7 -> join [6,7]!
+  top_if := ps[0].dom_top;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 29, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].dom_top == top_if && (nflags[27] & TEP_F_ELIDED_EXPR) != 0 && (nflags[25] & TEP_F_ELIDED_EXPR) != 0;
+  #assert TEP_eq(pool[d0].lo[cast(int)sx], TEP_from_s64(6)) && TEP_eq(pool[d0].hi[cast(int)sx], TEP_from_s64(7));
+  // Also test df refinement: if x != 6 { x = 6 } else { _ = arr[x] }:
+  TEP_dom_havoc_sym(pool[..], d0, sx, syms[cast(int)sx]);
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 24, b = 7};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 30};
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_NOTEQ, type = 2, a = 7, b = 2}; // x != 3
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_IF, a = 32, c = 11, d = 31}; // then: x = 3, else (x == 3!): arr[x] -> join [3,3]!
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 33, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[30] & TEP_F_ELIDED_EXPR) != 0 && TEP_eq(pool[d0].lo[cast(int)sx], TEP_from_s64(3));
+
+  // SWITCH: int switch (sum_variant=-1 value=3, sum_variant=7 + case binding scope), non-int switch, invalid s.a=-1:
+  TEP_dom_havoc_sym(pool[..], d0, sx, syms[cast(int)sx]);
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 24, b = 7}; // arr[x]
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "cb", type = 8};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "cb"};
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 43, next = 41};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 44};
+  ns[46] = AG_Node.{kind = AG_TAG_SWITCH_CASE, sum_variant = -1, value = 3, b = 41, next = 47};
+  ns[47] = AG_Node.{kind = AG_TAG_SWITCH_CASE, sum_variant = 7, a = 42, b = 45};
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 7, head = 46};
+  top_sw := ps[0].dom_top;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 48, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].dom_top == top_sw && (nflags[40] & TEP_F_ELIDED_EXPR) != 0 && TEP_find_sym(ps[..], "cb", TEP_BIND_INT) < 0;
+  #assert TEP_eq(pool[d0].lo[cast(int)sx], TEP_from_s64(3)) && TEP_eq(pool[d0].hi[cast(int)sx], TEP_from_s64(7));
+  // Non-int switch & invalid s.a=-1 switch:
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 15, name = "opt_sw"};
+  ns[50] = AG_Node.{kind = AG_TAG_SWITCH_CASE, sum_variant = 0, b = 11};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 49, head = 50};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = -1, head = 50};
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 51, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 52, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+
+  // TRANSACTION, LEASE (scope + a/b eval + body), PARALLEL_FOR (a/b/d eval + scope + body in_loop=true):
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 2, b = 2}; // acquire
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 2, b = 2}; // release
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "lv"};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 62, next = 8}; // uses lv, sets x = 7
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 63};
+  ns[65] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "lv", type = 8, a = 60, b = 61, c = 64};
+  ns[66] = AG_Node.{kind = AG_TAG_STMT_TRANSACTION, c = 11}; // sets x = 3
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 65, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[60] & TEP_F_ELIDED_EXPR) != 0 && (nflags[61] & TEP_F_ELIDED_EXPR) != 0 && TEP_find_sym(ps[..], "lv", TEP_BIND_INT) < 0 && TEP_eq(pool[d0].lo[cast(int)sx], TEP_from_s64(7));
+  rc_t := sk[0].retained_count;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 66, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert sk[0].retained_count == rc_t + 1 && TEP_eq(pool[d0].hi[cast(int)sx], TEP_from_s64(3));
+  ns[67] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 2, b = 2};
+  ns[68] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 2, b = 2};
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 2, b = 2};
+  ns[70] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 100};
+  ns[71] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 70, b = 70}; // 100+100 inside parallel_for -> in_loop=true!
+  ns[72] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 71};
+  ns[73] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "pv", type = 8};
+  ns[74] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 67, b = 68, d = 69, head = 73, c = 72};
+  rc_p := sk[0].retained_count;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 74, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[67] & TEP_F_ELIDED_EXPR) != 0 && (nflags[68] & TEP_F_ELIDED_EXPR) != 0 && (nflags[69] & TEP_F_ELIDED_EXPR) != 0;
+  #assert TEP_find_sym(ps[..], "pv", TEP_BIND_INT) < 0 && rets[rc_p + 1].in_hot_context;
+}
+
+#test "TEP trap-stmt: havoc_while_vars, RANGE, EACH, and WHILE loops" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  ts[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 8};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 8, length = 10};
+
+  ns: [96]AG_Node;
+  scc_r: [96]int;
+  syms: [64]TEP_SymInfo;
+  pool: [20]TEP_RelDomain;
+  nflags: [96]u8;
+  ecnts: [4]int;
+  rets: [64]TEP_RetainedSite;
+  diags: [64]AG_Diag;
+  tbuf: [16384]u8;
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "lp", flags = AG_F_NO_TRAPS};
+  ps := [1]TEP_ProcState.[TEP_ProcState.{pid = 1, proc_idx = 0, enforce_no_traps = true, ok = true}];
+  d0 := TEP_alloc_dom(ps[..], pool[..]);
+  TEP_dom_init(pool[..], d0, syms[..], 0);
+  // Declare a FIRST (isym == 0!), then b, w, vw:
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "a", 8);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "b", 8);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "w", 8);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "vw", 16);
+  sa := TEP_find_sym(ps[..], "a", TEP_BIND_INT);
+  sb := TEP_find_sym(ps[..], "b", TEP_BIND_INT);
+  sw := TEP_find_sym(ps[..], "w", TEP_BIND_INT);
+  #assert sa == 0;
+  TEP_dom_tighten(pool[..], d0, sa, TEP_from_s64(2), TEP_from_s64(4));
+  TEP_dom_tighten(pool[..], d0, sb, TEP_from_s64(3), TEP_from_s64(6));
+  TEP_dom_tighten(pool[..], d0, sw, TEP_zero(), TEP_from_s64(5));
+
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 100};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, name = "arr"};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "a"};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "b"};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "w"};
+
+  // 1) havoc_while_vars: wrapping + silent_trial=true -> full havoc! wrapping + silent_trial=false -> 2-attempt trial (w -= 100 wraps, a += 1 preserved [2,127]!) + 0-cand break:
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 7, b = 4}; // a < 5
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 7, a = 3, next = 12}; // a += 1 (NON_DEC, isym == 0!)
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 9, a = 5}; // w -= 100 (NON_INC, wraps!)
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 11};
+  ps[0].opts.wrapping = true;
+  ps[0].silent_trial = true;
+  d_st := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d_st, 10, 13, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_eq(pool[d_st].lo[0], TEP_from_s64(-128));
+  ps[0].silent_trial = false;
+  ps[0].dom_top = 1;
+  dw := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw, 10, 13, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].dom_top == 2 && TEP_eq(pool[dw].lo[0], TEP_from_s64(2)) && TEP_eq(pool[dw].hi[cast(int)sw], TEP_from_s64(127));
+  // 2 wrapping candidates (both wrap under a < 100 on att 0 -> cand_n becomes 0 on att 1 -> breaks & full havocs!):
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 7, a = 5, next = 12}; // a += 100, w -= 100
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 7, b = 5}; // a < 100
+  ps[0].dom_top = 1;
+  dw2 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw2, 16, 15, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].dom_top == 2 && TEP_eq(pool[dw2].lo[0], TEP_from_s64(-128));
+  ps[0].opts.wrapping = false;
+
+  // 2) RANGE: lo/hi eval, 0-trip join (for k: 5..<a where a in [2,4] -> dom_zero has a >= 5 -> unreachable, wait: for k: a..<b with body b = 5 -> join keeps a <= 4!), lo_stable=false, hi_stable=false:
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "k"};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 6, b = 20}; // arr[k]
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 21};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "k", type = 8, a = 7, b = 8, c = 22};
+  ps[0].dom_top = 1;
+  dr1 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dr1, 23, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].dom_top == 2 && (nflags[21] & TEP_F_ELIDED_EXPR) != 0;
+  // Mutated lo (a += 1) and mutated hi (b += 1) -> arr[k] NOT elided:
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 7, a = 3, next = 26}; // a += 1
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 6, b = 20};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 25};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 24};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "k", type = 8, a = 7, b = 8, c = 27};
+  ps[0].dom_top = 1;
+  dr2 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dr2, 28, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[25] & TEP_F_ELIDED_EXPR) == 0 && TEP_eq(pool[dr2].hi[0], TEP_from_s64(127));
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 8, a = 3, next = 31}; // b += 1
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 6, b = 20};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 30};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 29};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "k", type = 8, a = 7, b = 8, c = 32};
+  ps[0].dom_top = 1;
+  dr3 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dr3, 33, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[30] & TEP_F_ELIDED_EXPR) == 0;
+
+  // 3) EACH: fixed array (si.hi < inf!), view (si.has_lin!), no name2, mutated idx, mutated col:
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 16, name = "vw"};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "idx"};
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 6, b = 36}; // arr[idx]
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 37};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "idx", type = 8, a = 6, c = 38}; // over arr (len 10)!
+  ps[0].dom_top = 1;
+  de1 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], de1, 39, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].dom_top == 2 && (nflags[37] & TEP_F_ELIDED_EXPR) != 0;
+  // Over vw (linear bound), and with mutated vw (col_stable == false -> NOT elided!), and mutated idx (idx_stable == false -> NOT elided!), and empty name2:
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 35, b = 36}; // vw[idx]
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "idx", type = 8, a = 35, c = 41};
+  ps[0].dom_top = 1;
+  de2 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], de2, 42, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[40] & TEP_F_ELIDED_EXPR) != 0;
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 35, a = 35, next = 45}; // vw = vw (col_stable == false!)
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 35, b = 36};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 44};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 43};
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "idx", type = 8, a = 35, c = 46};
+  ps[0].dom_top = 1;
+  de3 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], de3, 47, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[44] & TEP_F_ELIDED_EXPR) == 0;
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 36, a = 5, next = 50}; // idx = 100 (idx_stable == false!)
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 6, b = 36};
+  ns[50] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 49};
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 48};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "idx", type = 8, a = 6, c = 51};
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", type = 8, a = 6, c = 24}; // empty name2 + mutates a!
+  ps[0].dom_top = 1;
+  de4 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], de4, 52, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], de4, 53, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[49] & TEP_F_ELIDED_EXPR) == 0 && TEP_eq(pool[de4].hi[0], TEP_from_s64(127));
+}
+
+#test "TEP trap-stmt: WHILE invariants, continue back-edges, and #decreases diagnostics" {
+  ts: [16]AG_Type;
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+
+  ns: [80]AG_Node;
+  scc_r: [80]int;
+  syms: [32]TEP_SymInfo;
+  pool: [16]TEP_RelDomain;
+  nflags: [80]u8;
+  ecnts: [4]int;
+  rets: [32]TEP_RetainedSite;
+  diags: [32]AG_Diag;
+  tbuf: [8192]u8;
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "wp", flags = AG_F_TOTAL_DECL};
+  ps := [1]TEP_ProcState.[TEP_ProcState.{pid = 1, proc_idx = 0, enforce_no_traps = true, ok = true}];
+  d0 := TEP_alloc_dom(ps[..], pool[..]);
+  TEP_dom_init(pool[..], d0, syms[..], 0);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "w", 8);
+  sw := TEP_find_sym(ps[..], "w", TEP_BIND_INT);
+  TEP_dom_tighten(pool[..], d0, sw, TEP_zero(), TEP_from_s64(5));
+
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 2};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "w"};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GT, type = 2, a = 6, b = 2}; // w > 0
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GE, type = 2, a = 6, b = 2}; // w >= 0
+  ns[9] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 8};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+
+  // 1) #total missing #decreases -> E0922 (also unreachable body with #decreases):
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 5, c = 10, loc = AG_Loc.{line = 11}};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 5, c = 10, decreases_head = 6}; // unreachable body!
+  dw0 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw0, 11, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw0, 12, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !ps[0].ok && sk[0].diags_count == 1 && diags[0].code == "E0922" && (nflags[12] & TEP_F_PROVED_WHILE_DEC) == 0;
+  ps[0].ok = true;
+
+  // 2) Proved #invariant(w >= 0) + #decreases(w) with continue back-edge + post-while w == 0:
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 6, b = 4}; // w < 2
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 6, a = 3, next = 15}; // w -= 1; continue;
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_CONTINUE};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 14};
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 6, a = 3}; // w -= 1
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_IF, a = 13, c = 16, d = 17};
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 7, c = 18, contract_head = 9, decreases_head = 6};
+  ps[0].dom_top = 1;
+  dw1 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw1, 19, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].dom_top == 2 && ps[0].ok && (nflags[19] & TEP_F_PROVED_LOOP_INV) != 0 && (nflags[19] & TEP_F_PROVED_WHILE_DEC) != 0 && TEP_is_zero(pool[dw1].hi[cast(int)sw]);
+
+  // 3) Invariant failures: entry fail (w >= 2), continue fail (w = -1; continue), body-end fail (w = -1), vs #prove:
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GE, type = 2, a = 6, b = 4}; // w >= 2 (fails at entry [0,5]!)
+  ns[21] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 20};
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 5, c = 10, contract_head = 21, decreases_head = 6};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_MINUS, type = 8, a = 3}; // -1
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 6, a = 23, next = 15}; // w = -1; continue; (continue fail!)
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 24};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_IF, a = 13, c = 25, d = 17};
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 7, c = 26, contract_head = 9, decreases_head = 6};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 6, a = 23}; // w = -1 (body-end fail!)
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 7, c = 28, contract_head = 9, decreases_head = 6};
+  rc0 := sk[0].retained_count;
+  for wid: [3]int.[22, 27, 29] {
+    ps[0].sym_count = 1;
+    ps[0].dom_top = 1;
+    dwi := TEP_clone_dom(ps[..], pool[..], d0);
+    TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dwi, wid, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+    #assert (nflags[wid] & TEP_F_PROVED_LOOP_INV) == 0;
+  }
+  #assert sk[0].retained_count == rc0 + 3 && rets[rc0].in_hot_context;
+  ns[1].flags = AG_F_PROVE_DECL;
+  ps[0].sym_count = 1;
+  ps[0].dom_top = 1;
+  dwp := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dwp, 22, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[22] & TEP_F_PROVED_LOOP_INV) != 0;
+
+  // 4) #decreases diagnostics: static-neg (-1), LEX_GE (empty body), #total vs #no_traps unproved (w - 2), enforce_no_traps = false:
+  ns[1].flags = AG_F_TOTAL_DECL;
+  dc0 := sk[0].diags_count;
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 7, c = 10, decreases_head = 23}; // static-neg -1
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 7, c = 10, decreases_head = 6}; // empty body -> LEX_GE!
+  ns[32] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_MINUS, type = 8, a = 6, b = 4}; // w - 2 (lo == -1 -> unproved!)
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 7, c = 17, decreases_head = 32}; // #total unproved
+  for wid: [3]int.[30, 31, 33] {
+    ps[0].ok = true;
+    ps[0].sym_count = 1;
+    ps[0].dom_top = 1;
+    dwd := TEP_clone_dom(ps[..], pool[..], d0);
+    TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dwd, wid, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+    #assert !ps[0].ok;
+  }
+  #assert sk[0].diags_count == dc0 + 3 && diags[dc0 + 2].message == "unproved #decreases non-negativity or strict decrease in #total procedure 'wp'";
+  // #no_traps dir message + enforce_no_traps = false silent skip:
+  ns[1].flags = AG_F_NO_TRAPS;
+  ps[0].ok = true;
+  ps[0].sym_count = 1;
+  ps[0].dom_top = 1;
+  dwd_nt := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dwd_nt, 33, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !ps[0].ok && diags[dc0 + 3].message == "unproved #decreases non-negativity or strict decrease in #no_traps procedure 'wp'";
+  ps[0].enforce_no_traps = false;
+  ps[0].ok = true;
+  ps[0].sym_count = 1;
+  ps[0].dom_top = 1;
+  dwd_off := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dwd_off, 33, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].ok && sk[0].diags_count == dc0 + 4;
+}
+
+#test "TEP trap-stmt zero-mutant completion" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  ts[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 8};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 8, length = 10};
+
+  ns: [120]AG_Node;
+  scc_r: [120]int;
+  syms: [96]TEP_SymInfo;
+  pool: [24]TEP_RelDomain;
+  nflags: [120]u8;
+  ecnts: [4]int;
+  rets: [64]TEP_RetainedSite;
+  diags: [64]AG_Diag;
+  tbuf: [16384]u8;
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "zp", flags = AG_F_NO_TRAPS};
+  ps := [1]TEP_ProcState.[TEP_ProcState.{pid = 1, proc_idx = 0, enforce_no_traps = true, ok = true}];
+  d0 := TEP_alloc_dom(ps[..], pool[..]);
+  TEP_dom_init(pool[..], d0, syms[..], 0);
+
+  // 0) RANGE with ps[0].sym_count == 0 -> isym == 0! And RANGE with non-int s.type = 2 (isym == -1):
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 100};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, name = "arr"};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "r0"};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 6, b = 7}; // arr[r0] where r0 is sym 0!
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 8};
+  ns[10] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "r0", type = 8, a = 2, b = 4, c = 9};
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "rb", type = 2, a = 2, b = 4, c = 9}; // non-int s.type!
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 10, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[8] & TEP_F_ELIDED_EXPR) != 0 && cast(int)pool[d0].sym_count == ps[0].sym_count;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 11, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+
+  // Declare c1, c2, c3, arb_z, vw for havoc_while_vars (1-cand, ARB skip, 3-cand 2-attempt cascade, inner continue + var tmp dom_ensure):
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "c1", 8);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "c2", 8);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "c3", 8);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "az", 8);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "vw", 16);
+  sc1 := TEP_find_sym(ps[..], "c1", TEP_BIND_INT);
+  sc2 := TEP_find_sym(ps[..], "c2", TEP_BIND_INT);
+  sc3 := TEP_find_sym(ps[..], "c3", TEP_BIND_INT);
+  saz := TEP_find_sym(ps[..], "az", TEP_BIND_INT);
+  TEP_dom_tighten(pool[..], d0, sc1, TEP_from_s64(2), TEP_from_s64(4));
+  TEP_dom_tighten(pool[..], d0, sc2, TEP_from_s64(50), TEP_from_s64(60));
+  TEP_dom_tighten(pool[..], d0, sc3, TEP_from_s64(1), TEP_from_s64(2));
+  TEP_dom_tighten(pool[..], d0, saz, TEP_from_s64(3), TEP_from_s64(3));
+  saved_sc := ps[0].sym_count;
+
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "c1"};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "c2"};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "c3"};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "az"};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 14, b = 4}; // c3 < 5
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "htmp", type = 8, a = 2, next = 18}; // allocates sym inside silent_trial!
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_CONTINUE, next = 19}; // continue inside outer while must NOT pollute cont_top!
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 14, a = 3}; // c3 += 1 (1 single cand at i==0!)
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 17};
+  ps[0].opts.wrapping = true;
+  ps[0].wrapped_n = 1;
+  ps[0].wrapped_syms[0] = sc3; // stale wrapped_syms must be cleared!
+  TEP_push_loop_frame(ps[..], true);
+  dh1 := TEP_clone_dom(ps[..], pool[..], d0);
+  pool[dh1].sym_count = cast(s32)(saved_sc - 1);
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dh1, 16, 20, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].cont_top == 0 && cast(int)pool[dh1].sym_count == saved_sc && TEP_eq(pool[dh1].lo[cast(int)sc3], TEP_from_s64(1));
+  _ = TEP_pop_loop_frame(ps[..]);
+
+  // ARB + 3-cand cascade: az = c1 (ARB), if c1 < 0 { c2 += 100; } c1 += 100; c3 += 1; under c3 < 5:
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 12, b = 2}; // c1 < 0
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 13, a = 5}; // c2 += 100
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_IF, a = 21, c = 22, next = 24};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 12, a = 5, next = 25}; // c1 += 100
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 14, a = 3, next = 26}; // c3 += 1
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 15, a = 12}; // az = c1 (ARB!)
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 23};
+  ps[0].sym_count = saved_sc;
+  ps[0].dom_top = 1;
+  dh3 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dh3, 16, 27, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_eq(pool[dh3].lo[cast(int)sc3], TEP_from_s64(-128)) && TEP_eq(pool[dh3].lo[cast(int)saz], TEP_from_s64(-128));
+  ps[0].opts.wrapping = false;
+
+  // IF, SWITCH (sum_variant==0 & cond eval), LEASE, PARALLEL_FOR: inner var dom_ensure & outer var shadow preservation:
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "az", type = 8, a = 2}; // shadows outer az inside block!
+  ns[118] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 28};
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_IF, a = 16, c = 118, d = 118};
+  ps[0].sym_count = saved_sc;
+  ps[0].dom_top = 1;
+  dif := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dif, 29, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert cast(int)pool[dif].sym_count == ps[0].sym_count && TEP_find_sym(ps[..], "az", TEP_BIND_INT) == saz;
+
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 3, b = 3}; // 1+1 elided in switch scrutinee!
+  ns[31] = AG_Node.{kind = AG_TAG_SWITCH_CASE, sum_variant = 0, value = 9, b = 28}; // sum_variant == 0 -> tv == 0 (not 9)!
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 30, head = 31};
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dif, 32, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[30] & TEP_F_ELIDED_EXPR) != 0 && pool[dif].unreachable && cast(int)pool[dif].sym_count == ps[0].sym_count;
+
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "az", type = 8, a = 2, b = 2, c = 9}; // shadows az!
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "az", type = 8};
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 2, b = 3, d = 6, head = 34, c = 9}; // shadows az!
+  ps[0].sym_count = saved_sc;
+  ps[0].dom_top = 1;
+  dlp := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dlp, 33, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dlp, 35, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_find_sym(ps[..], "az", TEP_BIND_INT) == saz;
+
+  // RANGE: lo/hi elided exprs, non-lin bounds ((c1&3)..<4), lin bounds (c1..<vw.count), inner continue inside while, outer shadow:
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_AMP, type = 8, a = 12, b = 3}; // c1 & 1 in [0,1] (non-lin!)
+  ns[37] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PIPE, type = 8, a = 36, b = 4}; // (c1&1) | 5 in [0,7] (non-lin!)
+  ns[38] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "az"}; // loop var named "az" shadows outer az!
+  ns[39] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 6, b = 38}; // arr[az] elided via non-lin [0,6]!
+  ns[40] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 39, next = 18}; // arr[az]; continue;
+  ns[41] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 2, b = 2}; // 0+0 elided!
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 3, b = 3}; // 1+1 elided!
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "az", type = 8, a = 36, b = 37, c = 41};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "az", type = 8, a = 42, b = 43, c = 28};
+  TEP_push_loop_frame(ps[..], true);
+  ps[0].sym_count = saved_sc;
+  ps[0].dom_top = 1;
+  drn := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], drn, 44, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], drn, 45, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].cont_top == 0 && ps[0].loop_depth == 1 && (nflags[39] & TEP_F_ELIDED_EXPR) != 0 && (nflags[42] & TEP_F_ELIDED_EXPR) != 0 && (nflags[43] & TEP_F_ELIDED_EXPR) != 0;
+  #assert TEP_find_sym(ps[..], "az", TEP_BIND_INT) == saz && cast(int)pool[drn].sym_count == ps[0].sym_count;
+  // Linear RANGE: for k: c1..<vw.count { assert k >= c1; _ = vw[k]; }:
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 16, name = "vw"};
+  ns[47] = AG_Node.{kind = AG_TAG_EXPR_FIELD, type = 1, a = 46, field_index = -2}; // vw.count
+  ns[48] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "kl"};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GE, type = 2, a = 48, b = 12}; // kl >= c1
+  ns[50] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 49, next = 52};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 46, b = 48}; // vw[kl]
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 51};
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 50};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "kl", type = 1, a = 12, b = 47, c = 53};
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], drn, 54, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[50] & TEP_F_PROVED_ASSERT) != 0 && (nflags[51] & TEP_F_ELIDED_EXPR) != 0;
+
+  // EACH: col eval (arr[0..<1]), EXPR_CALL col (idx <= i64_max - 1), mutated s64 idx bounds [-2^63, 2^63-1], continue inside while, contract_head:
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_SLICE, type = 16, a = 6, b = 2, c = 3}; // arr[0..<1] elided!
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 16}; // call returning []s8 (non-lin si.hi == i64_max!)
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "x"}; // 1-char name2!
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 9223372036854775807}; // i64_max
+  ns[59] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 57, b = 58}; // x < i64_max (proved ONLY via si.hi - 1!)
+  ns[60] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 59, next = 18}; // assert x < i64_max; continue;
+  ns[61] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 60};
+  ns[62] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 59};
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "x", name2 = "x", type = 16, a = 56, c = 61, contract_head = 62}; // x shadows VIEW x!
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "az", name2 = "x", type = 8, a = 55, c = 28};
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], drn, 63, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], drn, 64, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].cont_top == 0 && ps[0].loop_depth == 1 && (nflags[60] & TEP_F_PROVED_ASSERT) != 0 && (nflags[55] & TEP_F_ELIDED_EXPR) != 0;
+  _ = TEP_pop_loop_frame(ps[..]);
+  // Mutated s64 idx in EACH: assert x >= -2^63 && x <= 2^63-1 proved, x > -2^63 && x < 2^63-1 unproved!
+  ns[65] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, flags = AG_F_NEGATIVE, value = 9223372036854775808}; // -2^63
+  ns[66] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 57, a = 2, next = 67}; // x += 0 (mutates x without tightening!)
+  ns[67] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 59, next = 69}; // x < 2^63-1 (unproved when x == 2^63-1!)
+  ns[68] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GT, type = 2, a = 57, b = 65}; // x > -2^63 (unproved when x == -2^63!)
+  ns[69] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 68};
+  ns[70] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 66};
+  ns[71] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "x", type = 8, a = 6, c = 70};
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], drn, 71, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[67] & TEP_F_PROVED_ASSERT) == 0 && (nflags[69] & TEP_F_PROVED_ASSERT) == 0;
+}
+
+#test "TEP trap-stmt WHILE zero-mutant pin-down" {
+  ts: [20]AG_Type;
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 8, length = 10};
+
+  ns: [64]AG_Node;
+  scc_r: [64]int;
+  syms: [32]TEP_SymInfo;
+  pool: [16]TEP_RelDomain;
+  nflags: [64]u8;
+  ecnts: [4]int;
+  rets: [32]TEP_RetainedSite;
+  diags: [32]AG_Diag;
+  tbuf: [8192]u8;
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "wz", flags = AG_F_TOTAL_DECL};
+  ps := [1]TEP_ProcState.[TEP_ProcState.{pid = 1, proc_idx = 0, enforce_no_traps = true, ok = true}];
+  d0 := TEP_alloc_dom(ps[..], pool[..]);
+  TEP_dom_init(pool[..], d0, syms[..], 0);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "w", 8);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "z", 8);
+  sw := TEP_find_sym(ps[..], "w", TEP_BIND_INT);
+  sz := TEP_find_sym(ps[..], "z", TEP_BIND_INT);
+  TEP_dom_tighten(pool[..], d0, sw, TEP_from_s64(2), TEP_from_s64(4));
+  TEP_dom_tighten(pool[..], d0, sz, TEP_from_s64(3), TEP_from_s64(3));
+
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 2};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 100};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "w"};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "z"};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[9] = AG_Node.{kind = AG_TAG_STMT_BLOCK};
+
+  // 1) silent_trial=true on #total WHILE without #decreases & with #invariant -> 0 diags, 0 flags!
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GE, type = 2, a = 6, b = 2}; // w >= 0
+  ns[11] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10};
+  ns[12] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 8, c = 9, contract_head = 11};
+  ps[0].silent_trial = true;
+  dws := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dws, 12, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].ok && sk[0].diags_count == 0 && nflags[12] == 0;
+  ps[0].silent_trial = false;
+
+  // 2) WHILE without #decreases & without #invariant: nflags[13] MUST stay 0; cond eval in_loop=true; body var dom_ensure & post-while havoc:
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 5, b = 5}; // 100+100 in cond (in_loop=true!)
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GT, type = 2, a = 13, b = 2};
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "wt", type = 8, a = 2, next = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 7, a = 6}; // z = w (ARB -> havocs z after while!)
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 15};
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 14, c = 17};
+  ns[1].flags = AG_F_NO_TRAPS;
+  dw2 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw2, 18, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert nflags[18] == 0 && rets[0].in_hot_context && cast(int)pool[dw2].sym_count == ps[0].sym_count && TEP_eq(pool[dw2].lo[cast(int)sz], TEP_from_s64(-128));
+
+  // 3) bd_cont refine_cond: while w > 1 #decreases(w - 1) { if z > 0 { w -= 1; continue; } w -= 1; } -> proved ONLY if bd_cont refines w > 1!
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GT, type = 2, a = 6, b = 3}; // w > 1
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_MINUS, type = 8, a = 6, b = 3}; // w - 1
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GT, type = 2, a = 7, b = 2}; // z > 0
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 6, a = 3, next = 24}; // w -= 1; continue;
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_CONTINUE};
+  ns[25] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 23};
+  ns[26] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 6, a = 3}; // w -= 1
+  ns[27] = AG_Node.{kind = AG_TAG_STMT_IF, a = 22, c = 25, d = 26};
+  ns[28] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 20, c = 27, decreases_head = 21};
+  ps[0].sym_count = 2;
+  ps[0].dom_top = 1;
+  dw3 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw3, 28, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].cont_top == 0 && (nflags[28] & TEP_F_PROVED_WHILE_DEC) != 0;
+
+  // 4) m_entry_nonneg == false on break-only body (bn == 0!), dc_ev.static_neg with LEX_LT (w = -1 from w >= 0!), and dc_ev.all_nonneg == false with m_entry_nonneg == true & LEX_LT (while w > 0 #decreases(w - 1) { w -= 2 } under #invariant w >= 0):
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_BREAK};
+  ns[31] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "z"}; // z in [-128,127] after havoc if z = w, wait: tighten z to [-1, 5]!
+  TEP_dom_tighten(pool[..], d0, sz, TEP_from_s64(-1), TEP_from_s64(5)); // wait: tighten only tightens; havoc z first!
+  TEP_dom_havoc_sym(pool[..], d0, sz, syms[cast(int)sz]);
+  TEP_dom_tighten(pool[..], d0, sz, TEP_from_s64(-1), TEP_from_s64(5));
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 8, c = 30, decreases_head = 31}; // break-only body, z in [-1,5] -> E0921 unproved!
+  ps[0].ok = true;
+  ps[0].sym_count = 2;
+  ps[0].dom_top = 1;
+  dw4 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw4, 32, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !ps[0].ok && (nflags[32] & TEP_F_PROVED_WHILE_DEC) == 0;
+
+  // dc_ev.static_neg with LEX_LT: #invariant(w >= 0), while true #decreases(w) { if w == 0 { w = -1; } else { w -= 1; } } -> wait: w = -1 directly when #invariant(w >= 0) -> entry w >= 0, body w = -1 -> m_cont == -1 < w_0 (LEX_LT && static_neg!):
+  ns[33] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_MINUS, type = 8, a = 3}; // -1
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 6, a = 33}; // w = -1
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 8, c = 34, contract_head = 11, decreases_head = 6};
+  ps[0].ok = true;
+  ps[0].sym_count = 2;
+  ps[0].dom_top = 1;
+  dw5 := TEP_clone_dom(ps[..], pool[..], d0);
+  dc5 := sk[0].diags_count;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw5, 35, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !ps[0].ok && diags[dc5 + 1].message == "#decreases termination measure on 'while' loop does not strictly decrease";
+
+  // m_entry_nonneg == true (w > 0 -> w >= 1 -> w - 1 >= 0!), body w -= 2 under cond true? Use cond w > 0, body w -= 2 -> bd_cont refines w > 0 -> w >= 1 -> w-1 >= 0! Instead use measure (w - 1) under cond w >= 1, body w -= 1, cond is z > 0 with #invariant(w >= 1) NO: #invariant(w >= 0), cond (w > 0 || z > 0)? Simpler: cond `w >= 0` (#invariant w >= 1? No: #invariant w >= -1, cond w >= 1 -> entry w >= 1 so w >= 0, body w -= 2 -> after body w >= -1; if cond is `w >= 0`, entry has w >= 0 (m_entry_nonneg = true!), body `w -= 1`, and measure is `w` -> at bd_cont `w >= 0`... wait: measure `w - 1` under cond `w >= 1`? At bd_cont `w >= 1` makes `w - 1 >= 0`! Measure `z` where `#invariant(z >= 0)`? Make measure `w + z` where `#invariant(w >= 1 && z == 0)`? No: `#invariant(z >= -1)`, cond `w > 0`: at entry wait — we want `m_entry_nonneg == true` AND `dc_ev.all_nonneg == false` AND `lex == TEP_LEX_LT`!
+  // Easy! Measure `w` (`s8`), `#invariant(w >= -1)`, cond `z > 0`: wait — at entry `w >= -1` has `lo = -1`. How is `w >= 0` in `dom_body` (`cond` = `w >= 0`!) while `m_cont` is `< 0` in `bd_cont` (`cond` = `w >= 0` ALSO holds in `bd_cont`!)?!
+  // AHA!! If `m` is the SAME expression `e` evaluated under `s.a == true` in BOTH `dom_body` AND `bd_cont`:
+  // In `dom_body`, `z` was havoced to `[-128, 127]`? NO! If `z` is NOT modified in the body, `z` keeps its pre-loop bound `[2, 2]` in `dom_inv`, while `w` IS modified (`w -= 3`)!!
+  // Wait: `dom_inv` has `w in [-128, 4]`. Refine `s.a` (`w >= 1 || z < 0`, where `z == 2` so `z < 0` is unreachable -> `dom_body` has `w >= 1`!): still `bd_cont` has `w >= 1`!
+  // How can `dom_body` have `e >= 0` while `bd_cont` has `e.lo < 0`?!
+  // `dom_body` has NO relation between `w` and anything, whereas `bd_cont` HAS THE BODY'S ASSIGNMENT `z = -1` (when `z` started at `3`, wait: `z = -1` is `ARB` so `dom_inv` has `z in [-128, 127]`!).
+  // What if `z` is `NON_DEC`? `z` starts at `0`, body does `if w > 2 { z += 0 }`: no, `NON_INC`: `z` starts at **`5`**, body does **`z -= 6; w -= 1;`** under cond **`w > 0`** with measure **`(w, z)`** or **`w * ...`** — NO: measure **`w`** (1st component: `w_0 -> w_0 - 1`, so **`lex == TEP_LEX_LT` ALREADY FROM COMPONENT 0**!!) and 2nd component **`z`** (at entry `dom_body` has `z` `NON_INC` `[-128, 5]`... wait: give `#invariant(z >= -1)`? Still `m_entry` has `-1`).
+  // WAIT A SECOND!! LEXICOGRAPHIC 2-TUPLE `#decreases(w, z)`!!
+  // Component 0: `w` (`#invariant(w >= 0)`, `cond` `w > 0`, body `w -= 1` -> `w` is `[1, 4]` at entry (`>= 0`!) and `w_0 - 1` (`[1, 3]`, `>= 0`, STRICTLY LESS THAN `w_0` so `lex == TEP_LEX_LT`!!)).
+  // Component 1: how is Component 1 `>= 0` in `dom_body` and `lo < 0` in `bd_cont`?!
+  // In `dom_body`, `w` is `[1, 4]` (width 3!). Let Component 1 be... wait: in `bd_cont`, `w` is `[1, 3]` (TIGHTER than `[1, 4]`, so any interval function of `w` is a SUBSET of `dom_body`'s!).
+  // Can `bd_cont` be WIDER than `dom_body`?!
+  // YES!! When `ps[0].opts.wrapping == true`, `dom_inv` preserves `z >= 2` if `z += 1` doesn't wrap? No.
+  // When `body` has `z := -1`? Local var isn't in scope at `bd_cont`.
+  // When `dom_body` has `x` refined by `s.a`, and inside `body`, `x` is OVERWRITTEN (`x = -1`), and `s.a` does NOT constrain `x` (`s.a` is `w > 0`), AND at `dom_body` why was `x >= 0`?! Because `#invariant(x >= 0)` held in `dom_inv` (`dom_body` assumed `#invariant(x >= 0)` so `x >= 0` in `dom_body`!!), AND the body BROKE the invariant (`x = -1; w -= 1;`), AND `bd_cont` does NOT re-assume `#invariant` — `bd_cont` ONLY refines `s.a` (`w > 0`)!!
+  // BINGO!! EUREKA!! READ THAT AGAIN!!
+  // `dom_body` ASSUMES `#invariant(z >= 0)` (so `m_entry` = `#decreases(w, z)` has **`m_entry_nonneg == true`**!!),
+  // AND the body sets `z = -1`? Wait: `z = -1` makes `dc_ev.static_neg == true`! Set `z` to **`[-1, 5]`** (`if w > 2 { z = -1; } else { z = 2; } w -= 1;`)!!
+  // Then at `bd_cont`: `z` is in `[-1, 2]` (`dc_ev.static_neg == false`, **`dc_ev.all_nonneg == false`**!), and `w` decreased by 1 (`lex == TEP_LEX_LT`!)!!
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GE, type = 2, a = 7, b = 2}; // z >= 0
+  ns[41] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 10, next = 42}; // w >= 0
+  ns[42] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 40}; // z >= 0 (makes m_entry_nonneg == true!)
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "w", next = 44}; // #decreases(w, z)
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "z"};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 7, a = 33}; // z = -1
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 7, a = 4};  // z = 2
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_IF, a = 20, c = 45, d = 46, next = 26}; // if w > 1 { z = -1 } else { z = 2 }; w -= 1;
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 47};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GT, type = 2, a = 6, b = 2}; // w > 0
+  ns[50] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 49, c = 48, contract_head = 41, decreases_head = 43};
+  ps[0].enforce_no_traps = false; // avoid invariant retained E0921 masking ok!
+  ps[0].ok = true;
+  ps[0].sym_count = 2;
+  ps[0].dom_top = 1;
+  dw6 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw6, 50, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[50] & TEP_F_PROVED_WHILE_DEC) == 0;
+  // Also check in_loop=true on retained trap in m_entry, body, and m_cont:
+  ps[0].enforce_no_traps = true;
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 5, b = 5}; // 100+100 in #decreases!
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 5, b = 5}; // 100+100 in body!
+  ns[53] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 52};
+  ns[54] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 49, c = 53, decreases_head = 51};
+  rc6 := sk[0].retained_count;
+  ps[0].sym_count = 2;
+  ps[0].dom_top = 1;
+  dw7 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw7, 54, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert rets[rc6].in_hot_context && rets[rc6 + 1].in_hot_context && rets[rc6 + 2].in_hot_context;
+}
+
+#test "TEP trap-stmt final 40-witness pin-down" {
+  ts: [20]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+  ts[12] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false}; // u8 [0,255]!
+  ts[15] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 8};
+  ts[16] = AG_Type.{kind = AG_KIND_VIEW, elem = 8};
+  ts[18] = AG_Type.{kind = AG_KIND_ARRAY, elem = 8, length = 10};
+
+  ns: [160]AG_Node;
+  scc_r: [160]int;
+  syms: [128]TEP_SymInfo;
+  pool: [16]TEP_RelDomain;
+  nflags: [160]u8;
+  ecnts: [4]int;
+  rets: [64]TEP_RetainedSite;
+  diags: [64]AG_Diag;
+  tbuf: [16384]u8;
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+
+  // Cold proc (flags == 0, proc_hot == false!) so in_loop=true is strictly observed via in_hot_context!
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "cp"};
+  ps := [1]TEP_ProcState.[TEP_ProcState.{pid = 1, proc_idx = 0, ok = true}];
+  d0 := TEP_alloc_dom(ps[..], pool[..]);
+  TEP_dom_init(pool[..], d0, syms[..], 0);
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "w", 8); // sym 0
+  TEP_declare_binding(ts[..], ps[..], syms[..], pool[..], d0, "a", 8); // sym 1
+  sw := TEP_find_sym(ps[..], "w", TEP_BIND_INT);
+  sa := TEP_find_sym(ps[..], "a", TEP_BIND_INT);
+  TEP_dom_tighten(pool[..], d0, sw, TEP_zero(), TEP_from_s64(5));
+  TEP_dom_tighten(pool[..], d0, sa, TEP_from_s64(2), TEP_from_s64(4));
+
+  ns[2] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 0};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 1};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 2};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 5};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 100};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "w"};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "a"};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18, name = "arr"};
+
+  // 1) havoc_while_vars:
+  // (a) 1 single NON_INC candidate `w -= 1` under `w > 0` -> preserves w <= 5 (kills 30: 0->1 & 33: ==->!=)!
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GT, type = 2, a = 7, b = 2}; // w > 0
+  ns[11] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 7, a = 3}; // w -= 1
+  ps[0].opts.wrapping = true;
+  dw_inc := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw_inc, 10, 11, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_eq(pool[dw_inc].hi[cast(int)sw], TEP_from_s64(5));
+  // (b) 2 candidates where ci==0 (`w += 100`) WRAPS and ci==1 (`a += 1` under `a < 5`) SUCCEEDS on 4-slot pool[0..<4] (kills 37, 44, 65)!
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 8, b = 5}; // a < 5
+  ns[13] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 7, a = 6, next = 14}; // w += 100 (ci==0 wraps!)
+  ns[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 8, a = 3}; // a += 1 (ci==1 survives -> copied to cands[0]!)
+  ns[15] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 13};
+  ps[0].dom_top = 1;
+  dw_2 := TEP_clone_dom(ps[..], pool[0..<4], d0); // dw_2 == 1, dom_cand == 2, trial_body == 3!
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[0..<4], dw_2, 12, 15, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_eq(pool[dw_2].lo[cast(int)sa], TEP_from_s64(2)) && TEP_eq(pool[dw_2].hi[cast(int)sa], TEP_from_s64(127));
+  // (c) 0 candidates (`w = a`, cand_n == 0 on 2-slot pool[0..<2]: if cand_n <= 0 -> < 0, trial_body overwrites dw_0!):
+  ns[16] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 7, a = 8}; // w = a (ARB, cand_n == 0!)
+  ps[0].dom_top = 1;
+  dw_0 := TEP_clone_dom(ps[..], pool[0..<2], d0); // dw_0 == 1 (last slot of pool[0..<2]!)
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[0..<2], dw_0, 12, 16, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_eq(pool[dw_0].hi[cast(int)sa], TEP_from_s64(4)); // without break, cond a < 5 on slot 1 would still be 4; use cond a < 1 (`ns[3]`) -> slot 1 becomes UNREACHABLE!
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 8, b = 3}; // a < 1 (unreachable on [2,4]!)
+  ps[0].dom_top = 1;
+  dw_0b := TEP_clone_dom(ps[..], pool[0..<2], d0);
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[0..<2], dw_0b, 17, 16, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !pool[dw_0b].unreachable;
+  ps[0].opts.wrapping = false;
+  ps[0].dom_top = 1;
+
+  // 2) BLOCK: 1 single defer (kills 115: 0->1!) and 64 defers (kills 104: 0->1!):
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 7, a = 5}; // w = 5
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 18};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 19};
+  db1 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], db1, 20, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_eq(pool[db1].lo[cast(int)sw], TEP_from_s64(5));
+  // 64 defers: 90..153 where node 153 (64th, runs 1st) sets w=0 and node 90 (1st, runs 64th) sets w=5; if def_n:=1, 64th is dropped!
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 7, a = 2}; // w = 0
+  for di: 0..<63 {
+    ns[90 + di] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 18, next = 91 + di};
+  }
+  ns[153] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 21}; // 64th defer sets w = 0; put w = 2 on 64th and no-op on 0..62!
+  for di: 0..<63 {
+    ns[90 + di] = AG_Node.{kind = AG_TAG_STMT_DEFER, c = 0, next = 91 + di};
+  }
+  ns[154] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 90};
+  ps[0].dom_top = 1;
+  db64 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], db64, 154, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_is_zero(pool[db64].hi[cast(int)sw]);
+
+  // 3) IF (inner block var dom_ensure), SWITCH (non-lin int a&3, sum_variant==0 on 0, u8 case binding + inner block var dom_ensure):
+  ns[22] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "iv_t", type = 8, a = 2};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 22};
+  ns[24] = AG_Node.{kind = AG_TAG_STMT_IF, a = 17, c = 23, d = 0}; // a < 1 (dt unreachable), no else!
+  ps[0].dom_top = 1;
+  dif := TEP_clone_dom(ps[..], pool[..], d0);
+  pool[dif].sym_count = 1;
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dif, 24, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert cast(int)pool[dif].sym_count == ps[0].sym_count;
+
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_AMP, type = 8, a = 8, b = 3}; // a & 1 (int, has_lin == false!)
+  ns[26] = AG_Node.{kind = AG_TAG_CASE_BINDING, name = "cu", type = 12}; // u8!
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 12, name = "cu"};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GE, type = 2, a = 27, b = 2}; // cu >= 0 (proved ONLY if cu declared as u8!)
+  ns[29] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 28, next = 22};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 29};
+  ns[31] = AG_Node.{kind = AG_TAG_SWITCH_CASE, sum_variant = 0, value = 9, a = 26, b = 30}; // sum_variant == 0!
+  ns[157] = AG_Node.{kind = AG_TAG_SWITCH_CASE, sum_variant = 5, a = 26, b = 30}; // sum_variant == 5 (kills && -> || on non-lin sv!)
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 25, head = 157}; // non-lin int switch!
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 2, head = 31}; // const 0 switch (matches sum_variant==0, NOT value==9!)
+  ns[158] = AG_Node.{kind = AG_TAG_STMT_SWITCH, a = 2, head = 0}; // 0 arms -> j0 has sym_count == 0!
+  ps[0].dom_top = 1;
+  dsw1 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dsw1, 32, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !pool[dsw1].unreachable && (nflags[29] & TEP_F_PROVED_ASSERT) != 0 && cast(int)pool[dsw1].sym_count == ps[0].sym_count;
+  ps[0].dom_top = 1;
+  dsw2 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dsw2, 33, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !pool[dsw2].unreachable;
+  ps[0].dom_top = 1;
+  dsw0 := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dsw0, 158, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert pool[dsw0].unreachable && cast(int)pool[dsw0].sym_count == ps[0].sym_count;
+
+  // 4) LEASE & PARALLEL_FOR u8 binding assertions; RANGE & EACH invariants, cold in_loop=true, col_stable, name2 shadow & i64_max-1:
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 28};
+  ns[35] = AG_Node.{kind = AG_TAG_STMT_LEASE, name = "cu", type = 12, a = 2, b = 2, c = 34};
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "cu", type = 12};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 28};
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_PARALLEL_FOR, a = 2, b = 3, d = 9, head = 36, c = 37};
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 35, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], d0, 38, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[34] & TEP_F_PROVED_ASSERT) != 0 && (nflags[37] & TEP_F_PROVED_ASSERT) != 0;
+
+  // RANGE: #invariant(w == 2) refines dom_body -> assert w == 2 proved! Plus 100+100 on cold proc -> in_hot_context == true!
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_EQEQ, type = 2, a = 7, b = 4}; // w == 2
+  ns[41] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 40, next = 44};
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 6, b = 6}; // 100+100
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 43};
+  ns[45] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 42};
+  ns[46] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "rk", type = 8, a = 2, b = 3, c = 45, contract_head = 41};
+  rc_r := sk[0].retained_count;
+  ps[0].dom_top = 1;
+  dr_i := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dr_i, 46, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[42] & TEP_F_PROVED_ASSERT) != 0 && rets[rc_r].kind == "loop #invariant trap" && rets[rc_r + 1].in_hot_context;
+
+  // EACH: u8 s.name (cu >= 0 proved!), #invariant(w == 2), cold in_loop=true, s.a=-1, s.a non-IDENT with mutated name, empty name2 sym_count, OPT shadow, i64_max-1 boundary, inner block var dom_ensure + pop_scope:
+  ns[47] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 28, next = 48}; // cu >= 0!
+  ns[48] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 40, next = 50}; // w == 2!
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 6, b = 6};
+  ns[50] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 49, next = 23}; // 100+100 + inner block var!
+  ns[51] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 47};
+  ns[52] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "cu", type = 12, a = -1, c = 51, contract_head = 41}; // s.a == -1 & empty name2!
+  rc_e := sk[0].retained_count;
+  sc_before := ps[0].sym_count;
+  ps[0].dom_top = 1;
+  de_i := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], de_i, 52, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[47] & TEP_F_PROVED_ASSERT) != 0 && (nflags[48] & TEP_F_PROVED_ASSERT) != 0 && rets[rc_e + 1].in_hot_context;
+  #assert ps[0].sym_count == sc_before + 2 && cast(int)pool[de_i].sym_count == ps[0].sym_count && TEP_find_sym(ps[..], "cu", TEP_BIND_INT) < 0;
+  // s.a non-IDENT (EXPR_CALL type=18, name="w" where w is mutated in body!) -> col_stable stays true, idx < 10 proved & idx < 9 unproved!
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 18, name = "w"}; // ARRAY len 10, name="w", kind != EXPR_IDENT!
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 1, name = "op_s"};
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 9};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 54, b = 55}; // op_s < 9 (MUST be unproved when len==10, kills 1->2!)
+  ns[57] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 56, next = 18}; // assert op_s < 9; w = 5 (mutates "w"!);
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 16}; // non-lin []s8 -> si.hi == i64_max!
+  ns[59] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 9223372036854775806}; // i64_max - 1
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 54, b = 59}; // op_s < i64_max - 1 (MUST be unproved, kills 1->2 on 318!)
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 9223372036854775807}; // i64_max
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 54, b = 61}; // op_s < i64_max (PROVED, kills 319!)
+  ns[63] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 62, next = 64};
+  ns[64] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 60, next = 68};
+  // Also shadow OPTIONAL s.name="op_s" (type=15) with s.name2="op_s": `if op_s != null { _ = op_s! }` MUST retain `op_s!` (kills 309)!
+  ns[65] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 15, name = "op_s"};
+  ns[66] = AG_Node.{kind = AG_TAG_EXPR_NULL, type = 15};
+  ns[67] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_NOTEQ, type = 2, a = 65, b = 66};
+  ns[69] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_BANG, flags = AG_F_FLAG, type = 8, a = 65}; // op_s!
+  ns[70] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 69};
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_IF, a = 67, c = 70, next = 18};
+  ns[71] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 63};
+  ns[72] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "op_s", name2 = "op_s", type = 15, a = 58, c = 71};
+  sc_s := ps[0].sym_count;
+  ps[0].dom_top = 1;
+  de_s := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], de_s, 72, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert ps[0].sym_count == sc_s + 2 && (nflags[63] & TEP_F_PROVED_ASSERT) != 0 && (nflags[64] & TEP_F_PROVED_ASSERT) == 0 && (nflags[69] & TEP_F_ELIDED_EXPR) == 0;
+  // Also col_stable on ns[53] (ARRAY len 10, name="w" mutated in body -> idx < 10 proved!):
+  ns[73] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 1, value = 10};
+  ns[74] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 54, b = 73}; // op_s < 10
+  ns[75] = AG_Node.{kind = AG_TAG_STMT_ASSERT, a = 74, next = 18};
+  ns[76] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 75};
+  ns[77] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "el", name2 = "op_s", type = 8, a = 53, c = 76};
+  ps[0].dom_top = 1;
+  de_c := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], de_c, 77, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[75] & TEP_F_PROVED_ASSERT) != 0;
+
+  // 5) WHILE: #invariant(w >= 0 && w < 5) refines dom_inv so arr[w] is elided inside body (kills 411);
+  // static-neg entry message (kills 430); and bd_cont refine `while w > 1 #decreases(w - 1) { w -= 2 }` (kills 476)!
+  ns[78] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GE, type = 2, a = 7, b = 2}; // w >= 0
+  ns[79] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 7, b = 5}; // w < 5
+  ns[80] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 78, next = 81};
+  ns[81] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 79};
+  ns[82] = AG_Node.{kind = AG_TAG_EXPR_INDEX, type = 8, a = 9, b = 7}; // arr[w]
+  ns[83] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 82, next = 11}; // _ = arr[w]; w -= 1;
+  ns[84] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 83};
+  ns[159] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1}; // true (does NOT refine w >= 0 by itself!)
+  ns[85] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 159, c = 84, contract_head = 80};
+  ps[0].dom_top = 1;
+  dw_inv := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw_inv, 85, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[82] & TEP_F_ELIDED_EXPR) != 0;
+
+  ns[86] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_MINUS, type = 8, a = 3}; // -1
+  ns[87] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 10, c = 11, decreases_head = 86};
+  dc_sn := sk[0].diags_count;
+  ps[0].dom_top = 1;
+  dw_sn := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw_sn, 87, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert sk[0].diags_count == dc_sn + 1 && diags[dc_sn].message == "#decreases termination measure on 'while' loop is negative";
+
+  // bd_cont refine: while w > 0 #decreases(w - 1) { w = 0; } (body sets w = 0 -> without bd_cont refine w > 0, w - 1 == -1 fails!):
+  ns[89] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_MINUS, type = 8, a = 7, b = 3}; // w - 1
+  ns[155] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_EQUAL, c = 7, a = 2}; // w = 0!
+  ns[156] = AG_Node.{kind = AG_TAG_STMT_WHILE, a = 10, c = 155, decreases_head = 89};
+  ps[0].dom_top = 1;
+  dw_bd := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], dw_bd, 156, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[156] & TEP_F_PROVED_WHILE_DEC) != 0;
+
+  // Bind-cap +1 in EACH (253 -> 254 -> 255 vs 256) and 33-cand +1 in havoc_while_vars (33 < 64 vs 64):
+  saved_bc := ps[0].bind_count;
+  ps[0].bind_count = 253;
+  ns[88] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "cu", type = 12, next = 34}; // var cu: u8; assert cu >= 0;
+  ns[90] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 88};
+  ns[91] = AG_Node.{kind = AG_TAG_STMT_EACH, name = "e1", name2 = "e2", type = 8, a = 9, c = 90};
+  nflags[34] = 0;
+  ps[0].dom_top = 1;
+  de_bc := TEP_clone_dom(ps[..], pool[..], d0);
+  TEP_analyze_stmt(ns[..], ts[..], scc_r[..], ps[..], syms[..], pool[..], de_bc, 91, false, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[34] & TEP_F_PROVED_ASSERT) != 0;
+  ps[0].bind_count = saved_bc;
+
+  vn_list := [33]string.["v0","v1","v2","v3","v4","v5","v6","v7","v8","v9","v10","v11","v12","v13","v14","v15","v16","v17","v18","v19","v20","v21","v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v32"];
+  ps33 := [1]TEP_ProcState.[TEP_ProcState.{pid = 1, proc_idx = 0, ok = true}];
+  ps33[0].opts.wrapping = true;
+  d33 := TEP_alloc_dom(ps33[..], pool[8..<16]);
+  TEP_dom_init(pool[8..<16], d33, syms[64..<128], 0);
+  for vi: 0..<33 {
+    TEP_declare_binding(ts[..], ps33[..], syms[64..<128], pool[8..<16], d33, vn_list[vi], 8);
+    TEP_dom_tighten(pool[8..<16], d33, cast(s32)vi, TEP_from_s64(2), TEP_from_s64(4));
+    ns[92 + vi] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = vn_list[vi]};
+    ns[125 + vi] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_PLUS_EQUAL, c = 92 + vi, a = 3, next = ifx vi < 32 then 126 + vi else 0};
+  }
+  ns[158] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 125};
+  ns[159] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 0}; // false -> 0 wraps!
+  TEP_havoc_while_vars(ns[..], ts[..], scc_r[..], ps33[..], syms[64..<128], pool[8..<16], d33, 159, 158, nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_eq(pool[8 + d33].lo[32], TEP_from_s64(2));
+}

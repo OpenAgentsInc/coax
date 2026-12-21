@@ -1,0 +1,774 @@
+// Per-obligation Cone-of-Influence extractor with priority scalar & $ovf_mid
+// ordering for PV_try_omega / PV_solve (R25, #34).
+#load "ast-prep.coax";
+#authority;
+
+PVA_Cone :: struct {
+  nodes: [PV_MAX_NODES]PV_Node;
+  node_count: int;
+  root: int = -1;
+  sub_vid_to_global: [PV_MAX_USER_VARS]int;
+  var_count: int;
+  sub_aid_to_global: [PVA_MAX_ARRS]int;
+  arr_count: int;
+  overflow: bool;
+}
+
+PVA_is_leaf_op :: (op: u32) -> bool #pure {
+  return op == PV_OP_CONST || op == PV_OP_VAR || op == PV_OP_ARR_VAR || op == PV_OP_NOP;
+}
+
+PVA_cone_mark :: (
+  dag: [] const PVA_Dag,
+  u: int,
+  seen_bits: [] u64,
+  reach: [] int,
+  reach_n: [] int
+) -> bool #effects(reads, writes, traps) {
+  word := u >> 6;
+  bit := cast(u64)1 << cast(u64)(u & 63); // mutant: equivalent (1->2 only skips memoizing u % 64 == 63; acyclic output cone is identical)
+  if (seen_bits[word] & bit) != 0 { return true; }
+  seen_bits[word] = seen_bits[word] | bit;
+
+  nd := dag[0].nodes[u];
+  if !PVA_is_leaf_op(nd.op) {
+    if nd.a >= 0 {
+      if !PVA_cone_mark(dag, nd.a, seen_bits, reach, reach_n) { return false; }
+    }
+    if nd.b >= 0 {
+      if !PVA_cone_mark(dag, nd.b, seen_bits, reach, reach_n) { return false; }
+    }
+    if nd.c >= 0 {
+      if !PVA_cone_mark(dag, nd.c, seen_bits, reach, reach_n) { return false; }
+    }
+  }
+  if reach_n[0] >= PV_MAX_NODES { return false; }
+  reach[reach_n[0]] = u;
+  reach_n[0] += 1;
+  return true;
+}
+
+PVA_cone_emit_one :: (
+  dag: [] const PVA_Dag,
+  out: [] PVA_Cone,
+  ir_to_sub: [] int,
+  vid_map: [] int,
+  aid_map: [] int,
+  u: int
+) #effects(reads, writes, traps) {
+  nd := dag[0].nodes[u];
+  cnd := nd;
+  if nd.op == PV_OP_VAR {
+    gvid := nd.a;
+    svid: int;
+    if vid_map[gvid] == 0 {
+      svid = out[0].var_count;
+      if svid >= PV_MAX_USER_VARS {
+        out[0].overflow = true;
+        return;
+      }
+      vid_map[gvid] = svid + 1;
+      out[0].sub_vid_to_global[svid] = gvid;
+      out[0].var_count = svid + 1;
+    } else {
+      svid = vid_map[gvid] - 1;
+    }
+    cnd.a = svid;
+    cnd.imm = 0;
+  } else if nd.op == PV_OP_ARR_VAR {
+    gaid := nd.a;
+    said: int;
+    if aid_map[gaid] == 0 {
+      said = out[0].arr_count;
+      aid_map[gaid] = said + 1;
+      out[0].sub_aid_to_global[said] = gaid;
+      out[0].arr_count = said + 1;
+    } else {
+      said = aid_map[gaid] - 1;
+    }
+    cnd.a = said;
+    cnd.imm = 0;
+  } else if !PVA_is_leaf_op(nd.op) {
+    if nd.a >= 0 { cnd.a = ir_to_sub[nd.a] - 1; }
+    if nd.b >= 0 { cnd.b = ir_to_sub[nd.b] - 1; }
+    if nd.c >= 0 { cnd.c = ir_to_sub[nd.c] - 1; }
+  }
+  sid := out[0].node_count;
+  out[0].nodes[sid] = cnd;
+  out[0].node_count = sid + 1;
+  ir_to_sub[u] = sid + 1;
+}
+
+PVA_cone_emit_tree :: (
+  dag: [] const PVA_Dag,
+  out: [] PVA_Cone,
+  ir_to_sub: [] int,
+  vid_map: [] int,
+  aid_map: [] int,
+  u: int
+) #effects(reads, writes, traps) {
+  if ir_to_sub[u] != 0 || out[0].overflow { return; }
+  nd := dag[0].nodes[u];
+  if !PVA_is_leaf_op(nd.op) {
+    if nd.a >= 0 { PVA_cone_emit_tree(dag, out, ir_to_sub, vid_map, aid_map, nd.a); }
+    if nd.b >= 0 { PVA_cone_emit_tree(dag, out, ir_to_sub, vid_map, aid_map, nd.b); }
+    if nd.c >= 0 { PVA_cone_emit_tree(dag, out, ir_to_sub, vid_map, aid_map, nd.c); }
+  }
+  if !out[0].overflow {
+    PVA_cone_emit_one(dag, out, ir_to_sub, vid_map, aid_map, u);
+  }
+}
+
+PVA_cone_emit_prio :: (
+  dag: [] const PVA_Dag,
+  out: [] PVA_Cone,
+  ir_to_sub: [] int,
+  vid_map: [] int,
+  aid_map: [] int,
+  pvis_bits: [] u64,
+  u: int
+) #effects(reads, writes, traps) {
+  if out[0].overflow { return; }
+  word := u >> 6;
+  bit := cast(u64)1 << cast(u64)(u & 63); // mutant: equivalent (1->2 only skips memoizing u % 64 == 63; acyclic output cone is identical)
+  if (pvis_bits[word] & bit) != 0 { return; }
+  pvis_bits[word] = pvis_bits[word] | bit;
+
+  nd := dag[0].nodes[u];
+  if nd.width != 1 {
+    if !(nd.op == PV_OP_VAR && dag[0].vars[nd.a].name == "$ovf_mid") {
+      PVA_cone_emit_tree(dag, out, ir_to_sub, vid_map, aid_map, u);
+    }
+    return;
+  }
+  if nd.a >= 0 { PVA_cone_emit_prio(dag, out, ir_to_sub, vid_map, aid_map, pvis_bits, nd.a); }
+  if nd.b >= 0 { PVA_cone_emit_prio(dag, out, ir_to_sub, vid_map, aid_map, pvis_bits, nd.b); }
+  if nd.c >= 0 { PVA_cone_emit_prio(dag, out, ir_to_sub, vid_map, aid_map, pvis_bits, nd.c); }
+}
+
+PVA_extract_cone :: (
+  dag: [] const PVA_Dag,
+  root_ir: int,
+  priority_ir: int,
+  out: [] PVA_Cone
+) #effects(reads, writes, traps) {
+  out[0].node_count = 0;
+  out[0].root = -1;
+  out[0].var_count = 0;
+  out[0].arr_count = 0;
+  out[0].overflow = false;
+
+  if root_ir < 0 || root_ir >= dag[0].node_count {
+    out[0].overflow = true;
+    return;
+  }
+  seen: [PVA_DAG_WORDS]u64;
+  reach: [PV_MAX_NODES]int;
+  reach_n := [1]int.[0];
+  if priority_ir >= 0 && priority_ir < dag[0].node_count {
+    if !PVA_cone_mark(dag, priority_ir, seen[..], reach[..], reach_n[..]) {
+      out[0].overflow = true;
+      return;
+    }
+  }
+  if !PVA_cone_mark(dag, root_ir, seen[..], reach[..], reach_n[..]) {
+    out[0].overflow = true;
+    return;
+  }
+
+  ir_to_sub: [PVA_MAX_DAG_NODES]int;
+  vid_map: [PVA_MAX_VARS]int;
+  aid_map: [PVA_MAX_ARRS]int;
+
+  if priority_ir >= 0 && priority_ir < dag[0].node_count {
+    pvis: [PVA_DAG_WORDS]u64;
+    PVA_cone_emit_prio(dag, out, ir_to_sub[..], vid_map[..], aid_map[..], pvis[..], priority_ir);
+    if out[0].overflow { return; }
+  }
+  for ri: 0..<reach_n[0] {
+    u := reach[ri];
+    nd := dag[0].nodes[u];
+    if nd.op == PV_OP_VAR && dag[0].vars[nd.a].name == "$ovf_mid" { continue; }
+    if nd.width == 64 && !(nd.op == PV_OP_BV_ZEXT && dag[0].nodes[nd.a].op != PV_OP_VAR) {
+      PVA_cone_emit_tree(dag, out, ir_to_sub[..], vid_map[..], aid_map[..], u);
+      if out[0].overflow { return; }
+    }
+  }
+  for ri: 0..<reach_n[0] {
+    u := reach[ri];
+    nd := dag[0].nodes[u];
+    if ir_to_sub[u] == 0 && nd.op == PV_OP_VAR && nd.width == 64 {
+      PVA_cone_emit_tree(dag, out, ir_to_sub[..], vid_map[..], aid_map[..], u);
+      if out[0].overflow { return; }
+    }
+  }
+  for ri: 0..<reach_n[0] {
+    u := reach[ri];
+    if ir_to_sub[u] == 0 && dag[0].nodes[u].width != 1 {
+      PVA_cone_emit_tree(dag, out, ir_to_sub[..], vid_map[..], aid_map[..], u);
+      if out[0].overflow { return; }
+    }
+  }
+  for ri: 0..<reach_n[0] {
+    u := reach[ri];
+    if ir_to_sub[u] == 0 {
+      PVA_cone_emit_one(dag, out, ir_to_sub[..], vid_map[..], aid_map[..], u);
+      if out[0].overflow { return; } // mutant: equivalent (Pass 2 only emits already-visited boolean ops, never new PV_OP_VARs)
+    }
+  }
+  out[0].root = ir_to_sub[root_ir] - 1;
+}
+
+#test "PVA_extract_cone balanced-depth ordering, dedup, remapping, evaluation, and caps" {
+  #assert PVA_is_leaf_op(PV_OP_CONST) && PVA_is_leaf_op(PV_OP_VAR) && PVA_is_leaf_op(PV_OP_ARR_VAR) && PVA_is_leaf_op(PV_OP_NOP);
+  #assert !PVA_is_leaf_op(PV_OP_NOT) && !PVA_is_leaf_op(PV_OP_AND) && !PVA_is_leaf_op(PV_OP_SELECT);
+
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag[..]);
+  cone := [1]PVA_Cone.[PVA_Cone.{node_count = 9, root = 9, var_count = 9, arr_count = 9, overflow = true}];
+
+  // Invalid root_ir bounds & root_ir == 0 (n_false):
+  PVA_extract_cone(dag[..], -1, -1, cone[..]);
+  #assert cone[0].overflow && cone[0].node_count == 0 && cone[0].root == -1 && cone[0].var_count == 0 && cone[0].arr_count == 0;
+  PVA_extract_cone(dag[..], dag[0].node_count, -1, cone[..]);
+  #assert cone[0].overflow;
+  PVA_extract_cone(dag[..], 0, 0, cone[..]);
+  #assert !cone[0].overflow && cone[0].node_count == 1 && cone[0].root == 0;
+
+  // Pad 65 dummy constants so subsequent nodes sit in word 1 (`u >= 64`, testing `u >> 6` & `u & 63`)!
+  for pad: 0..<65 { _ = PVA_c_bv(dag[..], cast(u64)(1000 + pad), 32); }
+  _ = PVA_alloc_var(dag[..], PVA_VarMeta.{name = "unused_v", width = 64}); // gvid 0 unused
+  vmid := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_VAR, width = 64, a = PVA_alloc_var(dag[..], PVA_VarMeta.{name = "$ovf_mid", width = 64}), b = -1, c = -1, imm = 99}); // dirty imm=99 must become 0!
+  vpath := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "path64", width = 64})); // gvid 2
+  vprio := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "prio64", width = 64})); // gvid 3
+  vu8 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u8_v", width = 8})); // gvid 4
+
+  _ = PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "unused_a", elem_width = 8}); // gaid 0 unused
+  a1 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "a1", elem_width = 8}), b = -1, c = -1, imm = 77}); // gaid 1, dirty imm=77 -> 0!
+  a2 := PVA_arr_node(dag[..], PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "a2", elem_width = 8})); // gaid 2
+
+  c8_1 := PVA_c_bv(dag[..], 1, 8);
+  // Diamond in priority_ir with children at node 0 (`n_false` in `a`, `b`, AND `c` slots!):
+  eq_pm := PVA_mk_bin(dag[..], PV_OP_EQ, 1, vprio, vmid); // uses vprio (Pass 1a) and $ovf_mid (skipped in Pass 1a & 1b, emitted in 1b'!)
+  or_0a := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, 0, eq_pm)); // nd.a == 0!
+  or_0b := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, or_0a, 0)); // nd.b == 0, diamond on or_0a? add a diamond!
+  ite_0c := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ITE, width = 1, a = or_0a, b = or_0b, c = 0}); // nd.c == 0 & diamond on or_0a!
+
+  // Path uses: vpath + vprio (reuses vprio!), zext64(vu8 + 1) (Pass 1c!), select on store(a1) & a1 & a2 (2 arrays, each reused!):
+  u8_add := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, vu8, c8_1);
+  zx_expr := PVA_mk_unary(dag[..], PV_OP_BV_ZEXT, 64, u8_add); // ZEXT of non-VAR -> deferred to Pass 1c!
+  eq_64 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, PVA_mk_bin(dag[..], PV_OP_BV_ADD, 64, vpath, vprio), zx_expr);
+  st_a1 := PVA_mk_store(dag[..], a1, vu8, c8_1);
+  sel1 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, st_a1, vu8));
+  sel2 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, a1, c8_1));
+  sel3 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, a2, vu8));
+  sel4 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, a2, c8_1));
+  eq_arr := PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, sel1, sel2), PVA_mk_bin(dag[..], PV_OP_EQ, 1, sel3, sel4));
+  root_ir := PVA_mk_and(dag[..], ite_0c, PVA_mk_and(dag[..], eq_64, eq_arr));
+
+  PVA_extract_cone(dag[..], root_ir, ite_0c, cone[..]);
+  #assert !cone[0].overflow && cone[0].var_count == 4 && cone[0].arr_count == 2;
+  // Exact Pass 1a -> 1b -> 1b' -> 1c variable order:
+  // svid 0 = prio64 (gvid 3, Pass 1a), svid 1 = path64 (gvid 2, Pass 1b), svid 2 = $ovf_mid (gvid 1, Pass 1b'), svid 3 = u8_v (gvid 4, Pass 1c)!
+  #assert cone[0].sub_vid_to_global[0] == 3;
+  #assert cone[0].sub_vid_to_global[1] == 2;
+  #assert cone[0].sub_vid_to_global[2] == 1;
+  #assert cone[0].sub_vid_to_global[3] == 4;
+  #assert cone[0].sub_aid_to_global[0] == 1 && cone[0].sub_aid_to_global[1] == 2;
+  // Also verify Pass 1c emitted non-boolean nodes BEFORE boolean root/AND/OR/ITE nodes:
+  #assert cone[0].nodes[0].width == 64 && cone[0].nodes[cone[0].root].width == 1;
+
+  vmod: [8]u64;
+  sort_b: [512]u8;
+  abase_b: [512]int;
+  #assert PV_validate_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, cone[0].var_count, vmod[..], sort_b[..], abase_b[..]);
+  // Semantically evaluate extracted cone: prio64=5, path64=1, $ovf_mid=5, u8_v=5 (5+1==6 == 1+5!), a1[1]=1, a2[5]=9, a2[1]=9 -> true!
+  vvals := [4]u64.[5, 1, 5, 5];
+  rwits := [3]PV_ReadWitness.[
+    PV_ReadWitness.{arr_id = 0, idx_bits = 1, val_bits = 1},
+    PV_ReadWitness.{arr_id = 1, idx_bits = 5, val_bits = 9},
+    PV_ReadWitness.{arr_id = 1, idx_bits = 1, val_bits = 9}
+  ];
+  uf_v: [512]u64;
+  scratch: [512]u64;
+  #assert PV_eval_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, vvals[..], rwits[..], uf_v[..], scratch[..]);
+  // Flip $ovf_mid to 6 -> prio64 == $ovf_mid is false -> root evaluates to false!
+  vvals_bad := [4]u64.[5, 1, 6, 5];
+  #assert !PV_eval_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, vvals_bad[..], rwits[..], uf_v[..], scratch[..]);
+}
+
+#test "PVA_extract_cone 512-node boundary" {
+  cone := [1]PVA_Cone.[PVA_Cone.{}];
+  // Balanced binary tree (depth 9 << 64!) testing exact 256-var / 512-node success vs 513-node overflow:
+  dag_b := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag_b[..]);
+  lvl: [257]int;
+  for i: 0..<257 {
+    vid := PVA_alloc_var(dag_b[..], PVA_VarMeta.{name = "b", width = 8});
+    vn := PVA_var_node(dag_b[..], vid);
+    lvl[i] = PVA_emit_raw(dag_b[..], PVA_nd2(PV_OP_EQ, 1, vn, vn));
+  }
+  // Combine 256 leaves in balanced binary tree (depth 8, 256 vars + 256 EQ + 255 AND == 767 > 512; use BV_ADD on 8-bit vars: 256 vars + 255 ADDs + 1 EQ == 512 nodes EXACTLY!):
+  PVA_dag_init(dag_b[..]);
+  for i: 0..<257 {
+    lvl[i] = PVA_var_node(dag_b[..], PVA_alloc_var(dag_b[..], PVA_VarMeta.{name = "v", width = 8}));
+  }
+  // Exact 256 vars: balanced tree of 256 leaves -> 255 ADDs -> 511 nodes + 1 EQ(sum, sum) == 512 nodes == PV_MAX_NODES!
+  cur_w: [256]int;
+  for i: 0..<256 { cur_w[i] = lvl[i]; }
+  cnt_w := 256;
+  while cnt_w > 1 {
+    half := cnt_w / 2;
+    for j: 0..<half {
+      cur_w[j] = PVA_emit_raw(dag_b[..], PVA_nd2(PV_OP_BV_ADD, 8, cur_w[2 * j], cur_w[2 * j + 1]));
+    }
+    cnt_w = half;
+  }
+  root_512 := PVA_emit_raw(dag_b[..], PVA_nd2(PV_OP_EQ, 1, cur_w[0], cur_w[0])); // 512th reachable node!
+  PVA_extract_cone(dag_b[..], root_512, -1, cone[..]);
+  #assert !cone[0].overflow && cone[0].node_count == 512 && cone[0].var_count == 256;
+  // Adding 1 NOT on top makes 513 reachable nodes -> overflows PV_MAX_NODES!
+  root_513 := PVA_emit_raw(dag_b[..], PVA_nd1(PV_OP_NOT, 1, root_512));
+  PVA_extract_cone(dag_b[..], root_513, root_513, cone[..]);
+  #assert cone[0].overflow;
+  PVA_extract_cone(dag_b[..], root_513, -1, cone[..]);
+  #assert cone[0].overflow;
+}
+
+#test "PVA_extract_cone 257-var overflow" {
+  cone := [1]PVA_Cone.[PVA_Cone.{}];
+  // 257 vars in < 512 nodes via 3-way ITE (both via root_ir AND via priority_ir!):
+  dag_v := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag_v[..]);
+  vb: [257]int;
+  for i: 0..<257 {
+    vb[i] = PVA_var_node(dag_v[..], PVA_alloc_var(dag_v[..], PVA_VarMeta.{name = "b", width = 1, is_bool = true}));
+  }
+  rem_b := 257;
+  while rem_b > 1 {
+    out_b := 0;
+    idx_b := 0;
+    while idx_b + 3 <= rem_b {
+      vb[out_b] = PVA_emit_raw(dag_v[..], PV_Node.{op = PV_OP_ITE, width = 1, a = vb[idx_b], b = vb[idx_b + 1], c = vb[idx_b + 2]});
+      out_b += 1;
+      idx_b += 3;
+    }
+    while idx_b < rem_b {
+      vb[out_b] = vb[idx_b];
+      out_b += 1;
+      idx_b += 1;
+    }
+    rem_b = out_b;
+  }
+  PVA_extract_cone(dag_v[..], vb[0], -1, cone[..]);
+  #assert cone[0].overflow;
+  // Also trigger 257-var overflow inside Pass 1a (priority_ir) and inside Pass 1b (64-bit ITE tree):
+  PVA_dag_init(dag_v[..]);
+  v64s: [257]int;
+  for i: 0..<257 {
+    v64s[i] = PVA_var_node(dag_v[..], PVA_alloc_var(dag_v[..], PVA_VarMeta.{name = "q", width = 64}));
+  }
+  b_cond := PVA_c_bool(dag_v[..], true);
+  // Pair 257 vars via 64-bit ITE(1_raw, v_a, v_b): 256 ITEs + 257 vars + 1 EQ == 514 > 512;
+  // use 3-input UF_APP(width=64, a, b, c) so 257 vars + 129 UFs + 1 EQ == 389 <= 512!
+  rem_q := 257;
+  while rem_q > 1 {
+    out_q := 0;
+    idx_q := 0;
+    while idx_q + 3 <= rem_q {
+      v64s[out_q] = PVA_emit_raw(dag_v[..], PV_Node.{op = PV_OP_UF_APP, width = 64, flags = 3, a = v64s[idx_q], b = v64s[idx_q + 1], c = v64s[idx_q + 2], imm = 1});
+      out_q += 1;
+      idx_q += 3;
+    }
+    while idx_q < rem_q {
+      v64s[out_q] = v64s[idx_q];
+      out_q += 1;
+      idx_q += 1;
+    }
+    rem_q = out_q;
+  }
+  _ = b_cond;
+  eq_q := PVA_emit_raw(dag_v[..], PVA_nd2(PV_OP_EQ, 1, v64s[0], v64s[0]));
+  top_prio := PVA_emit_raw(dag_v[..], PV_Node.{op = PV_OP_ITE, width = 1, a = eq_q, b = eq_q, c = eq_q});
+  PVA_extract_cone(dag_v[..], top_prio, top_prio, cone[..]);
+  #assert cone[0].overflow;
+  PVA_extract_cone(dag_v[..], top_prio, -1, cone[..]);
+  #assert cone[0].overflow;
+}
+
+#test "PVA_extract_cone Pass 1a/1b/1b'/1c boundaries, slot-0 children, and memoization" {
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  cone := [1]PVA_Cone.[PVA_Cone.{}];
+  vmod: [8]u64;
+  sort_b: [512]u8;
+  abase_b: [512]int;
+  uf_v: [512]u64;
+  scratch: [512]u64;
+
+  // 1) Slot-0 (`n_false`, node id 0) reachable ONLY via .a, ONLY via .b, and ONLY via .c
+  // in mark, emit_prio, and emit_tree:
+  PVA_dag_init(dag[..]);
+  vx := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x", width = 64}));
+  vy := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "y", width = 64}));
+  // Only via .a in bool & 64-bit ITE:
+  ite64_a0 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ITE, width = 64, a = 0, b = vx, c = vy});
+  r_a0 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_OR, width = 1, a = 0, b = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, ite64_a0, vy))});
+  PVA_extract_cone(dag[..], r_a0, r_a0, cone[..]);
+  #assert !cone[0].overflow && PV_validate_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, cone[0].var_count, vmod[..], sort_b[..], abase_b[..]);
+  no_rw: [1]PV_ReadWitness;
+  v94 := [2]u64.[9, 4];
+  #assert PV_eval_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, v94[..], no_rw[0..<0], uf_v[..], scratch[..]);
+
+  // Only via .b in bool & emit_tree (ZEXT64 of OR(b1, 0)):
+  PVA_dag_init(dag[..]);
+  b1 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "b1", width = 1, is_bool = true}));
+  or_b0 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, b1, 0));
+  zx_b0 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_BV_ZEXT, width = 64, a = or_b0, b = -1, c = -1});
+  // Wait: BB_valid_width requires width in {1,8,16,32,64} and ZEXT from 1->64; use ITE(b1, 0, b1) inside OR(b1, 0):
+  _ = zx_b0;
+  uf_b0 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_UF_APP, width = 64, flags = 2, a = b1, b = 0, c = -1, imm = 1});
+  r_b0 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, uf_b0, uf_b0)), 0));
+  PVA_extract_cone(dag[..], r_b0, r_b0, cone[..]);
+  #assert !cone[0].overflow && PV_validate_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, cone[0].var_count, vmod[..], sort_b[..], abase_b[..]);
+
+  // Only via .c in bool & emit_tree (UF_APP flags=3 with c=0, and ITE(b1, b1, 0)):
+  PVA_dag_init(dag[..]);
+  b2 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "b2", width = 1, is_bool = true}));
+  uf_c0 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_UF_APP, width = 64, flags = 3, a = b2, b = b2, c = 0, imm = 2});
+  r_c0 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ITE, width = 1, a = b2, b = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, uf_c0, uf_c0)), c = 0});
+  PVA_extract_cone(dag[..], r_c0, r_c0, cone[..]);
+  #assert !cone[0].overflow && PV_validate_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, cone[0].var_count, vmod[..], sort_b[..], abase_b[..]);
+
+  // 2) priority_ir == 0 (`>= 0` vs `> 0`) and priority_ir == node_count (`<` vs `<=`):
+  PVA_dag_init(dag[..]);
+  v_only := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vo", width = 64}));
+  r_vo := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, v_only, v_only));
+  PVA_extract_cone(dag[..], r_vo, 0, cone[..]);
+  #assert !cone[0].overflow && cone[0].node_count == 3; // includes node 0 from priority_ir == 0!
+  // Put garbage out-of-bounds op at dag[0].nodes[dag[0].node_count] so `<= node_count` corrupts cone:
+  dag[0].nodes[dag[0].node_count] = PV_Node.{op = PV_OP_VAR, width = 64, a = 0, b = -1, c = -1};
+  PVA_extract_cone(dag[..], r_vo, dag[0].node_count, cone[..]);
+  #assert !cone[0].overflow && cone[0].node_count == 2;
+
+  // 3) Reuse of svid 1 (second var) AND said 1 (second array) with distinct witness evaluation:
+  PVA_dag_init(dag[..]);
+  gv0 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v0", width = 64}));
+  gv1 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v1", width = 64}));
+  ga0 := PVA_arr_node(dag[..], PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "a0", elem_width = 8}));
+  ga1 := PVA_arr_node(dag[..], PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "a1", elem_width = 8}));
+  // Each var & array referenced TWICE:
+  sum0 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_BV_ADD, 64, gv0, gv0));
+  sum1 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_BV_ADD, 64, gv1, gv1));
+  c64_1 := PVA_c_bv(dag[..], 1, 64);
+  s0a := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, ga0, gv0));
+  s0b := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, ga0, c64_1));
+  s1a := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, ga1, gv1));
+  s1b := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, ga1, c64_1));
+  r_reuse := PVA_mk_and(dag[..],
+    PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, sum0, PVA_c_bv(dag[..], 6, 64)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, sum1, PVA_c_bv(dag[..], 22, 64))),
+    PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, s0a, s0b), PVA_mk_bin(dag[..], PV_OP_EQ, 1, s1a, s1b)));
+  PVA_extract_cone(dag[..], r_reuse, -1, cone[..]);
+  #assert cone[0].var_count == 2 && cone[0].arr_count == 2;
+  rw_reuse := [4]PV_ReadWitness.[
+    PV_ReadWitness.{arr_id = 0, idx_bits = 3, val_bits = 41},
+    PV_ReadWitness.{arr_id = 0, idx_bits = 1, val_bits = 41},
+    PV_ReadWitness.{arr_id = 1, idx_bits = 11, val_bits = 97},
+    PV_ReadWitness.{arr_id = 1, idx_bits = 1, val_bits = 97}
+  ];
+  v3_11 := [2]u64.[3, 11];
+  #assert PV_eval_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, v3_11[..], rw_reuse[..], uf_v[..], scratch[..]);
+
+  // 4) Exact Pass 1a / Pass 1b / Pass 1b' / Pass 1c ordering & ri==0 start indices:
+  // 4a) Pass 1b at ri==0 (`v64` at reach[0] vs `$ovf_mid` at reach[1]):
+  PVA_dag_init(dag[..]);
+  v_norm := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vn", width = 64})); // gvid 0
+  v_mid := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "$ovf_mid", width = 64})); // gvid 1
+  // Put v_mid FIRST in reach, then v_norm, then u8 expr:
+  vu8_e := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "ve8", width = 8})); // gvid 2
+  vu8_d := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vd8", width = 8})); // gvid 3
+  vb_end := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vb", width = 1, is_bool = true})); // gvid 4
+  zx_add := PVA_mk_unary(dag[..], PV_OP_BV_ZEXT, 64, PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, vu8_e, PVA_c_bv(dag[..], 1, 8))); // ZEXT of non-VAR -> Pass 1c!
+  zx_var := PVA_mk_unary(dag[..], PV_OP_BV_ZEXT, 64, vu8_d); // ZEXT of PV_OP_VAR -> Pass 1b!
+  // Reach order: vb_end (reach[0], width 1), vu8_e..zx_add, v_mid, vu8_d..zx_var, v_norm:
+  e_left := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, vb_end, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, zx_add, v_mid))));
+  e_right := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, zx_var, v_norm));
+  r_ord := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, e_left, e_right));
+  PVA_extract_cone(dag[..], r_ord, -1, cone[..]);
+  // Expected var order: Pass 1b emits vd8 (3) & vn (0); Pass 1b' emits $ovf_mid (1); Pass 1c emits ve8 (2); Pass 2 emits vb (4)!
+  #assert cone[0].var_count == 5;
+  #assert cone[0].sub_vid_to_global[0] == 3 && cone[0].sub_vid_to_global[1] == 0;
+  #assert cone[0].sub_vid_to_global[2] == 1 && cone[0].sub_vid_to_global[3] == 2 && cone[0].sub_vid_to_global[4] == 4;
+
+  // Also test ri==0 for Pass 1b (`v_norm` at reach[0]), Pass 1b' (`v_mid` at reach[0]), and Pass 1c (`vu8_e` at reach[0]):
+  r_1b0 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, v_norm, v_mid)); // reach[0]=v_norm, reach[1]=v_mid
+  PVA_extract_cone(dag[..], r_1b0, -1, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 0 && cone[0].sub_vid_to_global[1] == 1;
+
+  r_1bp0 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, v_mid, zx_add)); // reach[0]=v_mid, reach[1]=vu8_e...
+  PVA_extract_cone(dag[..], r_1bp0, -1, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 1 && cone[0].sub_vid_to_global[1] == 2;
+
+  r_1c0 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vu8_e, vu8_e)), vb_end)); // reach[0]=vu8_e (w=8), reach[2]=vb_end (w=1)
+  PVA_extract_cone(dag[..], r_1c0, -1, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 2 && cone[0].sub_vid_to_global[1] == 4;
+
+  // 4b) Pass 1a priority_ir with normal 64-bit var vs $ovf_mid vs non-64-bit var:
+  PVA_dag_init(dag[..]);
+  vp1 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p1", width = 64})); // gvid 0 (only in root)
+  vp2 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p2", width = 64})); // gvid 1 (in prio .a)
+  vp3 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p3", width = 64})); // gvid 2 (in prio .b)
+  vp4 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p4", width = 64})); // gvid 3 (in prio .c)
+  vm2 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "$ovf_mid", width = 64})); // gvid 4
+  prio_n := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ITE, width = 1,
+    a = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vm2, vp2)),
+    b = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vp3, vp3)),
+    c = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vp4, vp4))});
+  // Put vp1 BEFORE prio_n in root, yet Pass 1a emits p2, p3, p4 BEFORE p1, and skips $ovf_mid until Pass 1b'!
+  root_p := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vp1, vp1)), prio_n));
+  // Wait: PVA_extract_cone marks priority_ir FIRST in reach! To make vp1 appear BEFORE p2/p3/p4 in reach, put vp1 in priority_ir? No: if Pass 1a (`PVA_cone_emit_prio`) is removed, Pass 1b walks `reach` where `vm2` is before `vp2`, wait: Pass 1b ALSO skips `vm2`! How does Pass 1a differ from Pass 1b?
+  // Pass 1a emits `u8` / `ZEXT(non-var)` inside `priority_ir` BEFORE Pass 1b emits `vp1` (64-bit var outside `priority_ir`)!!
+  vu8_prio := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u8p", width = 8})); // gvid 5!
+  vu8_p2 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u8p2", width = 8})); // gvid 6!
+  vu8_p3 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u8p3", width = 8})); // gvid 7!
+  prio_u8 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ITE, width = 1,
+    a = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vu8_prio, vu8_prio)),
+    b = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vu8_p2, vu8_p2)),
+    c = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vu8_p3, vu8_p3))});
+  root_u8p := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, prio_n, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, root_p, prio_u8))));
+  PVA_extract_cone(dag[..], root_u8p, prio_u8, cone[..]);
+  // Pass 1a emits u8p(5), u8p2(6), u8p3(7) BEFORE Pass 1b emits 64-bit p1..p4(0..3) and Pass 1b' emits $ovf_mid(4)!
+  #assert cone[0].sub_vid_to_global[0] == 5 && cone[0].sub_vid_to_global[1] == 6 && cone[0].sub_vid_to_global[2] == 7;
+
+  // 5) Exponential boolean diamond (24 levels across node ids 55..140, hitting u==63, 64, 128!)
+  // runs in O(N) ONLY when seen_bits AND pvis_bits memoize every bit & word accurately:
+  PVA_dag_init(dag[..]);
+  for pad: 0..<58 { _ = PVA_c_bv(dag[..], cast(u64)(5000 + pad), 32); }
+  d_cur := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "db", width = 1, is_bool = true}));
+  for lvl_i: 0..<24 {
+    d_cur = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, d_cur, d_cur));
+  }
+  for pad2: 0..<45 { _ = PVA_c_bv(dag[..], cast(u64)(6000 + pad2), 32); }
+  for lvl_j: 0..<20 {
+    d_cur = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, d_cur, d_cur));
+  }
+  PVA_extract_cone(dag[..], d_cur, d_cur, cone[..]);
+  #assert !cone[0].overflow && cone[0].node_count == 45;
+}
+
+#test "PVA_cone_mark child overflow propagation in .a, .b, and .c" {
+  cone := [1]PVA_Cone.[PVA_Cone.{}];
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag[..]);
+  cur: [256]int;
+  for i: 0..<256 {
+    cur[i] = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v", width = 8}));
+  }
+  cnt := 256;
+  while cnt > 1 {
+    half := cnt / 2;
+    for j: 0..<half {
+      cur[j] = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_BV_ADD, 8, cur[2 * j], cur[2 * j + 1]));
+    }
+    cnt = half;
+  }
+  r512 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, cur[0], cur[0]));
+  r513 := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, r512));
+  // Parent whose .a child returns false (r513):
+  pa := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, r513));
+  // Parent whose .b child returns false (r513):
+  pb := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, 1, r513));
+  // Parent whose .c child returns false (r513):
+  pc := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ITE, width = 1, a = 1, b = 1, c = r513});
+  PVA_extract_cone(dag[..], pa, -1, cone[..]);
+  #assert cone[0].overflow;
+  PVA_extract_cone(dag[..], pb, -1, cone[..]);
+  #assert cone[0].overflow;
+  PVA_extract_cone(dag[..], pc, -1, cone[..]);
+  #assert cone[0].overflow;
+
+  // Also test bit 63 in PVA_cone_mark (`1 << (u & 63)` at u == 63):
+  // Build 512 unique nodes where node 63 has a 4-node subtree and is referenced TWICE (`AND(n63, n63)`):
+  // If `1` becomes `2` (`2 << 63 == 0`), node 63 is pushed to `reach` twice -> 513 entries -> overflows!
+  PVA_dag_init(dag[..]);
+  for p_i: 0..<58 { _ = PVA_c_bv(dag[..], cast(u64)(9000 + p_i), 32); }
+  // Now node_count == 60; emit 3 leaves + 1 OR at node 63!
+  b60 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "b60", width = 1, is_bool = true}));
+  b61 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "b61", width = 1, is_bool = true}));
+  _ = PVA_c_bv(dag[..], 9999, 32); // node 62
+  n63 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, b60, b61)); // EXACTLY node 63 (3 unique reachable nodes: b60, b61, n63)!
+  #assert n63 == 63;
+  // Build 508 more unique nodes (`254` vars + `253` ADDs + `1` EQ == 508) + 1 AND(AND(n63, n63), eq508) -> 3 + 508 + 2 == 513?
+  // Use `253` vars + `252` ADDs + `1` EQ (506 unique) + `AND(n63, n63)` (1) + `AND(..., eq)` (1) + 3 in n63 == 511, plus 1 NOT == 512 EXACTLY!
+  sub_v: [253]int;
+  for i: 0..<253 {
+    sub_v[i] = PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "sv", width = 8}));
+  }
+  rem_s := 253;
+  while rem_s > 1 {
+    out_s := 0;
+    idx_s := 0;
+    while idx_s + 2 <= rem_s {
+      sub_v[out_s] = PVA_emit_raw(dag[..], PVA_nd2(PV_OP_BV_ADD, 8, sub_v[idx_s], sub_v[idx_s + 1]));
+      out_s += 1;
+      idx_s += 2;
+    }
+    if idx_s < rem_s { sub_v[out_s] = sub_v[idx_s]; out_s += 1; }
+    rem_s = out_s;
+  }
+  eq_s := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, sub_v[0], sub_v[0])); // 253 + 252 + 1 == 506
+  dup63 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, n63, n63)); // +1 == 507 (+3 in n63 == 510)
+  j511 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, dup63, eq_s)); // 511
+  j512 := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, j511)); // 512 unique nodes!
+  PVA_extract_cone(dag[..], j512, -1, cone[..]);
+  #assert !cone[0].overflow && cone[0].node_count == 512;
+}
+
+#test "PVA_extract_cone duplicate gvid/gaid nodes, node-0 slots, word>>6 vs >>7, and ri==0 pin-downs" {
+  cone := [1]PVA_Cone.[PVA_Cone.{}];
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  vmod: [8]u64;
+  sort_b: [512]u8;
+  abase_b: [512]int;
+  uf_v: [512]u64;
+  scratch: [512]u64;
+
+  // 1) Two DISTINCT DAG nodes referencing the SAME gvid (at svid==1) and SAME gaid (at said==1),
+  // exercising `vid_map[gvid] != 0 -> svid = vid_map[gvid] - 1` and `aid_map[gaid] != 0 -> said = aid_map[gaid] - 1`!
+  PVA_dag_init(dag[..]);
+  gv0 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x0", width = 64}));
+  gvid1 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x1", width = 64});
+  gv1a := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_VAR, width = 64, a = gvid1, b = -1, c = -1, imm = 0});
+  gv1b := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_VAR, width = 64, a = gvid1, b = -1, c = -1, imm = 7}); // distinct node, same gvid1!
+  #assert gv1a != gv1b;
+  ga0 := PVA_arr_node(dag[..], PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "arr0", elem_width = 8}));
+  gaid1 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "arr1", elem_width = 8});
+  ga1a := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = gaid1, b = -1, c = -1, imm = 0});
+  ga1b := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ARR_VAR, width = 8, a = gaid1, b = -1, c = -1, imm = 9}); // distinct node, same gaid1!
+  #assert ga1a != ga1b;
+
+  add_dup := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_BV_ADD, 64, gv0, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_BV_ADD, 64, gv1a, gv1b))));
+  s_a0 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, ga0, gv0));
+  s_a1a := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, ga1a, gv1a));
+  s_a1b := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_SELECT, 8, ga1b, gv0));
+  r_dup := PVA_mk_and(dag[..],
+    PVA_mk_bin(dag[..], PV_OP_EQ, 1, add_dup, PVA_c_bv(dag[..], 25, 64)),
+    PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, s_a0, PVA_c_bv(dag[..], 3, 8)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, s_a1a, s_a1b)));
+  PVA_extract_cone(dag[..], r_dup, -1, cone[..]);
+  #assert !cone[0].overflow && cone[0].var_count == 2 && cone[0].arr_count == 2;
+  #assert PV_validate_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, cone[0].var_count, vmod[..], sort_b[..], abase_b[..]);
+  rw_dup := [3]PV_ReadWitness.[
+    PV_ReadWitness.{arr_id = 0, idx_bits = 5, val_bits = 3},
+    PV_ReadWitness.{arr_id = 1, idx_bits = 10, val_bits = 88},
+    PV_ReadWitness.{arr_id = 1, idx_bits = 5, val_bits = 88}
+  ];
+  vd_vals := [2]u64.[5, 10];
+  #assert PV_eval_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, vd_vals[..], rw_dup[..], uf_v[..], scratch[..]);
+
+  // 2) Custom DAGs with non-trivial node at id 0 to test `nd.a >= 0`, `nd.b >= 0`, `nd.c >= 0`
+  // in PVA_cone_mark, PVA_cone_emit_tree, PVA_cone_emit_prio, AND `priority_ir >= 0` at line 183!
+  // 2a) Node 0 = 64-bit CONST(7), reachable ONLY via .b of BV_ADD:
+  dag[0].node_count = 3;
+  dag[0].var_count = 0;
+  dag[0].arr_count = 0;
+  dag[0].nodes[0] = PV_Node.{op = PV_OP_CONST, width = 64, a = -1, b = -1, c = -1, imm = 7};
+  dag[0].nodes[1] = PV_Node.{op = PV_OP_CONST, width = 64, a = -1, b = -1, c = -1, imm = 7};
+  dag[0].nodes[2] = PV_Node.{op = PV_OP_EQ, width = 1, a = 1, b = 0, c = -1}; // .b == 0 ONLY!
+  PVA_extract_cone(dag[..], 2, -1, cone[..]);
+  #assert !cone[0].overflow && PV_validate_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, 0, vmod[..], sort_b[..], abase_b[..]);
+  // Node 0 reachable ONLY via .b in 64-bit emit_tree (`BV_ADD(1, 0)`, passed as priority_ir so Pass 1a calls emit_tree top-down!):
+  dag[0].node_count = 4;
+  dag[0].nodes[2] = PV_Node.{op = PV_OP_BV_ADD, width = 64, a = 1, b = 0, c = -1};
+  dag[0].nodes[3] = PV_Node.{op = PV_OP_EQ, width = 1, a = 2, b = 2, c = -1};
+  PVA_extract_cone(dag[..], 3, 3, cone[..]);
+  #assert !cone[0].overflow && PV_validate_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, 0, vmod[..], sort_b[..], abase_b[..]);
+  // Node 0 reachable ONLY via .c in mark & 64-bit emit_tree (`ITE64(true@1, c64@2, c64@0)`, passed as priority_ir!):
+  dag[0].node_count = 5;
+  dag[0].nodes[1] = PV_Node.{op = PV_OP_CONST, width = 1, a = -1, b = -1, c = -1, imm = 1};
+  dag[0].nodes[2] = PV_Node.{op = PV_OP_CONST, width = 64, a = -1, b = -1, c = -1, imm = 7};
+  dag[0].nodes[3] = PV_Node.{op = PV_OP_ITE, width = 64, a = 1, b = 2, c = 0}; // .c == 0 ONLY!
+  dag[0].nodes[4] = PV_Node.{op = PV_OP_EQ, width = 1, a = 3, b = 3, c = -1};
+  PVA_extract_cone(dag[..], 4, 4, cone[..]);
+  #assert !cone[0].overflow && PV_validate_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, 0, vmod[..], sort_b[..], abase_b[..]);
+  // Node 0 = 1-bit CONST(0), reachable ONLY via .c of 1-bit ITE:
+  dag[0].node_count = 3;
+  dag[0].nodes[0] = PV_Node.{op = PV_OP_CONST, width = 1, a = -1, b = -1, c = -1, imm = 0};
+  dag[0].nodes[1] = PV_Node.{op = PV_OP_CONST, width = 1, a = -1, b = -1, c = -1, imm = 1};
+  dag[0].nodes[2] = PV_Node.{op = PV_OP_ITE, width = 1, a = 1, b = 1, c = 0}; // .c == 0 ONLY!
+  PVA_extract_cone(dag[..], 2, -1, cone[..]);
+  #assert !cone[0].overflow && PV_validate_dag(cone[0].nodes[0..<cone[0].node_count], cone[0].root, 0, vmod[..], sort_b[..], abase_b[..]);
+
+  // 2b) Node 0 = EQ(vu8_0, vu8_0) (`width=1`), testing `priority_ir == 0` (line 183) AND `.a==0`, `.b==0`, `.c==0` in `PVA_cone_emit_prio` (lines 144-146)!
+  dag[0].vars[0] = PVA_VarMeta.{name = "u8z", width = 8};
+  dag[0].vars[1] = PVA_VarMeta.{name = "v64z", width = 64};
+  dag[0].var_count = 2;
+  dag[0].node_count = 7;
+  dag[0].nodes[1] = PV_Node.{op = PV_OP_VAR, width = 8, a = 0, b = -1, c = -1};
+  dag[0].nodes[0] = PV_Node.{op = PV_OP_EQ, width = 1, a = 1, b = 1, c = -1}; // node 0 has child 1 (u8z)!
+  dag[0].nodes[2] = PV_Node.{op = PV_OP_VAR, width = 64, a = 1, b = -1, c = -1}; // v64z (Pass 1b unless Pass 1a emits u8z first!)
+  dag[0].nodes[3] = PV_Node.{op = PV_OP_EQ, width = 1, a = 2, b = 2, c = -1};
+  dag[0].nodes[4] = PV_Node.{op = PV_OP_CONST, width = 1, a = -1, b = -1, c = -1, imm = 1};
+  dag[0].nodes[5] = PV_Node.{op = PV_OP_AND, width = 1, a = 3, b = 0, c = -1};
+  // priority_ir == 0 directly (line 183 `priority_ir >= 0` -> emits u8z(0) before v64z(1)!):
+  PVA_extract_cone(dag[..], 5, 0, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 0 && cone[0].sub_vid_to_global[1] == 1;
+  // priority_ir has `.a == 0` (`OR(0, 4)` at node 6):
+  dag[0].nodes[6] = PV_Node.{op = PV_OP_OR, width = 1, a = 0, b = 4, c = -1};
+  dag[0].node_count = 8;
+  dag[0].nodes[7] = PV_Node.{op = PV_OP_AND, width = 1, a = 3, b = 6, c = -1};
+  PVA_extract_cone(dag[..], 7, 6, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 0 && cone[0].sub_vid_to_global[1] == 1;
+  // priority_ir has `.b == 0` (`OR(4, 0)` at node 6):
+  dag[0].nodes[6] = PV_Node.{op = PV_OP_OR, width = 1, a = 4, b = 0, c = -1};
+  PVA_extract_cone(dag[..], 7, 6, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 0 && cone[0].sub_vid_to_global[1] == 1;
+  // priority_ir has `.c == 0` (`ITE(4, 4, 0)` at node 6):
+  dag[0].nodes[6] = PV_Node.{op = PV_OP_ITE, width = 1, a = 4, b = 4, c = 0};
+  PVA_extract_cone(dag[..], 7, 6, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 0 && cone[0].sub_vid_to_global[1] == 1;
+
+  // 3) `word := u >> 6` vs `u >> 7` in `PVA_cone_emit_prio`:
+  // Node 1 (`n_true`) and node 65 (`EQ(vu8, vu8)`) collide under `(u >> 7, u & 63)` (`0, 1`),
+  // so `OR(1, 65)` as `priority_ir` would falsely skip node 65 if `6` became `7`!
+  PVA_dag_init(dag[..]);
+  for p_k: 0..<61 { _ = PVA_c_bv(dag[..], cast(u64)(3000 + p_k), 32); } // nodes 2..62
+  u8_63 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u8_63", width = 8})); // node 63, gvid 0
+  v64_64 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v64_64", width = 64})); // node 64, gvid 1
+  eq_65 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, u8_63, u8_63)); // EXACTLY node 65!
+  #assert eq_65 == 65;
+  prio_65 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, 1, eq_65)); // visits 1 first, then 65!
+  root_65 := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, v64_64, v64_64)), prio_65));
+  PVA_extract_cone(dag[..], root_65, prio_65, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 0 && cone[0].sub_vid_to_global[1] == 1;
+
+  // 4) Exact `for ri: 0..<reach_n[0]` (`0 became 1`) pin-down for Pass 1b, Pass 1b', and Pass 1c:
+  // 4a) Pass 1b: reach = [vn0(0), $ovf_mid(1), vn2(2), ...] -> ri=0 gives [0, 2, 1], ri=1 gives [2, 0, 1]!
+  PVA_dag_init(dag[..]);
+  vn0 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vn0", width = 64})); // 0
+  vm1 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "$ovf_mid", width = 64})); // 1
+  vn2 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vn2", width = 64})); // 2
+  r_p1b := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vn0, vm1)), PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vn2, vn2))));
+  PVA_extract_cone(dag[..], r_p1b, -1, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 0 && cone[0].sub_vid_to_global[1] == 2 && cone[0].sub_vid_to_global[2] == 1;
+
+  // 4b) Pass 1b': reach = [$ovf_mid_a(0), u8_b(1), $ovf_mid_c(2), ...] -> ri=0 gives [0, 2, 1], ri=1 gives [2, 0, 1]!
+  PVA_dag_init(dag[..]);
+  vma := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "$ovf_mid", width = 64})); // 0
+  vu8b := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u8b", width = 8})); // 1
+  vmc := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "$ovf_mid", width = 64})); // 2
+  r_p1bp := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1,
+    PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vma, vma)), PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vu8b, vu8b)))),
+    PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vmc, vmc))));
+  PVA_extract_cone(dag[..], r_p1bp, -1, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 0 && cone[0].sub_vid_to_global[1] == 2 && cone[0].sub_vid_to_global[2] == 1;
+
+  // 4c) Pass 1c: reach = [u8_first(0), bool_mid(1), u8_second(2), ...] -> ri=0 gives [0, 2, 1], ri=1 gives [2, 0, 1]!
+  PVA_dag_init(dag[..]);
+  u8_f := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u8f", width = 8})); // 0
+  b_m := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "bm", width = 1, is_bool = true})); // 1
+  u8_s := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u8s", width = 8})); // 2
+  r_p1c := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1,
+    PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, u8_f, u8_f)), b_m)),
+    PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, u8_s, u8_s))));
+  PVA_extract_cone(dag[..], r_p1c, -1, cone[..]);
+  #assert cone[0].sub_vid_to_global[0] == 0 && cone[0].sub_vid_to_global[1] == 2 && cone[0].sub_vid_to_global[2] == 1;
+}

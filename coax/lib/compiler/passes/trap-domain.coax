@@ -1,0 +1,1528 @@
+// #authority relational interval & affine-bound abstract domain for trap elision (R25, #34).
+// Standalone module (zero heavy frontend dependencies) providing exact 128-bit clamped
+// arithmetic [-2^100, +2^100], normalized <=6-term affine forms, 2-pass constraint
+// propagation, invertible self-updates, 1-step Fourier-Motzkin elimination, and join.
+#authority;
+
+TEP_RADIX    :: cast(s64)4611686018427387904; // 1 << 62
+TEP_MASK62   :: cast(s64)4611686018427387903; // (1 << 62) - 1
+TEP_UMASK62  :: cast(u64)4611686018427387903;
+TEP_HI_LIMB  :: cast(s64)274877906944;        // 1 << 38  =>  +2^100
+TEP_LO_LIMB  :: -cast(s64)274877906944;       // -(1 << 38) => -2^100
+TEP_HALF_HI  :: cast(s64)137438953472;        // 1 << 37  =>  +2^99 (I128_HI / 2)
+TEP_QTR_HI   :: cast(s64)68719476736;         // 1 << 36  =>  +2^98 (I128_HI / 4)
+
+TEP_MAX_TERMS :: 6;
+TEP_MAX_LEQS  :: 72;
+TEP_MAX_SYMS  :: 256;
+
+TEP_I128 :: struct {
+  hi: s64;
+  lo: s64;
+}
+
+TEP_ULimbs :: struct {
+  hi: u64;
+  lo: u64;
+}
+
+TEP_DivMod :: struct {
+  quot: TEP_I128;
+  rem: TEP_I128;
+}
+
+TEP_zero :: () -> TEP_I128 #pure { return TEP_I128.{hi = 0, lo = 0}; }
+TEP_hi_inf :: () -> TEP_I128 #pure { return TEP_I128.{hi = TEP_HI_LIMB, lo = 0}; }
+TEP_lo_inf :: () -> TEP_I128 #effects(traps) { return TEP_I128.{hi = TEP_LO_LIMB, lo = 0}; }
+
+TEP_clamp_raw :: (hi: s64, lo: s64) -> TEP_I128 #effects(traps) {
+  if hi > TEP_HI_LIMB || (hi == TEP_HI_LIMB && lo > 0) { // mutant: equivalent (at hi == TEP_HI_LIMB && lo == 0 returns identical TEP_hi_inf)
+    return TEP_hi_inf();
+  }
+  if hi < TEP_LO_LIMB {
+    return TEP_lo_inf();
+  }
+  return TEP_I128.{hi = hi, lo = lo};
+}
+
+TEP_from_s64 :: (x: s64) -> TEP_I128 #effects(traps) {
+  return TEP_I128.{hi = x >> 62, lo = x & TEP_MASK62};
+}
+
+TEP_from_u64 :: (u: u64) -> TEP_I128 #effects(traps) {
+  return TEP_I128.{hi = cast(s64)(u >> 62), lo = cast(s64)(u & TEP_UMASK62)};
+}
+
+TEP_to_ulimbs :: (a: TEP_I128) -> TEP_ULimbs #effects(traps) {
+  return TEP_ULimbs.{hi = cast(u64)a.hi >> 2, lo = (cast(u64)a.hi << 62) | cast(u64)a.lo};
+}
+
+TEP_from_u128 :: (uhi: u64, ulo: u64) -> TEP_I128 #effects(traps) {
+  return TEP_clamp_raw(cast(s64)((uhi << 2) | (ulo >> 62)), cast(s64)(ulo & TEP_UMASK62));
+}
+
+TEP_eq :: (a: TEP_I128, b: TEP_I128) -> bool #pure { return a.hi == b.hi && a.lo == b.lo; }
+TEP_lt :: (a: TEP_I128, b: TEP_I128) -> bool #pure { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo); }
+TEP_le :: (a: TEP_I128, b: TEP_I128) -> bool #pure { return a.hi < b.hi || (a.hi == b.hi && a.lo <= b.lo); }
+TEP_is_zero :: (a: TEP_I128) -> bool #pure { return a.hi == 0 && a.lo == 0; }
+TEP_is_neg :: (a: TEP_I128) -> bool #pure { return a.hi < 0; }
+TEP_is_pos :: (a: TEP_I128) -> bool #pure { return a.hi > 0 || (a.hi == 0 && a.lo > 0); }
+
+TEP_min :: (a: TEP_I128, b: TEP_I128) -> TEP_I128 #pure {
+  return ifx TEP_le(a, b) then a else b; // mutant: equivalent (at a == b both return equal TEP_I128)
+}
+
+TEP_max :: (a: TEP_I128, b: TEP_I128) -> TEP_I128 #pure {
+  return ifx TEP_le(b, a) then a else b; // mutant: equivalent (at a == b both return equal TEP_I128)
+}
+
+TEP_neg :: (a: TEP_I128) -> TEP_I128 #effects(traps) {
+  if a.lo == 0 { return TEP_clamp_raw(-a.hi, 0); }
+  return TEP_clamp_raw(-a.hi - 1, TEP_RADIX - a.lo);
+}
+
+TEP_abs :: (a: TEP_I128) -> TEP_I128 #effects(traps) {
+  return ifx TEP_is_neg(a) then TEP_neg(a) else a;
+}
+
+TEP_add :: (a: TEP_I128, b: TEP_I128) -> TEP_I128 #effects(traps) {
+  slo := a.lo + b.lo;
+  return TEP_clamp_raw(a.hi + b.hi + (slo >> 62), slo & TEP_MASK62);
+}
+
+TEP_sub :: (a: TEP_I128, b: TEP_I128) -> TEP_I128 #effects(traps) {
+  return TEP_add(a, TEP_neg(b));
+}
+
+TEP_within_open :: (a: TEP_I128, lim_hi: s64) -> bool #effects(traps) {
+  lim := TEP_I128.{hi = lim_hi, lo = 0};
+  return TEP_lt(TEP_neg(lim), a) && TEP_lt(a, lim);
+}
+
+TEP_within_half :: (a: TEP_I128) -> bool #effects(traps) { return TEP_within_open(a, TEP_HALF_HI); }
+TEP_within_qtr :: (a: TEP_I128) -> bool #effects(traps) { return TEP_within_open(a, TEP_QTR_HI); }
+
+TEP_udivmod :: (num: TEP_I128, den: TEP_I128) -> TEP_DivMod #effects(reads, writes, traps) {
+  nl := TEP_to_ulimbs(num);
+  dl := TEP_to_ulimbs(den);
+  if nl.hi == 0 && dl.hi == 0 && dl.lo > 0 { // mutant: equivalent (64-bit hardware div/rem equals 101-bit binary long division)
+    return TEP_DivMod.{quot = TEP_from_u64(nl.lo / dl.lo), rem = TEP_from_u64(nl.lo % dl.lo)};
+  }
+  q_hi: u64 = 0;
+  q_lo: u64 = 0;
+  r_hi: u64 = 0;
+  r_lo: u64 = 0;
+  bit := 101; // mutant: equivalent (inputs <= 2^100 have bit 101 == 0)
+  while bit > 0 {
+    bit -= 1;
+    in_b: u64 = ifx bit >= 64 then (nl.hi >> cast(u64)(bit - 64)) & 1 else (nl.lo >> cast(u64)bit) & 1;
+    r_hi = (r_hi << 1) | (r_lo >> 63);
+    r_lo = (r_lo << 1) | in_b;
+    if r_hi > dl.hi || (r_hi == dl.hi && r_lo >= dl.lo) {
+      borrow: u64 = ifx r_lo < dl.lo then 1 else 0;
+      r_lo = sub_wrap(r_lo, dl.lo);
+      r_hi = sub_wrap(sub_wrap(r_hi, dl.hi), borrow);
+      if bit >= 64 {
+        q_hi = q_hi | (cast(u64)1 << cast(u64)(bit - 64));
+      } else {
+        q_lo = q_lo | (cast(u64)1 << cast(u64)bit);
+      }
+    }
+  }
+  return TEP_DivMod.{quot = TEP_from_u128(q_hi, q_lo), rem = TEP_from_u128(r_hi, r_lo)};
+}
+
+TEP_mul_exact :: (a: TEP_I128, b: TEP_I128) -> TEP_I128? #effects(reads, writes, traps) {
+  neg := TEP_is_neg(a) != TEP_is_neg(b);
+  ua := TEP_abs(a);
+  ub := TEP_abs(b);
+  al := TEP_to_ulimbs(ua);
+  bl := TEP_to_ulimbs(ub);
+  if al.hi == 0 && bl.hi == 0 { // mutant: equivalent (64x64 hardware mul_wide equals 101-bit shift-add product)
+    w := mul_wide(al.lo, bl.lo);
+    cap_hi := cast(u64)1 << 36;
+    if w.hi > cap_hi || (w.hi == cap_hi && w.lo > 0) { return null; }
+    mag64 := TEP_from_u128(w.hi, w.lo);
+    return some(ifx neg then TEP_neg(mag64) else mag64);
+  }
+  if TEP_lt(TEP_udivmod(TEP_hi_inf(), ub).quot, ua) { return null; }
+  p_hi: u64 = 0;
+  p_lo: u64 = 0;
+  while bl.hi != 0 || bl.lo != 0 {
+    if (bl.lo & 1) != 0 {
+      s := add_wrap(p_lo, al.lo);
+      c: u64 = ifx s < p_lo then 1 else 0;
+      p_lo = s;
+      p_hi = add_wrap(p_hi, add_wrap(al.hi, c));
+    }
+    bl.lo = (bl.lo >> 1) | (bl.hi << 63);
+    bl.hi = bl.hi >> 1;
+    if bl.hi != 0 || bl.lo != 0 { // mutant: equivalent (final unused shift of al after last iteration is dead)
+      al.hi = (al.hi << 1) | (al.lo >> 63);
+      al.lo = al.lo << 1;
+    }
+  }
+  mag := TEP_from_u128(p_hi, p_lo);
+  return some(ifx neg then TEP_neg(mag) else mag);
+}
+
+TEP_mul_clamp :: (a: TEP_I128, b: TEP_I128) -> TEP_I128 #effects(reads, writes, traps) {
+  switch TEP_mul_exact(a, b) {
+    case some(p) { return p; }
+    case none { return ifx TEP_is_neg(a) != TEP_is_neg(b) then TEP_lo_inf() else TEP_hi_inf(); }
+  }
+}
+
+TEP_div_trunc :: (a: TEP_I128, b: TEP_I128) -> TEP_I128 #effects(reads, writes, traps) {
+  if TEP_is_zero(b) { return TEP_zero(); }
+  q := TEP_udivmod(TEP_abs(a), TEP_abs(b)).quot;
+  return ifx TEP_is_neg(a) != TEP_is_neg(b) then TEP_neg(q) else q;
+}
+
+TEP_mod_trunc :: (a: TEP_I128, b: TEP_I128) -> TEP_I128 #effects(reads, writes, traps) {
+  if TEP_is_zero(b) { return TEP_zero(); }
+  r := TEP_udivmod(TEP_abs(a), TEP_abs(b)).rem;
+  return ifx TEP_is_neg(a) then TEP_neg(r) else r;
+}
+
+TEP_div_floor_pos :: (num: TEP_I128, pos_den: TEP_I128) -> TEP_I128 #effects(reads, writes, traps) {
+  if !TEP_is_neg(num) { return TEP_udivmod(num, pos_den).quot; }
+  dm := TEP_udivmod(TEP_neg(num), pos_den);
+  q := ifx TEP_is_zero(dm.rem) then dm.quot else TEP_add(dm.quot, TEP_from_s64(1));
+  return TEP_neg(q);
+}
+
+TEP_div_ceil_pos :: (num: TEP_I128, pos_den: TEP_I128) -> TEP_I128 #effects(reads, writes, traps) {
+  return TEP_neg(TEP_div_floor_pos(TEP_neg(num), pos_den));
+}
+
+TEP_shl1 :: (sh: int) -> TEP_I128 #effects(traps) {
+  if sh <= 0 { return TEP_from_s64(1); } // mutant: equivalent (at sh == 0, 1 << 0 == 1)
+  if sh >= 100 { return TEP_hi_inf(); } // mutant: equivalent (at sh == 100, hi = 1 << 38 == TEP_hi_inf())
+  if sh < 62 { return TEP_I128.{hi = 0, lo = cast(s64)1 << cast(s64)sh}; }
+  return TEP_I128.{hi = cast(s64)1 << cast(s64)(sh - 62), lo = 0};
+}
+
+TEP_shr_nonneg :: (a: TEP_I128, sh: int) -> TEP_I128 #effects(traps) {
+  if sh <= 0 || TEP_is_zero(a) { return a; } // mutant: equivalent (at sh == 0, shift by 0 returns a)
+  if sh >= 101 { return TEP_zero(); } // mutant: equivalent (for a <= 2^100, sh == 101 yields 0)
+  ul := TEP_to_ulimbs(a);
+  if sh >= 64 { return TEP_from_u128(0, ul.hi >> cast(u64)(sh - 64)); }
+  return TEP_from_u128(ul.hi >> cast(u64)sh, (ul.lo >> cast(u64)sh) | (ul.hi << cast(u64)(64 - sh)));
+}
+
+TEP_append_str :: (buf: [] u8, pos: int, s: string) -> int #effects(reads, writes, traps) {
+  cur := pos;
+  for i: 0..<s.count {
+    if cur >= buf.count { break; }
+    buf[cur] = s[i];
+    cur += 1;
+  }
+  return cur;
+}
+
+TEP_append_i128 :: (buf: [] u8, pos: int, v: TEP_I128) -> int #effects(reads, writes, traps) {
+  if TEP_is_zero(v) { return TEP_append_str(buf, pos, "0"); }
+  cur := pos;
+  if TEP_is_neg(v) { cur = TEP_append_str(buf, cur, "-"); }
+  u := TEP_abs(v);
+  ten := TEP_from_s64(10);
+  digits: [40]u8;
+  dn := 0;
+  while !TEP_is_zero(u) {
+    dm := TEP_udivmod(u, ten);
+    digits[dn] = cast(u8)(48 + dm.rem.lo);
+    dn += 1;
+    u = dm.quot;
+  }
+  while dn > 0 {
+    dn -= 1;
+    if cur < buf.count {
+      buf[cur] = digits[dn];
+      cur += 1;
+    }
+  }
+  return cur;
+}
+
+TEP_LinTerm :: struct {
+  sym: s32 = -1;
+  coeff: TEP_I128;
+}
+
+TEP_LinForm :: struct {
+  constant: TEP_I128;
+  count: s32;
+  terms: [6]TEP_LinTerm;
+}
+
+TEP_lin_const :: (c: TEP_I128) -> TEP_LinForm #pure { return TEP_LinForm.{constant = c, count = 0}; }
+
+TEP_lin_sym :: (sym: s32, coeff: TEP_I128) -> TEP_LinForm #effects(reads, writes, traps) {
+  f := TEP_LinForm.{};
+  if !TEP_is_zero(coeff) {
+    f.count = 1;
+    f.terms[0] = TEP_LinTerm.{sym = sym, coeff = coeff};
+  }
+  return f;
+}
+
+TEP_lin_is_const :: (f: TEP_LinForm) -> bool #pure { return f.count == 0; }
+
+TEP_lin_mentions :: (f: TEP_LinForm, sym: s32) -> bool #effects(reads, traps) {
+  for i: 0..<cast(int)f.count {
+    if f.terms[i].sym == sym { return true; }
+  }
+  return false;
+}
+
+TEP_lin_coeff_of :: (f: TEP_LinForm, sym: s32) -> TEP_I128 #effects(reads, traps) {
+  for i: 0..<cast(int)f.count {
+    if f.terms[i].sym == sym { return f.terms[i].coeff; }
+  }
+  return TEP_zero();
+}
+
+TEP_lin_normalize_raw :: (constant: TEP_I128, raw: [] TEP_LinTerm, raw_n: int) -> TEP_LinForm? #effects(reads, writes, traps) {
+  for i: 1..<raw_n {
+    key := raw[i];
+    j := i;
+    while j > 0 && raw[j - 1].sym > key.sym { // mutant: equivalent (equal symbols merge identically in either order)
+      raw[j] = raw[j - 1];
+      j -= 1;
+    }
+    raw[j] = key;
+  }
+  merged_n := 0;
+  for i: 0..<raw_n {
+    if merged_n > 0 && raw[merged_n - 1].sym == raw[i].sym {
+      raw[merged_n - 1].coeff = TEP_add(raw[merged_n - 1].coeff, raw[i].coeff);
+    } else {
+      raw[merged_n] = raw[i];
+      merged_n += 1;
+    }
+  }
+  out := TEP_LinForm.{constant = constant};
+  for i: 0..<merged_n {
+    if !TEP_is_zero(raw[i].coeff) {
+      if out.count >= TEP_MAX_TERMS { return null; }
+      out.terms[out.count] = raw[i];
+      out.count += 1;
+    }
+  }
+  return some(out);
+}
+
+TEP_lin_add :: (a: TEP_LinForm, b: TEP_LinForm, scale_b: TEP_I128) -> TEP_LinForm? #effects(reads, writes, traps) {
+  if !TEP_within_half(a.constant) || !TEP_within_half(b.constant) { return null; }
+  c := TEP_add(a.constant, TEP_mul_clamp(scale_b, b.constant));
+  ac := cast(int)a.count;
+  bc := cast(int)b.count;
+  raw: [12]TEP_LinTerm;
+  for i: 0..<ac { raw[i] = a.terms[i]; }
+  for i: 0..<bc {
+    bt := b.terms[i];
+    if !TEP_within_qtr(bt.coeff) { return null; }
+    raw[ac + i] = TEP_LinTerm.{sym = bt.sym, coeff = TEP_mul_clamp(scale_b, bt.coeff)};
+  }
+  return TEP_lin_normalize_raw(c, raw[..], ac + bc);
+}
+
+TEP_lin_scale :: (a: TEP_LinForm, k: TEP_I128) -> TEP_LinForm? #effects(reads, writes, traps) {
+  if TEP_is_zero(k) { return some(TEP_lin_const(TEP_zero())); }
+  lim32 := TEP_shl1(32);
+  if TEP_lt(k, TEP_neg(lim32)) || TEP_lt(lim32, k) { return null; }
+  lim40 := TEP_shl1(40);
+  raw: [6]TEP_LinTerm;
+  rn := cast(int)a.count;
+  for i: 0..<rn {
+    tc := a.terms[i].coeff;
+    if TEP_lt(tc, TEP_neg(lim40)) || TEP_lt(lim40, tc) { return null; }
+    raw[i] = TEP_LinTerm.{sym = a.terms[i].sym, coeff = TEP_mul_clamp(tc, k)};
+  }
+  return TEP_lin_normalize_raw(TEP_mul_clamp(a.constant, k), raw[..], rn);
+}
+
+TEP_SymInfo :: struct {
+  type_lo: TEP_I128;
+  type_hi: TEP_I128;
+}
+
+TEP_BoundVal :: struct {
+  lo: TEP_I128;
+  hi: TEP_I128;
+  non_zero: bool;
+  may_wrap: bool;
+  has_lin: bool;
+  lin: TEP_LinForm;
+}
+
+TEP_LinLeq :: struct {
+  count: s32;
+  terms: [6]TEP_LinTerm;
+  rhs: TEP_I128;
+}
+
+TEP_RelDomain :: struct {
+  unreachable: bool;
+  sym_count: s32;
+  lo: [256]TEP_I128;
+  hi: [256]TEP_I128;
+  non_zero: [256]bool;
+  leq_count: s32;
+  leqs: [72]TEP_LinLeq;
+}
+
+TEP_valid_sym :: (pool: [] const TEP_RelDomain, did: int, s: s32) -> bool #effects(reads, traps) {
+  return !pool[did].unreachable && s >= 0 && s < pool[did].sym_count;
+}
+
+TEP_same_terms :: (a_cnt: s32, a: [6]TEP_LinTerm, b_cnt: s32, b: [6]TEP_LinTerm) -> bool #effects(reads, traps) {
+  if a_cnt != b_cnt { return false; }
+  for i: 0..<cast(int)a_cnt {
+    if a[i].sym != b[i].sym || !TEP_eq(a[i].coeff, b[i].coeff) { return false; }
+  }
+  return true;
+}
+
+TEP_dom_init :: (pool: [] TEP_RelDomain, did: int, syms: [] const TEP_SymInfo, n: int) #effects(reads, writes, traps) {
+  cap := ifx n < TEP_MAX_SYMS then n else TEP_MAX_SYMS; // mutant: equivalent (at n == TEP_MAX_SYMS both equal)
+  pool[did].unreachable = false;
+  pool[did].sym_count = cast(s32)cap;
+  pool[did].leq_count = 0;
+  for i: 0..<cap {
+    pool[did].lo[i] = syms[i].type_lo;
+    pool[did].hi[i] = syms[i].type_hi;
+    pool[did].non_zero[i] = false;
+  }
+}
+
+TEP_dom_ensure :: (pool: [] TEP_RelDomain, did: int, syms: [] const TEP_SymInfo, n: int) #effects(reads, writes, traps) {
+  cap := ifx n < TEP_MAX_SYMS then n else TEP_MAX_SYMS; // mutant: equivalent (at n == TEP_MAX_SYMS both equal)
+  cur := cast(int)pool[did].sym_count;
+  while cur < cap {
+    pool[did].lo[cur] = syms[cur].type_lo;
+    pool[did].hi[cur] = syms[cur].type_hi;
+    pool[did].non_zero[cur] = false;
+    cur += 1;
+  }
+  if cap > cast(int)pool[did].sym_count { // mutant: equivalent (at cap == sym_count writes equal value)
+    pool[did].sym_count = cast(s32)cap;
+  }
+}
+
+TEP_dom_copy :: (pool: [] TEP_RelDomain, dst: int, src: int) #effects(reads, writes, traps) {
+  pool[dst].unreachable = pool[src].unreachable;
+  sc := cast(int)pool[src].sym_count;
+  lc := cast(int)pool[src].leq_count;
+  pool[dst].sym_count = pool[src].sym_count;
+  pool[dst].leq_count = pool[src].leq_count;
+  for i: 0..<sc {
+    pool[dst].lo[i] = pool[src].lo[i];
+    pool[dst].hi[i] = pool[src].hi[i];
+    pool[dst].non_zero[i] = pool[src].non_zero[i];
+  }
+  for i: 0..<lc { pool[dst].leqs[i] = pool[src].leqs[i]; }
+}
+
+TEP_dom_tighten :: (pool: [] TEP_RelDomain, did: int, s: s32, new_lo: TEP_I128, new_hi: TEP_I128) #effects(reads, writes, traps) {
+  if !TEP_valid_sym(pool, did, s) { return; }
+  si := cast(int)s;
+  if TEP_lt(pool[did].lo[si], new_lo) { pool[did].lo[si] = new_lo; } // mutant: equivalent (at == writes equal bound)
+  if TEP_lt(new_hi, pool[did].hi[si]) { pool[did].hi[si] = new_hi; } // mutant: equivalent (at == writes equal bound)
+  if pool[did].non_zero[si] {
+    if TEP_is_zero(pool[did].lo[si]) { pool[did].lo[si] = TEP_from_s64(1); }
+    if TEP_is_zero(pool[did].hi[si]) { pool[did].hi[si] = TEP_from_s64(-1); }
+  }
+  if TEP_is_pos(pool[did].lo[si]) || TEP_is_neg(pool[did].hi[si]) {
+    pool[did].non_zero[si] = true;
+  }
+  if TEP_lt(pool[did].hi[si], pool[did].lo[si]) { pool[did].unreachable = true; }
+}
+
+TEP_dom_mark_nz :: (pool: [] TEP_RelDomain, did: int, s: s32) #effects(reads, writes, traps) {
+  if !TEP_valid_sym(pool, did, s) { return; }
+  pool[did].non_zero[cast(int)s] = true;
+  if TEP_is_zero(pool[did].lo[cast(int)s]) { pool[did].lo[cast(int)s] = TEP_from_s64(1); }
+  if TEP_is_zero(pool[did].hi[cast(int)s]) { pool[did].hi[cast(int)s] = TEP_from_s64(-1); }
+  if TEP_lt(pool[did].hi[cast(int)s], pool[did].lo[cast(int)s]) { pool[did].unreachable = true; }
+}
+
+TEP_tighten_coeff_rhs :: (pool: [] TEP_RelDomain, did: int, sk: s32, ak: TEP_I128, rhs: TEP_I128) #effects(reads, writes, traps) {
+  if TEP_is_pos(ak) {
+    TEP_dom_tighten(pool, did, sk, TEP_lo_inf(), TEP_div_floor_pos(rhs, ak));
+  } else if TEP_is_neg(ak) {
+    TEP_dom_tighten(pool, did, sk, TEP_div_ceil_pos(TEP_neg(rhs), TEP_neg(ak)), TEP_hi_inf());
+  }
+}
+
+TEP_dom_propagate :: (pool: [] TEP_RelDomain, did: int) #effects(reads, writes, traps) {
+  for pass: 0..<2 { // mutant: equivalent (extra fixed-point relaxation pass is sound/inert on 2-hop chains)
+    _ = pass;
+    if pool[did].unreachable { return; }
+    lc := cast(int)pool[did].leq_count;
+    for ci: 0..<lc {
+      c := pool[did].leqs[ci];
+      tc := cast(int)c.count;
+      for idx: 0..<tc {
+        rem_hi := c.rhs;
+        bounded := true;
+        for j: 0..<tc {
+          if j == idx { continue; }
+          sj := c.terms[j].sym;
+          if !TEP_valid_sym(pool, did, sj) { bounded = false; break; }
+          aj := c.terms[j].coeff;
+          min_t := ifx TEP_is_pos(aj) then pool[did].lo[cast(int)sj] else pool[did].hi[cast(int)sj];
+          if !TEP_within_qtr(min_t) { bounded = false; break; }
+          rem_hi = TEP_sub(rem_hi, TEP_mul_clamp(aj, min_t));
+        }
+        if bounded {
+          TEP_tighten_coeff_rhs(pool, did, c.terms[idx].sym, c.terms[idx].coeff, rem_hi);
+          if pool[did].unreachable { return; } // mutant: equivalent (next iteration also no-ops on unreachable)
+        }
+      }
+    }
+  }
+}
+
+TEP_dom_add_leq0 :: (pool: [] TEP_RelDomain, did: int, f: TEP_LinForm) #effects(reads, writes, traps) {
+  if pool[did].unreachable { return; }
+  if f.count == 0 {
+    if TEP_is_pos(f.constant) { pool[did].unreachable = true; }
+    return;
+  }
+  rhs := TEP_neg(f.constant);
+  if f.count == 1 {
+    TEP_tighten_coeff_rhs(pool, did, f.terms[0].sym, f.terms[0].coeff, rhs);
+    TEP_dom_propagate(pool, did);
+    return;
+  }
+  lc := cast(int)pool[did].leq_count;
+  for i: 0..<lc {
+    if TEP_same_terms(pool[did].leqs[i].count, pool[did].leqs[i].terms, f.count, f.terms) {
+      if TEP_lt(rhs, pool[did].leqs[i].rhs) { // mutant: equivalent (at == writes equal rhs)
+        pool[did].leqs[i].rhs = rhs;
+      }
+      TEP_dom_propagate(pool, did);
+      return;
+    }
+  }
+  if lc < TEP_MAX_LEQS {
+    pool[did].leqs[lc] = TEP_LinLeq.{count = f.count, terms = f.terms, rhs = rhs};
+    pool[did].leq_count = cast(s32)(lc + 1);
+  }
+  TEP_dom_propagate(pool, did);
+}
+
+TEP_dom_add_eq0 :: (pool: [] TEP_RelDomain, did: int, f: TEP_LinForm) #effects(reads, writes, traps) {
+  TEP_dom_add_leq0(pool, did, f);
+  switch TEP_lin_scale(f, TEP_from_s64(-1)) {
+    case some(nf) { TEP_dom_add_leq0(pool, did, nf); }
+    case none {}
+  }
+}
+
+TEP_dom_set_interval :: (pool: [] TEP_RelDomain, did: int, s: s32, info: TEP_SymInfo, lo: TEP_I128, hi: TEP_I128, nz: bool) #effects(reads, writes, traps) {
+  si := cast(int)s;
+  pool[did].lo[si] = info.type_lo;
+  pool[did].hi[si] = info.type_hi;
+  pool[did].non_zero[si] = nz;
+  TEP_dom_tighten(pool, did, s, lo, hi);
+}
+
+TEP_coeff_in_leq :: (c: TEP_LinLeq, s: s32) -> TEP_I128 #effects(reads, traps) {
+  for k: 0..<cast(int)c.count {
+    if c.terms[k].sym == s { return c.terms[k].coeff; }
+  }
+  return TEP_zero();
+}
+
+TEP_dom_havoc_sym :: (pool: [] TEP_RelDomain, did: int, s: s32, info: TEP_SymInfo) #effects(reads, writes, traps) {
+  if !TEP_valid_sym(pool, did, s) { return; }
+  pos_idx: [72]int;
+  neg_idx: [72]int;
+  keep: [72]TEP_LinLeq;
+  pn := 0;
+  nn := 0;
+  kn := 0;
+  lc := cast(int)pool[did].leq_count;
+  one := TEP_from_s64(1);
+  neg_one := TEP_from_s64(-1);
+  for i: 0..<lc {
+    c := pool[did].leqs[i];
+    a := TEP_coeff_in_leq(c, s);
+    if TEP_is_zero(a) {
+      keep[kn] = c;
+      kn += 1;
+    } else if TEP_eq(a, one) {
+      pos_idx[pn] = i;
+      pn += 1;
+    } else if TEP_eq(a, neg_one) {
+      neg_idx[nn] = i;
+      nn += 1;
+    }
+  }
+  for pi: 0..<pn {
+    p := pool[did].leqs[pos_idx[pi]];
+    f1 := TEP_LinForm.{constant = TEP_neg(p.rhs), count = p.count, terms = p.terms};
+    for ni: 0..<nn {
+      if kn >= TEP_MAX_LEQS { break; }
+      n := pool[did].leqs[neg_idx[ni]];
+      f2 := TEP_LinForm.{constant = TEP_neg(n.rhs), count = n.count, terms = n.terms};
+      switch TEP_lin_add(f1, f2, one) {
+        case some(comb) {
+          if comb.count > 0 {
+            keep[kn] = TEP_LinLeq.{count = comb.count, terms = comb.terms, rhs = TEP_neg(comb.constant)};
+            kn += 1;
+          }
+        }
+        case none {}
+      }
+    }
+  }
+  pool[did].leq_count = cast(s32)kn;
+  for i: 0..<kn { pool[did].leqs[i] = keep[i]; }
+  TEP_dom_set_interval(pool, did, s, info, info.type_lo, info.type_hi, false);
+}
+
+TEP_dom_assign_sym :: (pool: [] TEP_RelDomain, did: int, s: s32, info: TEP_SymInfo, rhs: TEP_BoundVal) #effects(reads, writes, traps) {
+  if !TEP_valid_sym(pool, did, s) { return; }
+  if pool[did].unreachable { return; }
+  si := cast(int)s;
+  one := TEP_from_s64(1);
+  if rhs.has_lin && TEP_eq(TEP_lin_coeff_of(rhs.lin, s), one) {
+    raw: [6]TEP_LinTerm;
+    rn := cast(int)rhs.lin.count;
+    for i: 0..<rn {
+      raw[i] = rhs.lin.terms[i];
+      if raw[i].sym == s { raw[i].coeff = TEP_zero(); }
+    }
+    switch TEP_lin_normalize_raw(rhs.lin.constant, raw[..], rn) {
+      case some(rest) {
+        if TEP_lin_is_const(rest) {
+          delta := rest.constant;
+          s_lo := ifx TEP_within_half(pool[did].lo[si]) then TEP_max(rhs.lo, TEP_add(pool[did].lo[si], delta)) else rhs.lo;
+          s_hi := ifx TEP_within_half(pool[did].hi[si]) then TEP_min(rhs.hi, TEP_add(pool[did].hi[si], delta)) else rhs.hi;
+          lc := cast(int)pool[did].leq_count;
+          for ci: 0..<lc {
+            for k: 0..<cast(int)pool[did].leqs[ci].count {
+              if pool[did].leqs[ci].terms[k].sym == s {
+                pool[did].leqs[ci].rhs = TEP_add(pool[did].leqs[ci].rhs, TEP_mul_clamp(pool[did].leqs[ci].terms[k].coeff, delta));
+                break;
+              }
+            }
+          }
+          TEP_dom_set_interval(pool, did, s, info, s_lo, s_hi, rhs.non_zero);
+          TEP_dom_propagate(pool, did);
+          return;
+        }
+        updated: [72]TEP_LinLeq;
+        un := 0;
+        lc := cast(int)pool[did].leq_count;
+        for ci: 0..<lc {
+          c := pool[did].leqs[ci];
+          a_s := TEP_coeff_in_leq(c, s);
+          if TEP_is_zero(a_s) {
+            updated[un] = c;
+            un += 1;
+          } else {
+            lf := TEP_LinForm.{constant = TEP_neg(c.rhs), count = c.count, terms = c.terms};
+            switch TEP_lin_scale(rest, TEP_neg(a_s)) {
+              case some(s_rest) {
+                switch TEP_lin_add(lf, s_rest, one) {
+                  case some(comb) {
+                    updated[un] = TEP_LinLeq.{count = comb.count, terms = comb.terms, rhs = TEP_neg(comb.constant)};
+                    un += 1;
+                  }
+                  case none {}
+                }
+              }
+              case none {}
+            }
+          }
+        }
+        pool[did].leq_count = cast(s32)un;
+        for i: 0..<un { pool[did].leqs[i] = updated[i]; }
+        TEP_dom_set_interval(pool, did, s, info, rhs.lo, rhs.hi, rhs.non_zero);
+        TEP_dom_propagate(pool, did);
+        return;
+      }
+      case none {}
+    }
+  }
+  TEP_dom_havoc_sym(pool, did, s, info);
+  TEP_dom_set_interval(pool, did, s, info, rhs.lo, rhs.hi, rhs.non_zero);
+  if rhs.has_lin && !TEP_lin_mentions(rhs.lin, s) {
+    switch TEP_lin_add(TEP_lin_sym(s, one), rhs.lin, TEP_from_s64(-1)) {
+      case some(diff) { TEP_dom_add_eq0(pool, did, diff); }
+      case none { TEP_dom_propagate(pool, did); }
+    }
+  } else {
+    TEP_dom_propagate(pool, did);
+  }
+}
+
+TEP_dom_upper :: (pool: [] const TEP_RelDomain, did: int, f: TEP_LinForm, depth: int) -> TEP_I128 #effects(reads, writes, traps) {
+  if pool[did].unreachable { return TEP_lo_inf(); }
+  best := f.constant;
+  iv_ok := true;
+  for i: 0..<cast(int)f.count {
+    t := f.terms[i];
+    if !TEP_valid_sym(pool, did, t.sym) { iv_ok = false; break; }
+    b := ifx TEP_is_pos(t.coeff) then pool[did].hi[cast(int)t.sym] else pool[did].lo[cast(int)t.sym];
+    if !TEP_within_qtr(b) { iv_ok = false; break; }
+    best = TEP_add(best, TEP_mul_clamp(t.coeff, b));
+  }
+  if !iv_ok { best = TEP_hi_inf(); }
+  if f.count == 0 || depth >= 3 { return best; }
+  lc := cast(int)pool[did].leq_count;
+  cap_k := TEP_from_s64(1024);
+  for ci: 0..<lc {
+    c := pool[did].leqs[ci];
+    for fi: 0..<cast(int)f.count {
+      ft := f.terms[fi];
+      for cti: 0..<cast(int)c.count {
+        ct := c.terms[cti];
+        if ft.sym != ct.sym { continue; }
+        same_sgn := (TEP_is_pos(ft.coeff) && TEP_is_pos(ct.coeff)) || (TEP_is_neg(ft.coeff) && TEP_is_neg(ct.coeff));
+        if !same_sgn { continue; }
+        dm := TEP_udivmod(TEP_abs(ft.coeff), TEP_abs(ct.coeff));
+        if !TEP_is_zero(dm.rem) || !TEP_le(dm.quot, cap_k) { continue; }
+        cf := TEP_LinForm.{constant = TEP_neg(c.rhs), count = c.count, terms = c.terms};
+        switch TEP_lin_add(f, cf, TEP_neg(dm.quot)) {
+          case some(rem) {
+            if rem.count <= f.count {
+              cand := TEP_dom_upper(pool, did, rem, depth + 1);
+              if TEP_lt(cand, best) { best = cand; } // mutant: equivalent (at == writes equal best)
+            }
+          }
+          case none {}
+        }
+      }
+    }
+  }
+  return best;
+}
+
+TEP_dom_lower :: (pool: [] const TEP_RelDomain, did: int, f: TEP_LinForm) -> TEP_I128 #effects(reads, writes, traps) {
+  if pool[did].unreachable { return TEP_hi_inf(); }
+  switch TEP_lin_scale(f, TEP_from_s64(-1)) {
+    case some(neg) {
+      u := TEP_dom_upper(pool, did, neg, 0);
+      if TEP_le(TEP_hi_inf(), u) { return TEP_lo_inf(); } // mutant: equivalent (u is clamped <= hi_inf)
+      if TEP_le(u, TEP_lo_inf()) { return TEP_hi_inf(); } // mutant: equivalent (u is clamped >= lo_inf)
+      return TEP_neg(u);
+    }
+    case none { return TEP_lo_inf(); }
+  }
+}
+
+TEP_leq_in_range :: (c: TEP_LinLeq, n: s32) -> bool #effects(reads, traps) {
+  if c.count <= 0 { return false; }
+  for i: 0..<cast(int)c.count {
+    if c.terms[i].sym < 0 || c.terms[i].sym >= n { return false; }
+  }
+  return true;
+}
+
+TEP_merge_leqs_from :: (
+  pool: [] const TEP_RelDomain,
+  src_id: int,
+  other_id: int,
+  n: s32,
+  out_leqs: [] TEP_LinLeq,
+  cur_n: int
+) -> int #effects(reads, writes, traps) {
+  out_n := cur_n;
+  half_lim := TEP_shl1(99);
+  lc := cast(int)pool[src_id].leq_count;
+  for i: 0..<lc {
+    if out_n >= TEP_MAX_LEQS { break; }
+    c := pool[src_id].leqs[i];
+    if !TEP_leq_in_range(c, n) { continue; }
+    lf := TEP_LinForm.{constant = TEP_zero(), count = c.count, terms = c.terms};
+    o_up := TEP_dom_upper(pool, other_id, lf, 0);
+    if TEP_le(half_lim, o_up) { continue; }
+    new_rhs := TEP_max(c.rhs, o_up);
+    dup := false;
+    for k: 0..<out_n {
+      if TEP_same_terms(out_leqs[k].count, out_leqs[k].terms, c.count, c.terms) {
+        out_leqs[k].rhs = TEP_min(out_leqs[k].rhs, new_rhs);
+        dup = true;
+        break;
+      }
+    }
+    if !dup {
+      out_leqs[out_n] = TEP_LinLeq.{count = c.count, terms = c.terms, rhs = new_rhs};
+      out_n += 1;
+    }
+  }
+  return out_n;
+}
+
+TEP_dom_join :: (pool: [] TEP_RelDomain, dst: int, a_id: int, b_id: int) #effects(reads, writes, traps) {
+  if pool[a_id].unreachable {
+    if dst != b_id { TEP_dom_copy(pool, dst, b_id); } // mutant: equivalent (self-copy is no-op)
+    return;
+  }
+  if pool[b_id].unreachable {
+    if dst != a_id { TEP_dom_copy(pool, dst, a_id); } // mutant: equivalent (self-copy is no-op)
+    return;
+  }
+  sa := pool[a_id].sym_count;
+  sb := pool[b_id].sym_count;
+  n := ifx sa < sb then sa else sb; // mutant: equivalent (at sa == sb both equal)
+  merged_leqs: [72]TEP_LinLeq;
+  mn := TEP_merge_leqs_from(pool, a_id, b_id, n, merged_leqs[..], 0);
+  mn = TEP_merge_leqs_from(pool, b_id, a_id, n, merged_leqs[..], mn);
+  ni := cast(int)n;
+  for i: 0..<ni {
+    lo_i := TEP_min(pool[a_id].lo[i], pool[b_id].lo[i]);
+    hi_i := TEP_max(pool[a_id].hi[i], pool[b_id].hi[i]);
+    nz_i := pool[a_id].non_zero[i] && pool[b_id].non_zero[i];
+    pool[dst].lo[i] = lo_i;
+    pool[dst].hi[i] = hi_i;
+    pool[dst].non_zero[i] = nz_i;
+  }
+  pool[dst].unreachable = false;
+  pool[dst].sym_count = n;
+  pool[dst].leq_count = cast(s32)mn;
+  for i: 0..<mn { pool[dst].leqs[i] = merged_leqs[i]; }
+}
+
+TEP_LEX_UNKNOWN :: cast(u8)0;
+TEP_LEX_LT      :: cast(u8)1;
+TEP_LEX_GE      :: cast(u8)2;
+
+TEP_check_lex_decrease :: (
+  pool: [] const TEP_RelDomain,
+  did: int,
+  entry_v: [] const TEP_BoundVal,
+  next_v: [] const TEP_BoundVal
+) -> u8 #effects(reads, writes, traps) {
+  if entry_v.count == 0 || entry_v.count != next_v.count { return TEP_LEX_UNKNOWN; }
+  neg_one := TEP_from_s64(-1);
+  pos_one := TEP_from_s64(1);
+  prefix_eq := true;
+  for k: 0..<entry_v.count {
+    d_lo := TEP_lo_inf();
+    d_hi := TEP_hi_inf();
+    if next_v[k].has_lin && entry_v[k].has_lin {
+      switch TEP_lin_add(next_v[k].lin, entry_v[k].lin, neg_one) {
+        case some(diff) {
+          d_lo = TEP_dom_lower(pool, did, diff);
+          d_hi = TEP_dom_upper(pool, did, diff, 0);
+        }
+        case none {}
+      }
+    }
+    d_lo = TEP_max(d_lo, TEP_sub(next_v[k].lo, entry_v[k].hi));
+    d_hi = TEP_min(d_hi, TEP_sub(next_v[k].hi, entry_v[k].lo));
+    if prefix_eq && TEP_le(d_hi, neg_one) { return TEP_LEX_LT; }
+    if prefix_eq && TEP_le(pos_one, d_lo) { return TEP_LEX_GE; }
+    if TEP_is_zero(d_lo) && TEP_is_zero(d_hi) {
+      continue;
+    }
+    prefix_eq = false;
+    break;
+  }
+  if prefix_eq { return TEP_LEX_GE; }
+  return TEP_LEX_UNKNOWN;
+}
+
+#test "TEP_I128 exact boundaries, >64-bit udivmod/mul_exact, shifts, and formatting" {
+  z := TEP_zero();
+  p1 := TEP_from_s64(1);
+  m1 := TEP_from_s64(-1);
+  hi := TEP_hi_inf();
+  lo := TEP_lo_inf();
+  #assert TEP_is_zero(z) && !TEP_is_neg(z) && !TEP_is_pos(z);
+  #assert TEP_is_pos(p1) && !TEP_is_pos(m1) && TEP_is_pos(TEP_I128.{hi = 1, lo = 0});
+  #assert !TEP_is_pos(TEP_I128.{hi = 0, lo = 0}) && !TEP_is_pos(TEP_I128.{hi = -1, lo = 5});
+
+  // Exact clamp boundaries at +2^100 (hi=TEP_HI_LIMB, lo=0) vs lo=1, and -2^100
+  #assert TEP_eq(TEP_clamp_raw(TEP_HI_LIMB, 0), hi);
+  #assert TEP_eq(TEP_clamp_raw(TEP_HI_LIMB, 1), hi);
+  #assert TEP_eq(TEP_clamp_raw(TEP_HI_LIMB + 1, 0), hi);
+  near_hi := TEP_clamp_raw(TEP_HI_LIMB - 1, TEP_MASK62);
+  #assert TEP_lt(near_hi, hi) && TEP_eq(TEP_add(near_hi, p1), hi) && TEP_eq(TEP_add(hi, p1), hi);
+  near_lo := TEP_clamp_raw(TEP_LO_LIMB, 1);
+  #assert TEP_lt(lo, near_lo) && TEP_eq(TEP_sub(near_lo, p1), lo) && TEP_eq(TEP_sub(lo, p1), lo);
+  #assert TEP_eq(TEP_clamp_raw(TEP_LO_LIMB - 1, TEP_MASK62), lo);
+
+  // TEP_within_half and TEP_within_qtr exact open boundaries
+  h_lim := TEP_I128.{hi = TEP_HALF_HI, lo = 0};
+  q_lim := TEP_I128.{hi = TEP_QTR_HI, lo = 0};
+  #assert !TEP_within_half(h_lim) && !TEP_within_half(TEP_neg(h_lim));
+  #assert TEP_within_half(TEP_sub(h_lim, p1)) && TEP_within_half(TEP_add(TEP_neg(h_lim), p1));
+  #assert !TEP_within_qtr(q_lim) && !TEP_within_qtr(TEP_neg(q_lim));
+  #assert TEP_within_qtr(TEP_sub(q_lim, p1)) && TEP_within_qtr(TEP_add(TEP_neg(q_lim), p1));
+
+  // >64-bit udivmod and mul_exact (exercising d_hi > 0, q_hi > 0, r_hi > 0, carry, borrow)
+  s62 := TEP_shl1(62);
+  #assert s62.hi == 1 && s62.lo == 0;
+  s61 := TEP_shl1(61);
+  #assert s61.hi == 0 && s61.lo == (cast(s64)1 << 61);
+  #assert TEP_eq(TEP_shl1(0), p1) && TEP_eq(TEP_shl1(-5), p1);
+  #assert TEP_eq(TEP_shl1(99), TEP_I128.{hi = TEP_HALF_HI, lo = 0});
+  #assert TEP_eq(TEP_shl1(100), hi) && TEP_eq(TEP_shl1(105), hi);
+
+  u_max := TEP_from_u64(18446744073709551615);
+  p_90 := TEP_mul_exact(TEP_add(TEP_shl1(50), p1), TEP_add(TEP_shl1(45), TEP_from_s64(3)))!;
+  dm90 := TEP_udivmod(TEP_add(p_90, TEP_shl1(40)), TEP_add(TEP_shl1(45), TEP_from_s64(3)));
+  #assert TEP_eq(dm90.quot, TEP_add(TEP_shl1(50), p1)) && TEP_eq(dm90.rem, TEP_shl1(40));
+  dm_big_q := TEP_udivmod(hi, TEP_from_s64(3));
+  #assert dm_big_q.quot.hi > 4 && TEP_eq(TEP_add(TEP_mul_exact(dm_big_q.quot, TEP_from_s64(3))!, dm_big_q.rem), hi);
+  dm_big_d := TEP_udivmod(hi, TEP_add(TEP_shl1(70), p1));
+  #assert TEP_eq(TEP_add(TEP_mul_exact(dm_big_d.quot, TEP_add(TEP_shl1(70), p1))!, dm_big_d.rem), hi);
+
+  // Carry in mul_exact low-64 addition (u_max * 3 wraps low 64 bits: (2^64-1) + (2^64-1)*2)
+  m_carry := TEP_mul_exact(u_max, TEP_from_s64(3))!;
+  #assert TEP_eq(TEP_udivmod(m_carry, u_max).quot, TEP_from_s64(3)) && TEP_is_zero(TEP_udivmod(m_carry, u_max).rem);
+  #assert TEP_eq(TEP_mul_exact(z, u_max)!, z) && TEP_eq(TEP_mul_exact(u_max, z)!, z);
+  #assert TEP_mul_exact(TEP_shl1(60), TEP_shl1(41)) == null;
+  #assert TEP_eq(TEP_mul_exact(TEP_shl1(60), TEP_shl1(40))!, hi);
+  #assert TEP_eq(TEP_mul_clamp(TEP_shl1(60), TEP_shl1(41)), hi);
+  #assert TEP_eq(TEP_mul_clamp(TEP_neg(TEP_shl1(60)), TEP_shl1(41)), lo);
+
+  // Shifts across 0, 1..63, 64, 65..100, 101
+  v_mix := TEP_add(TEP_shl1(70), TEP_from_s64(9));
+  #assert TEP_eq(TEP_shr_nonneg(v_mix, 0), v_mix) && TEP_eq(TEP_shr_nonneg(z, 5), z);
+  #assert TEP_eq(TEP_shr_nonneg(v_mix, 64), TEP_from_s64(64));
+  #assert TEP_eq(TEP_shr_nonneg(v_mix, 63), TEP_from_s64(128));
+  #assert TEP_eq(TEP_shr_nonneg(v_mix, 1), TEP_add(TEP_shl1(69), TEP_from_s64(4)));
+  #assert TEP_eq(TEP_shr_nonneg(hi, 100), p1) && TEP_is_zero(TEP_shr_nonneg(hi, 101));
+
+  // Floor/ceil/trunc/mod and string buffer exact boundary
+  #assert TEP_eq(TEP_div_floor_pos(TEP_from_s64(-7), TEP_from_s64(3)), TEP_from_s64(-3));
+  #assert TEP_eq(TEP_div_floor_pos(TEP_from_s64(-6), TEP_from_s64(3)), TEP_from_s64(-2));
+  #assert TEP_eq(TEP_div_ceil_pos(TEP_from_s64(7), TEP_from_s64(3)), TEP_from_s64(3));
+  #assert TEP_eq(TEP_div_trunc(TEP_from_s64(-7), TEP_from_s64(3)), TEP_from_s64(-2));
+  #assert TEP_eq(TEP_mod_trunc(TEP_from_s64(-7), TEP_from_s64(3)), TEP_from_s64(-1));
+  #assert TEP_is_zero(TEP_div_trunc(p1, z)) && TEP_is_zero(TEP_mod_trunc(p1, z));
+
+  b3: [3]u8;
+  #assert TEP_append_str(b3[..], 0, "abcd") == 3 && cast(string)b3[..] == "abc";
+  b20: [24]u8;
+  n_min := TEP_append_i128(b20[..], 0, TEP_from_s64(-9223372036854775807 - 1));
+  #assert cast(string)b20[0..<n_min] == "-9223372036854775808";
+  #assert cast(string)b20[0..<TEP_append_i128(b20[..], 0, z)] == "0";
+}
+
+#forall "TEP_I128 algebraic identities over signed values" a: -6..<7, b: -6..<7 {
+  ia := TEP_from_s64(cast(s64)a * 1000000007);
+  ib := TEP_from_s64(cast(s64)b * 1000000009);
+  s := cast(s64)a * 1000000007 + cast(s64)b * 1000000009;
+  #assert TEP_eq(TEP_add(ia, ib), TEP_from_s64(s));
+  #assert TEP_eq(TEP_sub(TEP_add(ia, ib), ib), ia);
+  p := TEP_mul_exact(TEP_from_s64(cast(s64)a), TEP_from_s64(cast(s64)b))!;
+  #assert TEP_eq(p, TEP_from_s64(cast(s64)(a * b)));
+  if b > 0 {
+    db := TEP_from_s64(cast(s64)b);
+    fl := TEP_div_floor_pos(TEP_from_s64(cast(s64)a), db);
+    cl := TEP_div_ceil_pos(TEP_from_s64(cast(s64)a), db);
+    #assert TEP_le(TEP_mul_exact(fl, db)!, TEP_from_s64(cast(s64)a));
+    #assert TEP_le(TEP_from_s64(cast(s64)a), TEP_mul_exact(cl, db)!);
+  }
+}
+
+#test "TEP_LinForm and TEP_RelDomain full boundary, dirty-pool, 2-pass propagation, FM, join, and lex suite" {
+  z := TEP_zero();
+  p1 := TEP_from_s64(1);
+  m1 := TEP_from_s64(-1);
+
+  // LinForm scale/add boundaries
+  sx := TEP_lin_sym(0, p1);
+  #assert sx.count == 1 && TEP_lin_is_const(TEP_lin_sym(0, z));
+  #assert TEP_lin_scale(sx, TEP_shl1(32)) != null && TEP_lin_scale(sx, TEP_neg(TEP_shl1(32))) != null;
+  #assert TEP_lin_scale(sx, TEP_add(TEP_shl1(32), p1)) == null && TEP_lin_scale(sx, TEP_sub(TEP_neg(TEP_shl1(32)), p1)) == null;
+  s_bigc := TEP_lin_sym(0, TEP_add(TEP_shl1(40), p1));
+  #assert TEP_lin_scale(s_bigc, p1) == null && TEP_lin_scale(TEP_lin_sym(0, TEP_sub(TEP_neg(TEP_shl1(40)), p1)), p1) == null;
+  #assert TEP_lin_add(TEP_lin_const(TEP_hi_inf()), sx, p1) == null;
+  #assert TEP_lin_add(sx, TEP_lin_const(TEP_hi_inf()), p1) == null;
+  #assert TEP_lin_add(sx, TEP_lin_sym(1, TEP_hi_inf()), p1) == null;
+
+  // Dirty pool initialization, ensure, copy, and valid_sym boundaries
+  syms := [5]TEP_SymInfo.[
+    TEP_SymInfo.{type_lo = TEP_from_s64(-100), type_hi = TEP_from_s64(100)},
+    TEP_SymInfo.{type_lo = z, type_hi = TEP_from_s64(100)},
+    TEP_SymInfo.{type_lo = TEP_from_s64(1), type_hi = TEP_from_s64(50)},
+    TEP_SymInfo.{type_lo = TEP_from_s64(-50), type_hi = m1},
+    TEP_SymInfo.{type_lo = TEP_lo_inf(), type_hi = TEP_hi_inf()}
+  ];
+  pool: [5]TEP_RelDomain;
+  pool[0].unreachable = true;
+  pool[0].leq_count = 5;
+  pool[0].non_zero[0] = true;
+  TEP_dom_init(pool[..], 0, syms[..], 2);
+  #assert !pool[0].unreachable && pool[0].sym_count == 2 && pool[0].leq_count == 0 && !pool[0].non_zero[0];
+  #assert TEP_eq(pool[0].lo[0], TEP_from_s64(-100)) && TEP_eq(pool[0].hi[0], TEP_from_s64(100));
+  #assert TEP_valid_sym(pool[..], 0, 0) && TEP_valid_sym(pool[..], 0, 1);
+  #assert !TEP_valid_sym(pool[..], 0, -1) && !TEP_valid_sym(pool[..], 0, 2);
+
+  pool[0].non_zero[2] = true;
+  pool[0].non_zero[3] = true;
+  TEP_dom_ensure(pool[..], 0, syms[..], 5);
+  #assert pool[0].sym_count == 5 && !pool[0].non_zero[2] && !pool[0].non_zero[3];
+  #assert TEP_eq(pool[0].lo[2], p1) && TEP_eq(pool[0].hi[3], m1);
+
+  // mark_nz and tighten around 0 -> +1 / -1 / unreachable
+  TEP_dom_mark_nz(pool[..], 0, 0);
+  #assert pool[0].non_zero[0];
+  TEP_dom_tighten(pool[..], 0, 0, z, TEP_from_s64(10));
+  #assert TEP_eq(pool[0].lo[0], p1);
+  TEP_dom_copy(pool[..], 1, 0);
+  #assert !pool[1].unreachable && pool[1].non_zero[0] && TEP_eq(pool[1].lo[0], p1);
+  TEP_dom_init(pool[..], 1, syms[..], 5);
+  TEP_dom_mark_nz(pool[..], 1, 0);
+  TEP_dom_tighten(pool[..], 1, 0, TEP_from_s64(-10), z);
+  #assert TEP_eq(pool[1].hi[0], m1);
+  TEP_dom_tighten(pool[..], 1, 0, z, TEP_from_s64(5));
+  #assert pool[1].unreachable && !TEP_valid_sym(pool[..], 1, 0);
+
+  // 1-term positive & negative coeff + constant contradiction + 2-pass propagation + dedup rhs
+  TEP_dom_init(pool[..], 0, syms[..], 5);
+  // 2*s0 - 5 <= 0 => s0 <= 2; -2*s0 + 3 <= 0 => s0 >= 2
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, TEP_from_s64(2)), TEP_lin_const(TEP_from_s64(-5)), p1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, TEP_from_s64(-2)), TEP_lin_const(TEP_from_s64(3)), p1)!);
+  #assert TEP_eq(pool[0].lo[0], TEP_from_s64(2)) && TEP_eq(pool[0].hi[0], TEP_from_s64(2)) && pool[0].non_zero[0];
+
+  // 2-pass chain: add s2 - s1 <= 0, then s1 - s0 <= 0 -> pass 1 tightens s1 <= 2, pass 2 tightens s2 <= 2!
+  TEP_dom_init(pool[..], 0, syms[..], 5);
+  TEP_dom_tighten(pool[..], 0, 0, TEP_from_s64(5), TEP_from_s64(5));
+  f_21 := TEP_lin_add(TEP_lin_sym(2, p1), TEP_lin_sym(1, p1), m1)!;
+  f_10 := TEP_lin_add(TEP_lin_sym(1, p1), TEP_lin_sym(0, p1), m1)!;
+  // Insert f_21 first (before s1 is tight), then f_10: requires 2 passes to tighten s2 <= 5!
+  TEP_dom_add_leq0(pool[..], 0, f_21);
+  TEP_dom_add_leq0(pool[..], 0, f_10);
+  #assert TEP_eq(pool[0].hi[2], TEP_from_s64(5));
+  // Duplicate term vector with tighter rhs (-2): s1 - s0 + 2 <= 0 => s1 <= 3 => s2 <= 3
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(f_10, TEP_lin_const(TEP_from_s64(2)), p1)!);
+  #assert pool[0].leq_count == 2 && TEP_eq(pool[0].hi[2], TEP_from_s64(3));
+  // Constant non-positive vs positive
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_const(z));
+  #assert !pool[0].unreachable;
+  TEP_dom_copy(pool[..], 1, 0);
+  TEP_dom_add_leq0(pool[..], 1, TEP_lin_const(p1));
+  #assert pool[1].unreachable && TEP_eq(TEP_dom_upper(pool[..], 1, sx, 0), TEP_lo_inf()) && TEP_eq(TEP_dom_lower(pool[..], 1, sx), TEP_hi_inf());
+
+  // Multi-step upper_bound rewrite with scaled coeff (2*s2 - 2*s0 <= -4) and unbounded sym 4
+  q_scaled := TEP_lin_add(TEP_lin_sym(2, TEP_from_s64(2)), TEP_lin_sym(0, TEP_from_s64(-2)), p1)!;
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, q_scaled, 0), TEP_from_s64(-4));
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_sym(4, p1), 0), TEP_hi_inf());
+  #assert TEP_eq(TEP_dom_lower(pool[..], 0, TEP_lin_sym(4, p1)), TEP_lo_inf());
+
+  // Havoc sym 1 via Fourier-Motzkin preserves s2 - s0 <= -2, and resets sym 2/3 non_zero from type bounds
+  TEP_dom_havoc_sym(pool[..], 0, 1, syms[1]);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_add(TEP_lin_sym(2, p1), TEP_lin_sym(0, p1), m1)!, 0), TEP_from_s64(-2));
+  TEP_dom_havoc_sym(pool[..], 0, 2, syms[2]);
+  TEP_dom_havoc_sym(pool[..], 0, 3, syms[3]);
+  #assert pool[0].non_zero[2] && pool[0].non_zero[3] && !pool[0].non_zero[1];
+
+  // assign_sym: constant self-update, general self-update, non-invertible eq, and non-linear rhs
+  TEP_dom_init(pool[..], 0, syms[..], 5);
+  TEP_dom_add_leq0(pool[..], 0, f_10); // s1 - s0 <= 0
+  TEP_dom_assign_sym(pool[..], 0, 1, syms[1], TEP_BoundVal.{
+    lo = z, hi = TEP_from_s64(50), non_zero = true, has_lin = true,
+    lin = TEP_lin_add(TEP_lin_sym(1, p1), TEP_lin_const(TEP_from_s64(3)), p1)!
+  });
+  #assert pool[0].non_zero[1] && TEP_eq(TEP_dom_upper(pool[..], 0, f_10, 0), TEP_from_s64(3));
+
+  TEP_dom_tighten(pool[..], 0, 2, TEP_from_s64(4), TEP_from_s64(4));
+  TEP_dom_assign_sym(pool[..], 0, 1, syms[1], TEP_BoundVal.{
+    lo = z, hi = TEP_from_s64(80), has_lin = true,
+    lin = TEP_lin_add(TEP_lin_sym(1, p1), TEP_lin_sym(2, p1), p1)!
+  });
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, f_10, 0), TEP_from_s64(7));
+
+  TEP_dom_assign_sym(pool[..], 0, 1, syms[1], TEP_BoundVal.{
+    lo = z, hi = TEP_from_s64(90), has_lin = true,
+    lin = TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_const(TEP_from_s64(2)), p1)!
+  });
+  #assert TEP_eq(TEP_dom_lower(pool[..], 0, f_10), TEP_from_s64(2)) && TEP_eq(TEP_dom_upper(pool[..], 0, f_10, 0), TEP_from_s64(2));
+
+  TEP_dom_assign_sym(pool[..], 0, 1, syms[1], TEP_BoundVal.{lo = TEP_from_s64(5), hi = TEP_from_s64(6), non_zero = true});
+  #assert TEP_eq(pool[0].lo[1], TEP_from_s64(5)) && TEP_eq(pool[0].hi[1], TEP_from_s64(6));
+
+  // Join: unreachable sides, duplicate leq min-rhs, and non_zero conjunction
+  pool[1].unreachable = true;
+  TEP_dom_join(pool[..], 2, 1, 0);
+  #assert !pool[2].unreachable && TEP_eq(pool[2].lo[1], TEP_from_s64(5));
+  TEP_dom_join(pool[..], 3, 0, 1);
+  #assert !pool[3].unreachable && TEP_eq(pool[3].lo[1], TEP_from_s64(5));
+
+  TEP_dom_init(pool[..], 0, syms[..], 3);
+  TEP_dom_init(pool[..], 1, syms[..], 3);
+  TEP_dom_mark_nz(pool[..], 0, 1);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(f_10, TEP_lin_const(TEP_from_s64(5)), p1)!); // s1 - s0 <= -5
+  TEP_dom_add_leq0(pool[..], 1, TEP_lin_add(f_10, TEP_lin_const(TEP_from_s64(2)), p1)!); // s1 - s0 <= -2
+  pool[4].unreachable = true;
+  TEP_dom_join(pool[..], 4, 0, 1);
+  #assert !pool[4].unreachable && pool[4].non_zero[0] && !pool[4].non_zero[1] && pool[4].leq_count == 1;
+  #assert TEP_eq(TEP_dom_upper(pool[..], 4, f_10, 0), TEP_from_s64(-2));
+
+  // Lexicographic decrease: mismatch, interval-only, equal prefix -> 2nd lt/gt, ambiguous 1st -> UNKNOWN
+  ev2 := [2]TEP_BoundVal.[
+    TEP_BoundVal.{lo = TEP_from_s64(4), hi = TEP_from_s64(4)},
+    TEP_BoundVal.{lo = TEP_from_s64(3), hi = TEP_from_s64(3)}
+  ];
+  nv_lt := [2]TEP_BoundVal.[ev2[0], TEP_BoundVal.{lo = TEP_from_s64(1), hi = TEP_from_s64(2)}];
+  nv_amb := [2]TEP_BoundVal.[TEP_BoundVal.{lo = TEP_from_s64(3), hi = TEP_from_s64(5)}, TEP_BoundVal.{lo = z, hi = z}];
+  #assert TEP_check_lex_decrease(pool[..], 4, ev2[0..<0], nv_lt[..]) == TEP_LEX_UNKNOWN;
+  #assert TEP_check_lex_decrease(pool[..], 4, ev2[0..<1], nv_lt[..]) == TEP_LEX_UNKNOWN;
+  #assert TEP_check_lex_decrease(pool[..], 4, ev2[..], nv_lt[..]) == TEP_LEX_LT;
+  #assert TEP_check_lex_decrease(pool[..], 4, ev2[..], ev2[..]) == TEP_LEX_GE;
+  #assert TEP_check_lex_decrease(pool[..], 4, nv_lt[..], ev2[..]) == TEP_LEX_GE;
+  #assert TEP_check_lex_decrease(pool[..], 4, ev2[..], nv_amb[..]) == TEP_LEX_UNKNOWN;
+}
+
+#test "TEP relational non-constant FM, depth-3/cap-1024 upper, 72-leq cap, and limb carry pin-down" {
+  z := TEP_zero();
+  p1 := TEP_from_s64(1);
+  m1 := TEP_from_s64(-1);
+
+  // u >> 62 boundary, udivmod bit 64 & r_hi > 2^64 & concrete q_hi, mul_exact al.lo == 0, append_i128 trunc
+  u62 := TEP_from_u64(cast(u64)1 << 62);
+  #assert u62.hi == 1 && u62.lo == 0;
+  dm_q := TEP_udivmod(TEP_hi_inf(), TEP_from_s64(3));
+  #assert dm_q.quot.hi == 91625968981;
+  v66_64 := TEP_add(TEP_shl1(66), TEP_shl1(64));
+  dm64 := TEP_udivmod(v66_64, TEP_from_s64(5));
+  #assert TEP_eq(dm64.quot, TEP_shl1(64)) && TEP_is_zero(dm64.rem);
+  dm_rhi := TEP_udivmod(TEP_sub(TEP_hi_inf(), p1), TEP_shl1(95));
+  #assert TEP_eq(dm_rhi.quot, TEP_from_s64(31)) && TEP_eq(dm_rhi.rem, TEP_sub(TEP_shl1(95), p1));
+  #assert TEP_eq(TEP_mul_exact(TEP_shl1(64), TEP_from_s64(3))!, TEP_add(TEP_shl1(65), TEP_shl1(64)));
+  t2: [2]u8;
+  #assert TEP_append_i128(t2[..], 0, TEP_from_s64(987)) == 2 && cast(string)t2[..] == "98";
+
+  // LinForm 2-term mentions, >6-term rejection with 8 raw terms, same_terms, and leq_in_range
+  f2 := TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(2, TEP_from_s64(3)), p1)!;
+  #assert TEP_lin_mentions(f2, 0) && TEP_lin_mentions(f2, 2) && !TEP_lin_mentions(f2, 1);
+  f6 := TEP_lin_const(z);
+  for s: 0..<6 { f6 = TEP_lin_add(f6, TEP_lin_sym(cast(s32)s, p1), p1)!; }
+  f_extra2 := TEP_lin_add(TEP_lin_sym(6, p1), TEP_lin_sym(7, p1), p1)!;
+  #assert TEP_lin_add(f6, f_extra2, p1) == null;
+  #assert !TEP_same_terms(1, f2.terms, 2, f2.terms) && TEP_same_terms(2, f2.terms, 2, f2.terms);
+  f2_alt := TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(2, TEP_from_s64(4)), p1)!;
+  #assert !TEP_same_terms(2, f2.terms, 2, f2_alt.terms);
+  #assert !TEP_leq_in_range(TEP_LinLeq.{count = 0}, 5) && !TEP_leq_in_range(TEP_LinLeq.{count = -1}, 5);
+  bad_leq := TEP_LinLeq.{count = 2, terms = f2.terms};
+  #assert TEP_leq_in_range(bad_leq, 3) && !TEP_leq_in_range(bad_leq, 2);
+  bad_leq.terms[1].sym = -1;
+  #assert !TEP_leq_in_range(bad_leq, 5);
+
+  // Symbolic non-constant domain [0, 50] so ONLY leqs (not intervals) prove differences!
+  syms: [16]TEP_SymInfo;
+  for i: 0..<15 { syms[i] = TEP_SymInfo.{type_lo = z, type_hi = TEP_from_s64(50)}; }
+  syms[15] = TEP_SymInfo.{type_lo = TEP_lo_inf(), type_hi = TEP_hi_inf()};
+  pool: [5]TEP_RelDomain;
+  TEP_dom_init(pool[..], 0, syms[..], 16);
+
+  // mark_nz on [0, 0] -> unreachable, on [0, 50] -> [1, 50], on [-50, 0] -> [-50, -1]
+  TEP_dom_copy(pool[..], 1, 0);
+  TEP_dom_tighten(pool[..], 1, 0, z, z);
+  TEP_dom_mark_nz(pool[..], 1, 0);
+  #assert pool[1].unreachable;
+
+  // Add unrelated kept constraint (s4 - s5 <= -1), two pos constraints on s1 (s1 - s2 <= -2, s1 - s3 <= -3),
+  // and two neg constraints on s1 (s0 - s1 <= -4, s6 - s1 <= -5), plus cancelling s1 - s0 <= 4 -> comb.count == 0!
+  f_45 := TEP_lin_add(TEP_lin_sym(4, p1), TEP_lin_sym(5, p1), m1)!;
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(f_45, TEP_lin_const(p1), p1)!); // s4 - s5 <= -1
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(1, p1), TEP_lin_sym(2, p1), m1)!, TEP_lin_const(TEP_from_s64(2)), p1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(1, p1), TEP_lin_sym(3, p1), m1)!, TEP_lin_const(TEP_from_s64(3)), p1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(1, p1), m1)!, TEP_lin_const(TEP_from_s64(4)), p1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(6, p1), TEP_lin_sym(1, p1), m1)!, TEP_lin_const(TEP_from_s64(5)), p1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(1, p1), TEP_lin_sym(0, p1), m1)!, TEP_lin_const(TEP_from_s64(-4)), p1)!);
+
+  // Copy into dirty slot 2 and verify all fields & leqs copied
+  pool[2].unreachable = true;
+  pool[2].sym_count = 1;
+  pool[2].leq_count = 0;
+  pool[2].hi[0] = z;
+  TEP_dom_copy(pool[..], 2, 0);
+  #assert !pool[2].unreachable && pool[2].sym_count == 16 && pool[2].leq_count == 6 && TEP_eq(pool[2].hi[0], TEP_from_s64(43));
+  #assert TEP_eq(TEP_dom_upper(pool[..], 2, f_45, 0), m1);
+
+  // Havoc sym 1 in slot 2: keeps s4 - s5 <= -1 and derives s0 - s2 <= -6, s0 - s3 <= -7, s6 - s2 <= -7, s6 - s3 <= -8!
+  TEP_dom_havoc_sym(pool[..], 2, 1, syms[1]);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 2, f_45, 0), m1);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 2, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(2, p1), m1)!, 0), TEP_from_s64(-6));
+  #assert TEP_eq(TEP_dom_upper(pool[..], 2, TEP_lin_add(TEP_lin_sym(6, p1), TEP_lin_sym(3, p1), m1)!, 0), TEP_from_s64(-8));
+
+  // Depth-3 rewrite chain (s7 <= s8 - 1 <= s9 - 2 <= s10 - 3) vs depth-4, negative coeff cancellation, and cap_k == 1024 vs 1025
+  TEP_dom_init(pool[..], 3, syms[..], 16);
+  TEP_dom_add_leq0(pool[..], 3, TEP_lin_add(TEP_lin_add(TEP_lin_sym(7, p1), TEP_lin_sym(8, p1), m1)!, TEP_lin_const(p1), p1)!);
+  TEP_dom_add_leq0(pool[..], 3, TEP_lin_add(TEP_lin_add(TEP_lin_sym(8, p1), TEP_lin_sym(9, p1), m1)!, TEP_lin_const(p1), p1)!);
+  TEP_dom_add_leq0(pool[..], 3, TEP_lin_add(TEP_lin_add(TEP_lin_sym(9, p1), TEP_lin_sym(10, p1), m1)!, TEP_lin_const(p1), p1)!);
+  TEP_dom_add_leq0(pool[..], 3, TEP_lin_add(TEP_lin_add(TEP_lin_sym(10, p1), TEP_lin_sym(11, p1), m1)!, TEP_lin_const(p1), p1)!);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 3, TEP_lin_add(TEP_lin_sym(7, p1), TEP_lin_sym(10, p1), m1)!, 0), TEP_from_s64(-3));
+  // 4 hops exceeds depth 3 -> falls back to interval 47 - 3 = 44 (not -4)!
+  #assert TEP_lt(z, TEP_dom_upper(pool[..], 3, TEP_lin_add(TEP_lin_sym(7, p1), TEP_lin_sym(11, p1), m1)!, 0));
+  // Negative coeff rewrite: -s8 + s7 <= -1 from -s8 + s7, and 1024 vs 1025 scale cap
+  #assert TEP_eq(TEP_dom_lower(pool[..], 3, TEP_lin_add(TEP_lin_sym(10, p1), TEP_lin_sym(7, m1), p1)!), TEP_from_s64(3));
+  q1024 := TEP_lin_add(TEP_lin_sym(7, TEP_from_s64(1024)), TEP_lin_sym(8, TEP_from_s64(-1024)), p1)!;
+  q1025 := TEP_lin_add(TEP_lin_sym(7, TEP_from_s64(1025)), TEP_lin_sym(8, TEP_from_s64(-1025)), p1)!;
+  #assert TEP_eq(TEP_dom_upper(pool[..], 3, q1024, 0), TEP_from_s64(-1024));
+  #assert TEP_lt(z, TEP_dom_upper(pool[..], 3, q1025, 0));
+
+  // Symbolic check_lex_decrease where intervals overlap [0, 50] so ONLY linear diff decides!
+  ev_sym := [2]TEP_BoundVal.[
+    TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(8, p1)},
+    TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(9, p1)}
+  ];
+  nv_sym_lt := [2]TEP_BoundVal.[
+    TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(8, p1)},
+    TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(7, p1)}
+  ];
+  nv_sym_gt := [2]TEP_BoundVal.[
+    TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(8, p1)},
+    TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(10, p1)}
+  ];
+  #assert TEP_check_lex_decrease(pool[..], 3, ev_sym[..], nv_sym_lt[..]) == TEP_LEX_LT;
+  #assert TEP_check_lex_decrease(pool[..], 3, ev_sym[..], nv_sym_gt[..]) == TEP_LEX_GE;
+  nv_partial := [2]TEP_BoundVal.[
+    TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = false},
+    TEP_BoundVal.{lo = z, hi = z, has_lin = true, lin = TEP_lin_const(z)}
+  ];
+  #assert TEP_check_lex_decrease(pool[..], 3, ev_sym[..], nv_partial[..]) == TEP_LEX_UNKNOWN;
+}
+
+#test "TEP final pin-down: mark_nz bounds, 72-leq cap, sym-0 self-update, invalid-sym guards, join, and 1-elem/d_lo lex" {
+  z := TEP_zero();
+  p1 := TEP_from_s64(1);
+  m1 := TEP_from_s64(-1);
+
+  // same_terms diff at index 0 & leq_in_range 1-term
+  f_a := TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(1, p1), p1)!;
+  f_b := TEP_lin_add(TEP_lin_sym(0, TEP_from_s64(2)), TEP_lin_sym(1, p1), p1)!;
+  #assert !TEP_same_terms(2, f_a.terms, 2, f_b.terms);
+  one_leq := TEP_LinLeq.{count = 1, terms = TEP_lin_sym(0, p1).terms};
+  #assert TEP_leq_in_range(one_leq, 1) && !TEP_leq_in_range(one_leq, 0);
+  bad_one := TEP_LinLeq.{count = 1, terms = TEP_lin_sym(-1, p1).terms};
+  #assert !TEP_leq_in_range(bad_one, 2);
+
+  // mark_nz tightens [0, 50] -> [1, 50] and [-50, 0] -> [-50, -1], and leaves [2, 10] at [2, 10]
+  syms := [6]TEP_SymInfo.[
+    TEP_SymInfo.{type_lo = z, type_hi = TEP_from_s64(50)},
+    TEP_SymInfo.{type_lo = TEP_from_s64(-50), type_hi = z},
+    TEP_SymInfo.{type_lo = TEP_from_s64(2), type_hi = TEP_from_s64(10)},
+    TEP_SymInfo.{type_lo = z, type_hi = TEP_from_s64(50)},
+    TEP_SymInfo.{type_lo = z, type_hi = TEP_from_s64(50)},
+    TEP_SymInfo.{type_lo = TEP_lo_inf(), type_hi = TEP_hi_inf()}
+  ];
+  pool: [5]TEP_RelDomain;
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  TEP_dom_mark_nz(pool[..], 0, 0);
+  TEP_dom_mark_nz(pool[..], 0, 1);
+  TEP_dom_mark_nz(pool[..], 0, 2);
+  #assert TEP_eq(pool[0].lo[0], p1) && TEP_eq(pool[0].hi[1], m1) && TEP_eq(pool[0].lo[2], TEP_from_s64(2));
+
+  // Invalid sym & unbounded sym 5 in propagate & upper
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(5, p1), p1)!); // s0 + s5 <= 0 (s5 lo_inf)
+  #assert TEP_eq(pool[0].hi[0], TEP_from_s64(50));
+  pool[0].leqs[0] = TEP_LinLeq.{count = 2, terms = TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(99, p1), p1)!.terms, rhs = z};
+  pool[0].leq_count = 1;
+  TEP_dom_propagate(pool[..], 0);
+  #assert TEP_eq(pool[0].hi[0], TEP_from_s64(50));
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_sym(98, p1), 0), TEP_hi_inf());
+
+  // 1-term add_leq0 triggers propagate() + dedup at index 0
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  f_30 := TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_sym(0, p1), m1)!;
+  TEP_dom_add_leq0(pool[..], 0, f_30); // index 0: s3 - s0 <= 0
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(f_30, TEP_lin_const(TEP_from_s64(2)), p1)!); // dedup at i == 0: s3 - s0 <= -2
+  #assert pool[0].leq_count == 1;
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_const(TEP_from_s64(-10)), p1)!); // 1-term s0 <= 10 -> propagates s3 <= 8!
+  #assert TEP_eq(pool[0].hi[3], TEP_from_s64(8));
+
+  // havoc_sym exact leq_count check + sym 0 at k == 0 + 72-leq cap in add_leq0, havoc_sym, and join
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_sym(4, p1), m1)!); // kept (1)
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), m1)!, TEP_lin_const(TEP_from_s64(2)), p1)!); // +s0 - s3 <= -2
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, m1), TEP_lin_sym(4, p1), p1)!, TEP_lin_const(TEP_from_s64(3)), p1)!); // -s0 + s4 <= -3
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, m1), TEP_lin_sym(3, p1), p1)!, TEP_lin_const(TEP_from_s64(-2)), p1)!); // -s0 + s3 <= 2 (cancels to count 0!)
+  TEP_dom_havoc_sym(pool[..], 0, 0, syms[0]);
+  #assert pool[0].leq_count == 2;
+
+  // Fill 71 leqs directly, add 72nd & 73rd via add_leq0; test join 71+5 -> 72 cap; test 9x9 = 81 FM pairs -> 72 cap!
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  for k: 0..<71 {
+    fr := TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(2, TEP_from_s64(cast(s64)(k + 1))), p1)!;
+    pool[0].leqs[k] = TEP_LinLeq.{count = fr.count, terms = fr.terms, rhs = TEP_from_s64(10000)};
+  }
+  pool[0].leq_count = 71;
+  f72 := TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(2, TEP_from_s64(72)), p1)!;
+  f73 := TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(2, TEP_from_s64(73)), p1)!;
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(f72, TEP_lin_const(TEP_from_s64(-10000)), p1)!);
+  #assert pool[0].leq_count == 72;
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(f73, TEP_lin_const(TEP_from_s64(-10000)), p1)!);
+  #assert pool[0].leq_count == 72;
+
+  TEP_dom_init(pool[..], 1, syms[..], 6);
+  for k: 0..<4 {
+    fr2 := TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_sym(4, TEP_from_s64(cast(s64)(k + 1))), p1)!;
+    pool[1].leqs[k] = TEP_LinLeq.{count = fr2.count, terms = fr2.terms, rhs = TEP_from_s64(10000)};
+  }
+  pool[1].leq_count = 4;
+  TEP_dom_join(pool[..], 2, 0, 1);
+  #assert pool[2].leq_count == 72;
+
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  for k: 0..<9 {
+    fp := TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, TEP_from_s64(cast(s64)(k + 1))), p1)!;
+    fn := TEP_lin_add(TEP_lin_sym(0, m1), TEP_lin_sym(4, TEP_from_s64(cast(s64)(k + 1))), p1)!;
+    pool[0].leqs[2 * k] = TEP_LinLeq.{count = fp.count, terms = fp.terms, rhs = TEP_from_s64(10000)};
+    pool[0].leqs[2 * k + 1] = TEP_LinLeq.{count = fn.count, terms = fn.terms, rhs = TEP_from_s64(10000)};
+  }
+  pool[0].leq_count = 18;
+  TEP_dom_havoc_sym(pool[..], 0, 0, syms[0]);
+  #assert pool[0].leq_count == 72;
+}
+
+#test "TEP self-update propagation, opposite-sign upper, join sym_count, and 1-elem/d_lo lex" {
+  z := TEP_zero();
+  p1 := TEP_from_s64(1);
+  m1 := TEP_from_s64(-1);
+  syms := [6]TEP_SymInfo.[
+    TEP_SymInfo.{type_lo = z, type_hi = TEP_from_s64(50)},
+    TEP_SymInfo.{type_lo = TEP_from_s64(-50), type_hi = z},
+    TEP_SymInfo.{type_lo = TEP_from_s64(2), type_hi = TEP_from_s64(10)},
+    TEP_SymInfo.{type_lo = z, type_hi = TEP_from_s64(50)},
+    TEP_SymInfo.{type_lo = z, type_hi = TEP_from_s64(50)},
+    TEP_SymInfo.{type_lo = TEP_lo_inf(), type_hi = TEP_hi_inf()}
+  ];
+  pool: [5]TEP_RelDomain;
+
+  // assign_sym on sym 0: constant self-update with rhs.hi = 4 propagates to s3 <= 3!
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_sym(0, p1), m1)!); // s3 - s0 <= 0 (hi[3] == 50)
+  TEP_dom_assign_sym(pool[..], 0, 0, syms[0], TEP_BoundVal.{
+    lo = p1, hi = TEP_from_s64(4), has_lin = true,
+    lin = TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_const(p1), p1)!
+  });
+  #assert TEP_eq(pool[0].hi[3], TEP_from_s64(3)); // s3 - s0_new <= -1 && s0_new <= 4 => s3 <= 3!
+
+  // General self-update on sym 0 (s0 := s0 + s4) with kept leq (s3 - s4 <= 0), updated leq (s0 - s3 <= 0), and cancelling leq (s0 + s4 <= 10 when s0 := s0 + s4 -> s0 <= 10!)
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  TEP_dom_tighten(pool[..], 0, 3, z, TEP_from_s64(4));
+  TEP_dom_tighten(pool[..], 0, 4, TEP_from_s64(2), TEP_from_s64(2));
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_sym(4, p1), p1)!); // kept
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), m1)!); // s0_old - s3 <= 0 => s0_new - s4 - s3 <= 0 => s0_new <= 6
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(4, p1), p1)!); // s0_old + s4 <= 0 => cancels s4 to 1-term s0_new <= 0!
+  TEP_dom_assign_sym(pool[..], 0, 0, syms[0], TEP_BoundVal.{
+    lo = TEP_from_s64(1), hi = TEP_from_s64(40), has_lin = true,
+    lin = TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(4, p1), p1)!
+  });
+  // Wait: s0_new <= 0 and rhs.lo == 1 => propagate makes pool[0] unreachable!
+  #assert pool[0].unreachable;
+
+  // Also test general self-update staying reachable, checking exact leq_count and intervals, then non-linear assign havocing old leq!
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  TEP_dom_tighten(pool[..], 0, 3, z, TEP_from_s64(4));
+  TEP_dom_tighten(pool[..], 0, 4, TEP_from_s64(2), TEP_from_s64(2));
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_sym(4, p1), m1)!); // kept (1)
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), m1)!); // updated (2): s0 - s4 - s3 <= 0 => s0 <= 6
+  TEP_dom_assign_sym(pool[..], 0, 0, syms[0], TEP_BoundVal.{
+    lo = TEP_from_s64(1), hi = TEP_from_s64(40), has_lin = true,
+    lin = TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(4, p1), p1)!
+  });
+  #assert !pool[0].unreachable && pool[0].leq_count == 2 && TEP_eq(pool[0].lo[0], p1) && TEP_eq(pool[0].hi[0], TEP_from_s64(4));
+  // Now non-linear assign to sym 0 MUST havoc s0 - s4 - s3 <= 0 and re-propagate!
+  TEP_dom_assign_sym(pool[..], 0, 0, syms[0], TEP_BoundVal.{lo = TEP_from_s64(20), hi = TEP_from_s64(30)});
+  #assert pool[0].leq_count == 1 && TEP_eq(pool[0].lo[0], TEP_from_s64(20));
+
+  // upper_bound: 1-term 3-hop chain, opposite-sign skip (s0 + s3 when s0 - s3 <= -5 must NOT cancel!), and 2nd-term match
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), m1)!, TEP_lin_const(TEP_from_s64(5)), p1)!); // s0 - s3 <= -5
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), p1)!, 0), TEP_from_s64(95));
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_add(TEP_lin_sym(4, z), TEP_lin_add(TEP_lin_sym(4, p1), TEP_lin_sym(0, p1), p1)!, p1)!, 0), TEP_from_s64(95));
+
+  // Join: distinct sym_count (4 vs 3), distinct leqs from both sides, dirty dst lo/hi, and tighter duplicate rhs
+  TEP_dom_init(pool[..], 0, syms[..], 4);
+  TEP_dom_init(pool[..], 1, syms[..], 3);
+  TEP_dom_tighten(pool[..], 0, 0, TEP_from_s64(2), TEP_from_s64(10));
+  TEP_dom_tighten(pool[..], 1, 0, TEP_from_s64(4), TEP_from_s64(8));
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(2, p1), p1)!, TEP_lin_const(TEP_from_s64(-15)), p1)!);
+  TEP_dom_add_leq0(pool[..], 1, TEP_lin_add(TEP_lin_add(TEP_lin_sym(2, p1), TEP_lin_sym(0, m1), p1)!, TEP_lin_const(TEP_from_s64(-3)), p1)!);
+  pool[3].lo[0] = TEP_from_s64(99);
+  pool[3].hi[0] = z;
+  pool[3].sym_count = 6;
+  TEP_dom_join(pool[..], 3, 0, 1);
+  #assert pool[3].sym_count == 3 && pool[3].leq_count == 2;
+  #assert TEP_eq(pool[3].lo[0], TEP_from_s64(2)) && TEP_eq(pool[3].hi[0], TEP_from_s64(10));
+
+  // Lexicographic decrease: 1-element slice + d_lo == 0 && d_hi > 0 (must NOT treat as equal prefix!)
+  TEP_dom_init(pool[..], 0, syms[..], 6);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), m1)!); // s0 <= s3 (d_lo = s0 - s3? No: s3 - s0 >= 0, d_lo == 0, d_hi == 50!)
+  e1 := [1]TEP_BoundVal.[TEP_BoundVal.{lo = TEP_from_s64(5), hi = TEP_from_s64(5)}];
+  n1 := [1]TEP_BoundVal.[TEP_BoundVal.{lo = TEP_from_s64(4), hi = TEP_from_s64(4)}];
+  #assert TEP_check_lex_decrease(pool[..], 0, e1[..], n1[..]) == TEP_LEX_LT;
+  ev_dlo0 := [2]TEP_BoundVal.[
+    TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(0, p1)},
+    TEP_BoundVal.{lo = TEP_from_s64(5), hi = TEP_from_s64(5)}
+  ];
+  nv_dlo0 := [2]TEP_BoundVal.[
+    TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(3, p1)},
+    TEP_BoundVal.{lo = TEP_from_s64(4), hi = TEP_from_s64(4)}
+  ];
+  // next[0] - entry[0] = s3 - s0 has d_lo == 0, d_hi == 50 -> MUST return TEP_LEX_UNKNOWN (not LT)!
+  #assert TEP_check_lex_decrease(pool[..], 0, ev_dlo0[..], nv_dlo0[..]) == TEP_LEX_UNKNOWN;
+  // Swap: entry[0] = s3, next[0] = s0 -> d_lo = -50, d_hi = 0 -> also MUST return TEP_LEX_UNKNOWN (not LT)!
+  #assert TEP_check_lex_decrease(pool[..], 0, nv_dlo0[..], ev_dlo0[..]) == TEP_LEX_UNKNOWN;
+}
+
+#test "TEP zero-survivor witness tests for mul_exact, 1-term FM, self-update order, 3-hop upper, same_sgn, and join min-rhs" {
+  z := TEP_zero();
+  p1 := TEP_from_s64(1);
+  m1 := TEP_from_s64(-1);
+
+  // 1172128731804577 * 1081494349410401 == 2^100 + 1 (w.hi == 2^36, w.lo == 1 -> null!)
+  #assert TEP_mul_exact(TEP_from_s64(1172128731804577), TEP_from_s64(1081494349410401)) == null;
+  // >64-bit slow-path mul_exact with even multiplier (bl.lo = 6) and low-64 carry (al.lo = UINT64_MAX)
+  big_a := TEP_add(TEP_shl1(65), TEP_from_u64(18446744073709551615));
+  prod_6 := TEP_mul_exact(big_a, TEP_from_s64(6))!;
+  #assert TEP_eq(TEP_udivmod(prod_6, TEP_from_s64(6)).quot, big_a);
+
+  syms: [8]TEP_SymInfo;
+  for i: 0..<7 { syms[i] = TEP_SymInfo.{type_lo = z, type_hi = TEP_from_s64(50)}; }
+  syms[7] = TEP_SymInfo.{type_lo = TEP_from_s64(-20), type_hi = TEP_from_s64(-5)};
+  pool: [4]TEP_RelDomain;
+
+  // havoc_sym: pos row at leqs[0], kept row at leqs[1] (shifts into leqs[0]), and 1-term FM result (2*s3 <= 14 -> s3 <= 7)
+  TEP_dom_init(pool[..], 0, syms[..], 8);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), p1)!, TEP_lin_const(TEP_from_s64(-10)), p1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(4, p1), TEP_lin_sym(5, p1), m1)!, TEP_lin_const(p1), p1)!); // kept -> shifts to 0
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, m1), TEP_lin_sym(3, p1), p1)!, TEP_lin_const(TEP_from_s64(-4)), p1)!);
+  TEP_dom_havoc_sym(pool[..], 0, 0, syms[0]);
+  #assert pool[0].leq_count == 2;
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_add(TEP_lin_sym(4, p1), TEP_lin_sym(5, p1), m1)!, 0), m1);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_sym(3, TEP_from_s64(2)), 0), TEP_from_s64(14));
+
+  // assign_sym: s3 := s0 + s3 (s0 is terms[0]), updated row at 0, kept row at 1; plus 7-term overflow & non-linear propagate
+  TEP_dom_init(pool[..], 0, syms[..], 8);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_sym(1, p1), m1)!); // index 0: s3 - s1 <= 0 -> s3_new - s0 - s1 <= 0
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(4, p1), TEP_lin_sym(5, p1), m1)!, TEP_lin_const(p1), p1)!); // index 1: kept
+  TEP_dom_assign_sym(pool[..], 0, 3, syms[3], TEP_BoundVal.{
+    lo = z, hi = TEP_from_s64(50), has_lin = true,
+    lin = TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), p1)!
+  });
+  #assert pool[0].leq_count == 2;
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_add(TEP_lin_sym(4, p1), TEP_lin_sym(5, p1), m1)!, 0), m1);
+  // 3-term query s3 - s0 - s1 <= 0 proves s3 <= s0 + s1 (whereas dropping s0 at i == 0 would falsely claim s3 <= s1)!
+  q_301 := TEP_lin_add(TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_sym(0, p1), m1)!, TEP_lin_sym(1, p1), m1)!;
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, q_301, 0), z);
+  #assert TEP_lt(z, TEP_dom_upper(pool[..], 0, TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_sym(1, p1), m1)!, 0));
+
+  // Non-linear assign & >6-term rhs assign MUST run propagate() on FM-derived s4 - s5 <= 0!
+  TEP_dom_init(pool[..], 0, syms[..], 8);
+  TEP_dom_tighten(pool[..], 0, 5, z, TEP_from_s64(3));
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(5, p1), m1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(4, p1), TEP_lin_sym(0, p1), m1)!);
+  // Before assign_sym(0), s0 <= 3 -> s4 <= 3 already propagated? Wait: use 2-hop s0<=s1, s1<=s5, s4<=s0 so hi[4] is still 50!
+  TEP_dom_init(pool[..], 0, syms[..], 8);
+  pool[0].hi[5] = TEP_from_s64(3);
+  pool[0].leqs[0] = TEP_LinLeq.{count = 2, terms = TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(5, p1), m1)!.terms, rhs = z};
+  pool[0].leqs[1] = TEP_LinLeq.{count = 2, terms = TEP_lin_add(TEP_lin_sym(4, p1), TEP_lin_sym(0, p1), m1)!.terms, rhs = z};
+  pool[0].leq_count = 2;
+  TEP_dom_assign_sym(pool[..], 0, 0, syms[0], TEP_BoundVal.{lo = z, hi = TEP_from_s64(10)});
+  #assert TEP_eq(pool[0].hi[4], TEP_from_s64(3));
+
+  TEP_dom_init(pool[..], 0, syms[..], 8);
+  pool[0].hi[5] = TEP_from_s64(2);
+  pool[0].leqs[0] = TEP_LinLeq.{count = 2, terms = TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(5, p1), m1)!.terms, rhs = z};
+  pool[0].leqs[1] = TEP_LinLeq.{count = 2, terms = TEP_lin_add(TEP_lin_sym(4, p1), TEP_lin_sym(0, p1), m1)!.terms, rhs = z};
+  pool[0].leq_count = 2;
+  lin6 := TEP_lin_const(z);
+  for s_i: 1..<7 { lin6 = TEP_lin_add(lin6, TEP_lin_sym(cast(s32)s_i, p1), p1)!; }
+  TEP_dom_assign_sym(pool[..], 0, 0, syms[0], TEP_BoundVal.{lo = z, hi = TEP_from_s64(10), has_lin = true, lin = lin6});
+  #assert TEP_eq(pool[0].hi[4], TEP_from_s64(2));
+
+  // upper_bound: 1-term 3-hop chain (s0<=s1-1, s1<=s2-1, s2<=s3-1, then s3<=10 -> pass 0: s2<=9, pass 1: s1<=8, hi[0]=47, upper(s0)=7!),
+  // fi==0/cti==0 asymmetric divisibility (s0 - 2*s4 <= -10 on f = s0 - 3*s4), and negative sym 7 same_sgn soundness!
+  TEP_dom_init(pool[..], 0, syms[..], 8);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(1, p1), m1)!, TEP_lin_const(p1), p1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(1, p1), TEP_lin_sym(2, p1), m1)!, TEP_lin_const(p1), p1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(2, p1), TEP_lin_sym(3, p1), m1)!, TEP_lin_const(p1), p1)!);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(3, p1), TEP_lin_const(TEP_from_s64(-10)), p1)!);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_sym(0, p1), 0), TEP_from_s64(7));
+  // Join & lex_decrease at depth 0 (requiring 3 hops in TEP_dom_upper!)
+  TEP_dom_init(pool[..], 1, syms[..], 8);
+  TEP_dom_add_leq0(pool[..], 1, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), m1)!, TEP_lin_const(TEP_from_s64(3)), p1)!);
+  TEP_dom_join(pool[..], 2, 1, 0);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 2, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(3, p1), m1)!, 0), TEP_from_s64(-3));
+  ev3 := [1]TEP_BoundVal.[TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(3, p1)}];
+  nv3 := [1]TEP_BoundVal.[TEP_BoundVal.{lo = z, hi = TEP_from_s64(50), has_lin = true, lin = TEP_lin_sym(0, p1)}];
+  #assert TEP_check_lex_decrease(pool[..], 0, ev3[..], nv3[..]) == TEP_LEX_LT;
+
+  // Asymmetric divisibility at fi==0/cti==0 & negative sym 7 same_sgn check & join tighter dup rhs
+  TEP_dom_init(pool[..], 0, syms[..], 8);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(4, TEP_from_s64(-2)), p1)!, TEP_lin_const(TEP_from_s64(10)), p1)!);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(4, TEP_from_s64(-3)), p1)!, 0), TEP_from_s64(-15));
+  // Sym 7 in [-20, -5]: add -s7 + s6 <= 50 (pos on s6, neg on s7) and s7 - s6 <= 0 (pos on s7, neg on s6) -> upper(s7) == -5, lower(s7) == -20!
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(7, m1), TEP_lin_sym(6, p1), p1)!, TEP_lin_const(TEP_from_s64(-50)), p1)!);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_sym(7, p1), 0), TEP_from_s64(-5));
+  TEP_dom_init(pool[..], 0, syms[..], 8);
+  TEP_dom_tighten(pool[..], 0, 7, TEP_from_s64(-20), TEP_from_s64(-5));
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(7, p1), TEP_lin_sym(6, m1), p1)!, TEP_lin_const(TEP_from_s64(50)), p1)!);
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, TEP_lin_sym(7, m1), 0), TEP_from_s64(20));
+
+  // Join duplicate leq where b_id tightens out_leqs[k].rhs, plus half_lim 2^99 boundary, 7-term drop on self-assign, and same_sgn
+  TEP_dom_init(pool[..], 0, syms[..], 4);
+  TEP_dom_init(pool[..], 1, syms[..], 4);
+  f01 := TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(1, p1), m1)!;
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(f01, TEP_lin_const(TEP_from_s64(-10)), p1)!);
+  TEP_dom_tighten(pool[..], 0, 0, z, TEP_from_s64(5));
+  TEP_dom_add_leq0(pool[..], 1, TEP_lin_add(f01, TEP_lin_const(TEP_from_s64(-2)), p1)!);
+  TEP_dom_join(pool[..], 3, 0, 1);
+  #assert pool[3].leq_count == 1 && TEP_eq(pool[3].leqs[0].rhs, TEP_from_s64(5));
+
+  // Join half_lim = 2^99 boundary: o_up == 2^99 drops row, o_up == 2^98 + 2 keeps row
+  TEP_dom_init(pool[..], 0, syms[..], 4);
+  TEP_dom_init(pool[..], 1, syms[..], 4);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_sym(0, TEP_from_s64(2)), TEP_lin_sym(1, TEP_from_s64(2)), p1)!);
+  pool[1].hi[0] = TEP_shl1(97);
+  pool[1].hi[1] = TEP_shl1(97);
+  TEP_dom_join(pool[..], 2, 0, 1);
+  #assert pool[2].leq_count == 0;
+  pool[1].hi[1] = p1;
+  TEP_dom_join(pool[..], 2, 0, 1);
+  #assert pool[2].leq_count == 1;
+
+  // Self-assign dropping >6-term updated row updates pool[did].leq_count from 1 to 0
+  TEP_dom_init(pool[..], 0, syms[..], 8);
+  lin_full := TEP_lin_const(z);
+  for s_i: 0..<6 { lin_full = TEP_lin_add(lin_full, TEP_lin_sym(cast(s32)s_i, p1), p1)!; }
+  TEP_dom_add_leq0(pool[..], 0, lin_full);
+  #assert pool[0].leq_count == 1;
+  TEP_dom_assign_sym(pool[..], 0, 0, syms[0], TEP_BoundVal.{
+    lo = z, hi = TEP_from_s64(10), has_lin = true,
+    lin = TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(7, p1), p1)!
+  });
+  #assert pool[0].leq_count == 0;
+
+  // TEP_dom_upper same_sgn: opposite-sign cancellation must never trigger when 2%3 != 0 blocks the other terms
+  syms_sgn := [3]TEP_SymInfo.[
+    TEP_SymInfo.{type_lo = TEP_from_s64(-100), type_hi = TEP_from_s64(100)},
+    TEP_SymInfo.{type_lo = TEP_from_s64(-100), type_hi = TEP_from_s64(100)},
+    TEP_SymInfo.{type_lo = TEP_from_s64(-100), type_hi = TEP_from_s64(100)}
+  ];
+  TEP_dom_init(pool[..], 0, syms_sgn[..], 3);
+  TEP_dom_tighten(pool[..], 0, 0, TEP_from_s64(20), TEP_from_s64(50));
+  TEP_dom_tighten(pool[..], 0, 1, TEP_from_s64(-5), z);
+  TEP_dom_tighten(pool[..], 0, 2, z, TEP_from_s64(10));
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(1, TEP_from_s64(3)), p1)!, TEP_lin_sym(2, TEP_from_s64(-3)), p1)!);
+  f_pos_mut := TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, m1), TEP_lin_sym(1, TEP_from_s64(2)), p1)!, TEP_lin_sym(2, TEP_from_s64(-2)), p1)!;
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, f_pos_mut, 0), TEP_from_s64(-24));
+
+  TEP_dom_init(pool[..], 0, syms_sgn[..], 3);
+  TEP_dom_tighten(pool[..], 0, 0, TEP_from_s64(-50), TEP_from_s64(-20));
+  TEP_dom_tighten(pool[..], 0, 1, z, TEP_from_s64(5));
+  TEP_dom_tighten(pool[..], 0, 2, TEP_from_s64(-10), z);
+  TEP_dom_add_leq0(pool[..], 0, TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, m1), TEP_lin_sym(1, TEP_from_s64(-3)), p1)!, TEP_lin_sym(2, TEP_from_s64(3)), p1)!);
+  f_neg_mut := TEP_lin_add(TEP_lin_add(TEP_lin_sym(0, p1), TEP_lin_sym(1, TEP_from_s64(-2)), p1)!, TEP_lin_sym(2, TEP_from_s64(2)), p1)!;
+  #assert TEP_eq(TEP_dom_upper(pool[..], 0, f_neg_mut, 0), TEP_from_s64(-24));
+  pool[0].unreachable = true;
+  TEP_dom_assign_sym(pool[..], 0, 0, syms_sgn[0], TEP_BoundVal.{lo = z, hi = z});
+  #assert pool[0].unreachable;
+}

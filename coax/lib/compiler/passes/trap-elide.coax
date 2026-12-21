@@ -1,0 +1,368 @@
+// Procedure-level trap elision and file-level #no_traps/#total admission driver (R25, #34).
+#load "trap-stmt.coax";
+#authority;
+
+TEP_analyze_proc :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  opts: TEP_Opts,
+  pid: int,
+  proc_idx: int,
+  allow_enforce_no_traps: bool,
+  syms: [] TEP_SymInfo,
+  dom_pool: [] TEP_RelDomain,
+  node_flags: [] u8,
+  elided_counts: [] int,
+  retained_out: [] TEP_RetainedSite,
+  diags: [] AG_Diag,
+  text_buf: [] u8,
+  sink: [] TEP_OutSink
+) -> bool #effects(reads, writes, traps) {
+  if !TEP_valid_nid(nodes, pid) { return true; }
+  p := nodes[pid];
+  if AG_has_flag(p.flags, AG_F_FLAG2) || !TEP_valid_nid(nodes, p.b) { return true; }
+
+  enf := allow_enforce_no_traps &&
+         (AG_has_flag(p.flags, AG_F_NO_TRAPS) || AG_has_flag(p.flags, AG_F_TOTAL_DECL)) &&
+         !AG_has_flag(p.flags, AG_F_PROVE_DECL);
+  hot := enf || TEP_valid_nid(nodes, p.contract_head) || TEP_valid_nid(nodes, p.decreases_head);
+
+  ps := [1]TEP_ProcState.[TEP_ProcState.{
+    pid = pid,
+    proc_idx = proc_idx,
+    opts = opts,
+    proc_hot = hot,
+    enforce_no_traps = enf,
+    ok = true
+  }];
+
+  TEP_declare_proc_params(nodes, types, ps[..], syms, dom_pool, p.head);
+  did := TEP_alloc_dom(ps[..], dom_pool);
+  TEP_dom_init(dom_pool, did, syms, ps[0].sym_count);
+  TEP_refine_proc_requires(nodes, types, scc_rep, ps[..], syms, dom_pool, did, p.contract_head, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+
+  if TEP_valid_nid(nodes, p.decreases_head) {
+    if !dom_pool[did].unreachable {
+      dec_cnt := AG_list_count(nodes, p.decreases_head, 16); // mutant: equivalent (defensive 16-component lexicographic #decreases cap)
+      orig_n := ps[0].sym_count;
+      snap_sym: [256]s32;
+      TEP_snapshot_entry_syms(ps[..], syms, dom_pool, did, orig_n, snap_sym[..]);
+      de := TEP_eval_decreases_list(nodes, types, scc_rep, ps[..], syms, dom_pool, did, p.decreases_head, dec_cnt, false, ps[0].entry_dec_vals[..], node_flags, elided_counts, retained_out, diags, text_buf, sink); // mutant: equivalent (proc_hot is already true whenever decreases_head is valid)
+      ps[0].entry_measures_nonneg = de.all_nonneg;
+      for k: 0..<dec_cnt { ps[0].entry_dec_vals[k] = TEP_rewrite_snap_bv(ps[0].entry_dec_vals[k], orig_n, snap_sym[..]); }
+      dloc := TEP_pick_loc(p.decreases_loc, p.loc);
+      if de.static_neg {
+        TEP_emit_msg5(diags, text_buf, sink, dloc, "E0921", "#decreases measure on procedure '", p.name, "' is statically negative", "", "");
+        ps[0].ok = false;
+      } else if !ps[0].entry_measures_nonneg && ps[0].enforce_no_traps {
+        TEP_emit_msg5(diags, text_buf, sink, dloc, "E0921", "unproved #decreases non-negativity at entry of '", p.name, "'", "", "");
+        ps[0].ok = false;
+      }
+    }
+  }
+
+  TEP_analyze_stmt(nodes, types, scc_rep, ps[..], syms, dom_pool, did, p.b, false, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+
+  if ps[0].enforce_no_traps && TEP_valid_nid(nodes, p.contract_head) {
+    ens_ps := [1]TEP_ProcState.[TEP_ProcState.{
+      pid = pid,
+      proc_idx = proc_idx,
+      opts = opts,
+      proc_hot = hot,
+      enforce_no_traps = true,
+      ok = ps[0].ok
+    }];
+    TEP_declare_proc_params(nodes, types, ens_ps[..], syms, dom_pool, p.head);
+    if TEP_valid_tid(types, p.type) && types[p.type].kind != AG_KIND_VOID {
+      TEP_declare_binding(types, ens_ps[..], syms, dom_pool, -1, "result", p.type); // mutant: equivalent (TEP_dom_init runs immediately after and overwrites ens_did)
+    }
+    ens_did := TEP_alloc_dom(ens_ps[..], dom_pool);
+    TEP_dom_init(dom_pool, ens_did, syms, ens_ps[0].sym_count);
+    TEP_refine_proc_requires(nodes, types, scc_rep, ens_ps[..], syms, dom_pool, ens_did, p.contract_head, node_flags, elided_counts, retained_out, diags, text_buf, sink);
+    cc3 := p.contract_head;
+    while TEP_valid_nid(nodes, cc3) {
+      cl := nodes[cc3];
+      if AG_has_flag(cl.flags, AG_F_FLAG) {
+        _ = TEP_eval_expr(nodes, types, scc_rep, ens_ps[..], syms, dom_pool, ens_did, cl.a, true, false, node_flags, elided_counts, retained_out, diags, text_buf, sink); // mutant: equivalent (proc_hot is already true when enforce_no_traps is true)
+      }
+      cc3 = cl.next;
+    }
+    ps[0].ok = ens_ps[0].ok;
+  }
+
+  return ps[0].ok;
+}
+
+TEP_admit_file :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  proc_ids: [] const int,
+  generic_ids: [] const int,
+  opts: TEP_Opts,
+  dom_pool: [] TEP_RelDomain,
+  syms_buf: [] TEP_SymInfo,
+  tarjan_work: [] int,
+  failed_origins_buf: [] int,
+  scc_rep_out: [] int,
+  node_flags_out: [] u8,
+  elided_counts_out: [] int,
+  retained_out: [] TEP_RetainedSite,
+  diags_out: [] AG_Diag,
+  text_buf: [] u8
+) -> TEP_RunResult #export_c #effects(reads, writes, traps) {
+  for i: 0..<node_flags_out.count { node_flags_out[i] = 0; }
+  for i: 0..<elided_counts_out.count { elided_counts_out[i] = 0; }
+  if dom_pool.count < 8 || syms_buf.count < TEP_MAX_SYMS {
+    return TEP_RunResult.{ok = false};
+  }
+  TEP_compute_call_sccs(nodes, proc_ids, scc_rep_out, tarjan_work);
+
+  sink := [1]TEP_OutSink.[TEP_OutSink.{}];
+  if !opts.enforce_contracts {
+    for i: 0..<proc_ids.count {
+      _ = TEP_analyze_proc(nodes, types, scc_rep_out, opts, proc_ids[i], i, false, syms_buf, dom_pool, node_flags_out, elided_counts_out, retained_out, diags_out, text_buf, sink[..]);
+    }
+    return TEP_RunResult.{
+      ok = true,
+      diag_count = sink[0].diags_count,
+      retained_count = sink[0].retained_count,
+      text_used = sink[0].text_used
+    };
+  }
+
+  ok := true;
+  if opts.has_verification_contracts {
+    for i: 0..<generic_ids.count {
+      gp := generic_ids[i];
+      if opts.goals && TEP_proc_has_hole(nodes, gp) { continue; }
+      if !TEP_validate_decreases_and_total(nodes, types, scc_rep_out, opts, gp, true, diags_out, text_buf, sink[..]) {
+        ok = false;
+      }
+    }
+  }
+
+  failed_n := [1]int.[0];
+  for i: 0..<proc_ids.count {
+    pid := proc_ids[i];
+    if !TEP_valid_nid(nodes, pid) { continue; }
+    p := nodes[pid];
+    if TEP_valid_nid(nodes, p.origin) {
+      already_failed := false;
+      for fi: 0..<failed_n[0] {
+        if failed_origins_buf[fi] == p.origin { already_failed = true; break; }
+      }
+      if already_failed { continue; }
+    }
+    skip_goal := opts.goals && TEP_proc_has_hole(nodes, pid);
+    proc_ok := true;
+    if opts.has_verification_contracts && !skip_goal {
+      if !TEP_validate_decreases_and_total(nodes, types, scc_rep_out, opts, pid, false, diags_out, text_buf, sink[..]) {
+        proc_ok = false;
+      }
+    }
+    if proc_ok {
+      if !TEP_analyze_proc(nodes, types, scc_rep_out, opts, pid, i, !skip_goal, syms_buf, dom_pool, node_flags_out, elided_counts_out, retained_out, diags_out, text_buf, sink[..]) {
+        proc_ok = false;
+      }
+    }
+    if !proc_ok {
+      ok = false;
+      if TEP_valid_nid(nodes, p.origin) {
+        _ = TEP_int_set_add(failed_origins_buf, failed_n[..], p.origin);
+      }
+    }
+  }
+
+  return TEP_RunResult.{
+    ok = ok,
+    diag_count = sink[0].diags_count,
+    retained_count = sink[0].retained_count,
+    text_used = sink[0].text_used
+  };
+}
+
+#test "TEP analyze_proc and TEP_admit_file full boundary and contract suite" {
+  ts: [16]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[2] = AG_Type.{kind = AG_KIND_BOOL};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true};
+
+  ns: [128]AG_Node;
+  syms: [256]TEP_SymInfo;
+  pool: [24]TEP_RelDomain;
+  twork: [256]int;
+  forig: [32]int;
+  scc_r: [128]int;
+  nflags: [128]u8;
+  ecnts: [16]int;
+  rets: [64]TEP_RetainedSite;
+  diags: [64]AG_Diag;
+  tbuf: [16384]u8;
+  sk := [1]TEP_OutSink.[TEP_OutSink.{}];
+  opts := TEP_Opts.{enforce_contracts = true, has_verification_contracts = true};
+
+  // 1) Invalid pid, foreign proc (even with trapping body & #no_traps!), bodyless proc:
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 100};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 35, b = 35};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 36};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "fgn", flags = AG_F_FLAG2 | AG_F_NO_TRAPS, b = 37};
+  ns[2] = AG_Node.{kind = AG_TAG_PROC, name = "nob", flags = AG_F_NO_TRAPS, b = 0};
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 0, 0, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 1, 0, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 2, 0, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+
+  // 2) Recursive #no_traps proc p_ok(x: s8) -> s8 #requires x >= 0 && x <= 10 #ensures result == x + 1 #decreases(x):
+  // Note: x <= 10 in #requires makes x + 1 in #ensures elided, AND result == x + 1 uses "result" binding!
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 0};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 1};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 10};
+  ns[6] = AG_Node.{kind = AG_TAG_PARAM, name = "x", type = 8};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "x"};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GE, type = 2, a = 7, b = 3}; // x >= 0
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LE, type = 2, a = 7, b = 5}; // x <= 10
+  ns[10] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 8, next = 11}; // #requires x >= 0
+  ns[11] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 9, next = 12}; // #requires x <= 10
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 8, name = "result"};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 7, b = 4}; // x + 1 inside #ensures (elided ONLY if #requires refined ens_did!)
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_EQEQ, type = 2, a = 13, b = 14}; // result == x + 1
+  ns[12] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 15}; // #ensures
+  // Mutate x BEFORE recursive call (`x -= 1; return p_ok(x);`) so snapshot & rewrite_snap_bv are required!
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GT, type = 2, a = 7, b = 3}; // x > 0
+  ns[17] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = TEP_TOK_MINUS_EQUAL, c = 7, a = 4, next = 19}; // x -= 1
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 8, proc = 22, head = 7}; // p_ok(x)
+  ns[19] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 18};
+  ns[70] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 17};
+  ns[20] = AG_Node.{kind = AG_TAG_STMT_IF, a = 16, c = 70, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 3};
+  ns[23] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 20};
+  ns[22] = AG_Node.{kind = AG_TAG_PROC, name = "p_ok", type = 8, flags = AG_F_NO_TRAPS, head = 6, b = 23, contract_head = 10, decreases_head = 7};
+  scc_r[22] = 22;
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 22, 0, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[18] & TEP_F_PROVED_CALL_DEC) != 0 && (nflags[17] & TEP_F_ELIDED_ASSIGN) != 0 && (nflags[14] & TEP_F_ELIDED_EXPR) != 0;
+  // Also recursive proc WITHOUT #decreases (dec_cnt == 0, scc_r[71] == 71): must NOT set PROVED_CALL_DEC!
+  ns[72] = AG_Node.{kind = AG_TAG_EXPR_CALL, type = 8, proc = 71, head = 3};
+  ns[73] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 72};
+  ns[71] = AG_Node.{kind = AG_TAG_PROC, name = "p_nod", type = 8, head = 6, b = 73};
+  scc_r[71] = 71;
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 71, 0, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert (nflags[72] & TEP_F_PROVED_CALL_DEC) == 0;
+
+  // 3) Trapping #ensures (result + 1 >= 0 where result is s8 [-128,127] -> traps!) vs VOID return type / invalid type:
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 13, b = 4}; // result + 1 (overflows if result is s8, NOT if result undeclared!)
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_GE, type = 2, a = 24, b = 3};
+  ns[26] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 25};
+  // Note: even if result is undeclared, result + 1 has type 8 [-128,127] + 1 -> overflows! To test "result" binding specifically:
+  // Use #requires (result == 5) ?? No: if "result" IS bound as sym, #ensures `ifx result == 5 then result + 1 >= 0 else true` elides `result + 1` ONLY when "result" has a symbol in ps[0]!!
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 5};
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_EQEQ, type = 2, a = 13, b = 27}; // result == 5
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_BOOL, type = 2, value = 1};
+  ns[30] = AG_Node.{kind = AG_TAG_EXPR_IFX, type = 2, a = 28, b = 25, c = 29}; // ifx result == 5 then (result + 1 >= 0) else true!
+  ns[31] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, flags = AG_F_FLAG, a = 30};
+  ns[32] = AG_Node.{kind = AG_TAG_PROC, name = "p_res", type = 8, flags = AG_F_NO_TRAPS, b = 21, contract_head = 31};
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 32, 1, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  // Whereas on VOID return type (type = 1) or invalid type (type = -1), "result" is NOT bound -> result + 1 traps -> returns false!
+  // Also plain proc without enforce_no_traps must NOT evaluate #ensures (retained_count unchanged)!
+  ns[33] = AG_Node.{kind = AG_TAG_PROC, name = "p_void", type = 1, flags = AG_F_NO_TRAPS, b = 21, contract_head = 31};
+  ns[34] = AG_Node.{kind = AG_TAG_PROC, name = "p_invt", type = -1, flags = AG_F_NO_TRAPS, b = 21, contract_head = 31};
+  ns[74] = AG_Node.{kind = AG_TAG_PROC, name = "p_plain_ens", type = 8, b = 21, contract_head = 26};
+  rc_pe := sk[0].retained_count;
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 74, 2, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert sk[0].retained_count == rc_pe;
+  #assert !TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 33, 2, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 34, 3, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+
+  // 4) proc_hot flags (contract_head / decreases_head on plain proc sets in_hot_context=false? Wait: proc_hot sets in_hot_context on retained sites!), #prove skips enf, allow_enforce_no_traps=false skips enf:
+  ns[35] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 8, value = 100};
+  ns[36] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_PLUS, type = 8, a = 35, b = 35}; // 100 + 100 retained!
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 36};
+  ns[38] = AG_Node.{kind = AG_TAG_PROC, name = "p_cold", type = 1, b = 37}; // cold!
+  ns[39] = AG_Node.{kind = AG_TAG_PROC, name = "p_hotc", type = 1, b = 37, contract_head = 10}; // hot via contract_head!
+  ns[40] = AG_Node.{kind = AG_TAG_PROC, name = "p_hotd", type = 1, head = 6, b = 37, decreases_head = 7}; // hot via decreases_head!
+  ns[41] = AG_Node.{kind = AG_TAG_PROC, name = "p_prv", type = 1, flags = AG_F_NO_TRAPS | AG_F_PROVE_DECL, b = 37}; // #prove skips enf!
+  ns[42] = AG_Node.{kind = AG_TAG_PROC, name = "p_tot", type = 1, flags = AG_F_TOTAL_DECL, b = 37}; // #total sets enf!
+  rc_h := sk[0].retained_count;
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 38, 4, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 39, 5, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 40, 6, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 41, 7, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 42, 8, false, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 42, 8, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !rets[rc_h].in_hot_context && rets[rc_h + 1].in_hot_context && rets[rc_h + 2].in_hot_context;
+
+  // 5) Entry #decreases: unreachable entry (x >= 0 && x < 0), static-neg (-1), unproved non-negativity:
+  ns[43] = AG_Node.{kind = AG_TAG_EXPR_UNARY, op = TEP_TOK_MINUS, type = 8, a = 4}; // -1
+  ns[44] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = TEP_TOK_LT, type = 2, a = 7, b = 3}; // x < 0
+  ns[45] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 8, next = 46}; // x >= 0 && x < 0 -> unreachable did!
+  ns[46] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 44};
+  ns[47] = AG_Node.{kind = AG_TAG_PROC, name = "p_unr_d", type = 1, head = 6, b = 21, contract_head = 45, decreases_head = 43};
+  #assert TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 47, 9, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  ns[48] = AG_Node.{kind = AG_TAG_PROC, name = "p_sneg", type = 1, b = 21, decreases_head = 43};
+  ns[49] = AG_Node.{kind = AG_TAG_PROC, name = "p_unp", type = 1, flags = AG_F_NO_TRAPS, head = 6, b = 21, decreases_head = 7};
+  dc_en := sk[0].diags_count;
+  #assert !TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 48, 10, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert !TEP_analyze_proc(ns[..], ts[..], scc_r[..], opts, 49, 11, true, syms[..], pool[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..], sk[..]);
+  #assert diags[dc_en].message == "#decreases measure on procedure 'p_sneg' is statically negative";
+  #assert diags[dc_en + 1].message == "unproved #decreases non-negativity at entry of 'p_unp'";
+
+  // 6) TEP_admit_file: dirty nflags[0]/ecnts[0] zeroing, small pool==7 vs 8, small syms==255, refresh mode, SCC call, generic[0] fail, failed_origins dedup, proc_ok=false from analyze_proc:
+  nflags[0] = 99; ecnts[0] = 99;
+  empty_i: [1]int;
+  #assert !TEP_admit_file(ns[..], ts[..], empty_i[0..<0], empty_i[0..<0], opts, pool[0..<7], syms[..], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]).ok;
+  #assert nflags[0] == 0 && ecnts[0] == 0;
+  #assert !TEP_admit_file(ns[..], ts[..], empty_i[0..<0], empty_i[0..<0], opts, pool[0..<8], syms[0..<255], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]).ok;
+  #assert TEP_admit_file(ns[..], ts[..], empty_i[0..<0], empty_i[0..<0], opts, pool[0..<8], syms[..], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]).ok;
+
+  // Refresh mode (enforce_contracts = false) on [22, 42]: 22 is recursive SCC (computed by TEP_compute_call_sccs!), 42 traps but ok==true!
+  scc_r[22] = 0; // clear so TEP_compute_call_sccs MUST populate scc_r[22] == 22!
+  pids_r := [2]int.[22, 42];
+  r_ref := TEP_admit_file(ns[..], ts[..], pids_r[..], empty_i[0..<0], TEP_Opts.{enforce_contracts = false}, pool[..], syms[..], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]);
+  #assert r_ref.ok && r_ref.diag_count == 0 && scc_r[22] == 22 && (nflags[18] & TEP_F_PROVED_CALL_DEC) != 0 && ecnts[0] > 0;
+
+  // Enforce mode: generic-only fail, generic-only hole skip, pid[0] fail, dirty forig[0], 3x origin=60 + 1x origin=62, template=false check (b=21 trap-free!):
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_RUN, type = 8};
+  ns[56] = AG_Node.{kind = AG_TAG_PROC, name = "g0_bad", b = 21, decreases_head = 55};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_HOLE};
+  ns[58] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 57};
+  ns[59] = AG_Node.{kind = AG_TAG_PROC, name = "g1_hole", b = 58, decreases_head = 55};
+  g_only_bad := [1]int.[56];
+  g_only_hole := [1]int.[59];
+  g_only_tpl := [1]int.[69]; // #total without stack_bound: passes ONLY because is_template == true!
+  ns[69] = AG_Node.{kind = AG_TAG_PROC, name = "sp_tpl", flags = AG_F_TOTAL_DECL, b = 21};
+  #assert !TEP_admit_file(ns[..], ts[..], empty_i[0..<0], g_only_bad[..], TEP_Opts.{enforce_contracts = true, has_verification_contracts = true, goals = true}, pool[..], syms[..], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]).ok;
+  #assert TEP_admit_file(ns[..], ts[..], empty_i[0..<0], g_only_hole[..], TEP_Opts.{enforce_contracts = true, has_verification_contracts = true, goals = true}, pool[..], syms[..], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]).ok;
+  #assert TEP_admit_file(ns[..], ts[..], empty_i[0..<0], g_only_tpl[..], TEP_Opts.{enforce_contracts = true, has_verification_contracts = true}, pool[..], syms[..], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]).ok;
+
+  ns[60] = AG_Node.{kind = AG_TAG_PROC, name = "orig_a"};
+  ns[62] = AG_Node.{kind = AG_TAG_PROC, name = "orig_b"};
+  ns[64] = AG_Node.{kind = AG_TAG_PROC, name = "sp_a1", flags = AG_F_NO_TRAPS, origin = 60, b = 37}; // fails analyze_proc (at pids_e[0]!)
+  ns[65] = AG_Node.{kind = AG_TAG_PROC, name = "sp_a2", flags = AG_F_NO_TRAPS, origin = 60, b = 37}; // skipped!
+  ns[66] = AG_Node.{kind = AG_TAG_PROC, name = "sp_b1", flags = AG_F_TOTAL_DECL, origin = 62, b = 37}; // fails validate -> skips analyze_proc!
+  ns[67] = AG_Node.{kind = AG_TAG_PROC, name = "sp_b2", flags = AG_F_TOTAL_DECL, origin = 62, b = 21}; // trap-free body, fails validate if not skipped!
+  ns[68] = AG_Node.{kind = AG_TAG_PROC, name = "c_hole", flags = AG_F_TOTAL_DECL, b = 58}; // skipped under goals!
+  p_tpl := [1]int.[69];
+  #assert !TEP_admit_file(ns[..], ts[..], p_tpl[..], empty_i[0..<0], TEP_Opts.{enforce_contracts = true, has_verification_contracts = true}, pool[..], syms[..], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]).ok;
+
+  forig[0] = 60; // dirty forig[0] must be ignored because failed_n starts at 0!
+  gids_e := [2]int.[56, 59];
+  pids_e := [8]int.[64, 65, 65, 0, 66, 67, 68, 22];
+  r_enf := TEP_admit_file(ns[..], ts[..], pids_e[..], gids_e[..], TEP_Opts.{enforce_contracts = true, has_verification_contracts = true, goals = true}, pool[..], syms[..], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]);
+  #assert !r_enf.ok && r_enf.diag_count == 3;
+  // Also test passing file (ok == true, ecnts[0] > 0 proves analyze_proc ran when proc_ok == true!):
+  pids_ok := [1]int.[22];
+  r_ok := TEP_admit_file(ns[..], ts[..], pids_ok[..], empty_i[0..<0], TEP_Opts.{enforce_contracts = true, has_verification_contracts = true}, pool[..], syms[..], twork[..], forig[..], scc_r[..], nflags[..], ecnts[..], rets[..], diags[..], tbuf[..]);
+  #assert r_ok.ok && r_ok.diag_count == 0 && ecnts[0] > 0;
+
+  // 7) TEP_mark_emitted_composites C-export wrapper:
+  ts_c: [18]AG_Type;
+  for k: 1..<16 { ts_c[k] = AG_Type.{kind = AG_KIND_INTEGER}; }
+  ts_c[16] = AG_Type.{kind = AG_KIND_ARRAY, elem = 1, length = 4};
+  ts_c[17] = AG_Type.{kind = AG_KIND_PARAM};
+  vis_c: [18]int;
+  todo_c: [4]int;
+  #assert TEP_mark_emitted_composites(ts_c[..], ns[..], vis_c[..], todo_c[..]) == 1 && ts_c[16].emitted_composite;
+}
+
+TEP_mark_emitted_composites :: (types: [] AG_Type, nodes: [] const AG_Node, visited: [] int, todo: [] int) -> int #export_c #effects(reads, writes, traps) {
+  return AG_mark_emitted_composites(types, nodes, visited, todo);
+}

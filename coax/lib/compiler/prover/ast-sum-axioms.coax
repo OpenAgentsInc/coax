@@ -1,0 +1,351 @@
+// Slice-sum lemma probing and axiom instantiation for #prove (R25, #34).
+#load "ast-cex.coax";
+#authority;
+
+PVA_quick_valid_probe :: (dag: [] PVA_Dag, cone_scratch: [] PVA_Cone, path_cond: int, goal: int) -> bool #effects(reads, writes, traps) {
+  nvc := PVA_mk_and(dag, path_cond, PVA_mk_not(dag, goal));
+  if nvc == dag[0].n_false { return true; }
+  PVA_extract_cone(dag, nvc, -1, cone_scratch); // mutant: equivalent (PVA_quick_valid_probe does not read prep_goal_sub_id)
+  if cone_scratch[0].overflow { return false; }
+  vm: [PV_MAX_USER_VARS]u64;
+  rm: [4]PV_ReadWitness;
+  vc_n := ifx cone_scratch[0].var_count > 0 then cone_scratch[0].var_count else 1; // mutant: equivalent (var_count == 0 writes 0 vm entries; var_count == 1 yields 1 on both branches)
+  r := PV_solve(cone_scratch[0].nodes[0..<cone_scratch[0].node_count], cone_scratch[0].root, cone_scratch[0].var_count, 512, vm[0..<vc_n], rm[..]); // mutant: equivalent (512-step quick probe budget heuristic)
+  return r.status == PV_STATUS_UNSAT;
+}
+
+PVA_probe_param_sum_cols :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  cone_scratch: [] PVA_Cone,
+  text_buf: [] u8,
+  params: [] const PVA_ParamSym,
+  param_n: int,
+  proc_loc: AG_Loc,
+  nonneg_aids: [] bool,
+  want_ord: bool,
+  ord_lo: [] int,
+  ord_hi: [] int
+) -> int #effects(reads, writes, traps) {
+  ord_n := 0;
+  for pi: 0..<param_n {
+    pv := params[pi].val;
+    pt := PVA_phys_type(types, params[pi].type_id);
+    if pv.kind != PVA_SYM_VIEW || !PVA_valid_tid(types, pt) { continue; }
+    elem_t := PVA_phys_type(types, ifx types[pt].kind == AG_KIND_STRING then PVA_T_U8 else types[pt].elem);
+    if !PVA_valid_tid(types, elem_t) || types[elem_t].kind != AG_KIND_STRUCT || !PVA_valid_nid(nodes, types[elem_t].decl) || !PVA_valid_nid(nodes, nodes[types[elem_t].decl].contract_head) {
+      continue;
+    }
+    probe_st := [1]PVA_SsaState.[PVA_SsaState.{path_cond = dag[0].n_true, reachable = true}];
+    gen_el := PVA_fresh_sym_val(nodes, types, scc_rep, dag, ctx, text_buf, elem_t, "$sum_probe", false, true, true, probe_st[..], proc_loc); // mutant: equivalent (is_param/is_internal unused in quick probe)
+    el_leaves: [PVA_MAX_LEAF_COLS]int;
+    el_n := [1]int.[0];
+    PVA_flatten_leaves(dag, gen_el, el_leaves[..], el_n[..]);
+    if el_n[0] != pv.col_count { continue; } // mutant: equivalent (gen_el and pv share elem_t so leaf column counts match)
+
+    for c: 0..<pv.col_count {
+      aid := dag[0].col_aids[pv.col_start + c];
+      used := false;
+      for si: 0..<ctx[0].slice_sum_count {
+        if ctx[0].slice_sum_uses[si].aid == aid { used = true; break; }
+      }
+      if !used || dag[0].arrs[aid].elem_width != 64 { continue; }
+      if PVA_quick_valid_probe(dag, cone_scratch, probe_st[0].path_cond, PVA_mk_bin(dag, PV_OP_SLE, 1, PVA_c_bv(dag, 0, 64), el_leaves[c])) {
+        nonneg_aids[aid] = true;
+      }
+    }
+    if want_ord {
+      for c1: 0..<pv.col_count {
+        a1 := dag[0].col_aids[pv.col_start + c1];
+        if !nonneg_aids[a1] { continue; }
+        for c2: 0..<pv.col_count {
+          a2 := dag[0].col_aids[pv.col_start + c2];
+          if c1 == c2 || !nonneg_aids[a2] { continue; }
+          if PVA_quick_valid_probe(dag, cone_scratch, probe_st[0].path_cond, PVA_mk_bin(dag, PV_OP_SLE, 1, el_leaves[c1], el_leaves[c2])) && ord_n < ord_lo.count { // mutant: equivalent (defensive ord_lo cap)
+            ord_lo[ord_n] = a1;
+            ord_hi[ord_n] = a2;
+            ord_n += 1;
+          }
+        }
+      }
+    }
+  }
+  return ord_n;
+}
+
+PVA_build_sum_axioms :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  cone_scratch: [] PVA_Cone,
+  text_buf: [] u8,
+  params: [] const PVA_ParamSym,
+  param_n: int,
+  proc_loc: AG_Loc
+) -> int #effects(reads, writes, traps) {
+  if ctx[0].slice_sum_count == 0 { return dag[0].n_true; }
+  nonneg_aids: [PVA_MAX_ARRS]bool;
+  ord_lo: [256]int;
+  ord_hi: [256]int;
+  ord_n := PVA_probe_param_sum_cols(nodes, types, scc_rep, dag, ctx, cone_scratch, text_buf, params, param_n, proc_loc, nonneg_aids[..], true, ord_lo[..], ord_hi[..]);
+
+  sum_axioms := dag[0].n_true;
+  c64_0 := PVA_c_bv(dag, 0, 64);
+  for si: 0..<ctx[0].slice_sum_count {
+    su := ctx[0].slice_sum_uses[si];
+    zero_c := PVA_mk_bin(dag, PV_OP_EQ, 1, su.count_node, c64_0);
+    sum_axioms = PVA_mk_and(dag, sum_axioms, PVA_mk_imp(dag, zero_c, PVA_mk_bin(dag, PV_OP_EQ, 1, su.sum_node, c64_0)));
+    if !nonneg_aids[su.aid] { continue; }
+    sum_axioms = PVA_mk_and(dag, sum_axioms, PVA_mk_bin(dag, PV_OP_SLE, 1, c64_0, su.sum_node));
+    hi := PVA_mk_bin(dag, PV_OP_BV_ADD, 64, su.offset_node, su.count_node);
+    for bsi: 0..<ctx[0].base_select_count {
+      if ctx[0].base_select_sites[bsi].aid != su.aid { continue; }
+      idx := ctx[0].base_select_sites[bsi].phys_idx;
+      in_r := PVA_mk_and(dag, PVA_mk_bin(dag, PV_OP_SLE, 1, su.offset_node, idx), PVA_mk_bin(dag, PV_OP_SLT, 1, idx, hi));
+      sel := PVA_mk_select(dag, 64, PVA_arr_node(dag, su.aid), idx);
+      sum_axioms = PVA_mk_and(dag, sum_axioms, PVA_mk_imp(dag, in_r, PVA_mk_bin(dag, PV_OP_SLE, 1, sel, su.sum_node)));
+    }
+    for oi: 0..<ord_n {
+      if ord_lo[oi] != su.aid { continue; }
+      a_hi := ord_hi[oi];
+      for shi: 0..<ctx[0].slice_sum_count {
+        su_hi := ctx[0].slice_sum_uses[shi];
+        if su_hi.aid == a_hi && su_hi.offset_node == su.offset_node && su_hi.count_node == su.count_node {
+          sum_axioms = PVA_mk_and(dag, sum_axioms, PVA_mk_bin(dag, PV_OP_SLE, 1, su.sum_node, su_hi.sum_node));
+          for bsi: 0..<ctx[0].base_select_count {
+            if ctx[0].base_select_sites[bsi].aid != su.aid { continue; }
+            idx := ctx[0].base_select_sites[bsi].phys_idx;
+            in_r := PVA_mk_and(dag, PVA_mk_bin(dag, PV_OP_SLE, 1, su.offset_node, idx), PVA_mk_bin(dag, PV_OP_SLT, 1, idx, hi));
+            sel_lo := PVA_mk_select(dag, 64, PVA_arr_node(dag, su.aid), idx);
+            sel_hi := PVA_mk_select(dag, 64, PVA_arr_node(dag, a_hi), idx);
+            rem_lo := PVA_mk_bin(dag, PV_OP_BV_SUB, 64, su.sum_node, sel_lo);
+            rem_hi := PVA_mk_bin(dag, PV_OP_BV_SUB, 64, su_hi.sum_node, sel_hi);
+            no_ovf_lo := PVA_mk_not(dag, PVA_mk_bin(dag, PV_OP_SUB_OVF_S, 1, su.sum_node, sel_lo));
+            no_ovf_hi := PVA_mk_not(dag, PVA_mk_bin(dag, PV_OP_SUB_OVF_S, 1, su_hi.sum_node, sel_hi));
+            sum_axioms = PVA_mk_and(dag, sum_axioms, PVA_mk_imp(dag, in_r, PVA_mk_and(dag, PVA_mk_and(dag, no_ovf_lo, no_ovf_hi), PVA_mk_bin(dag, PV_OP_SLE, 1, rem_lo, rem_hi))));
+          }
+        }
+      }
+    }
+  }
+  return sum_axioms;
+}
+
+#test "PVA ast-sum-axioms 1: quick_valid_probe, probe_param_sum_cols, and build_sum_axioms" {
+  tbuf: [32768]u8;
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag[..]);
+  ctx := [1]PVA_VcgCtx.[PVA_VcgCtx.{}];
+  cone := [1]PVA_Cone.[PVA_Cone.{}];
+
+  #assert PVA_quick_valid_probe(dag[..], cone[..], dag[0].n_true, dag[0].n_true);
+  no_args: [1]int;
+  uf0 := PVA_mk_uf(dag[..], 1, 8, no_args[0..<0]);
+  #assert PVA_quick_valid_probe(dag[..], cone[..], dag[0].n_true, PVA_mk_bin(dag[..], PV_OP_EQ, 1, uf0, uf0));
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], dag[0].n_true, PVA_mk_bin(dag[..], PV_OP_EQ, 1, uf0, PVA_c_bv(dag[..], 7, 8)));
+  v0 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v0", width = 8});
+  vn0 := PVA_var_node(dag[..], v0);
+  #assert PVA_quick_valid_probe(dag[..], cone[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, vn0, PVA_c_bv(dag[..], 3, 8)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, vn0, PVA_c_bv(dag[..], 3, 8)));
+
+  dag_ov := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag_ov[..]);
+  lvl: [260]int;
+  for k: 0..<(PV_MAX_USER_VARS + 2) {
+    vk := PVA_alloc_var(dag_ov[..], PVA_VarMeta.{name = "v", width = 1, is_bool = true});
+    lvl[k] = PVA_var_node(dag_ov[..], vk);
+  }
+  cnt_lv := PV_MAX_USER_VARS + 2;
+  for _st: 0..<10 {
+    if cnt_lv <= 1 { break; }
+    nxt := 0;
+    for i: 0..<(cnt_lv / 2) { lvl[nxt] = PVA_mk_and(dag_ov[..], lvl[2 * i], lvl[2 * i + 1]); nxt += 1; }
+    if (cnt_lv & 1) != 0 { lvl[nxt] = lvl[cnt_lv - 1]; nxt += 1; }
+    cnt_lv = nxt;
+  }
+  #assert !PVA_quick_valid_probe(dag_ov[..], cone[..], lvl[0], dag_ov[0].n_false);
+
+  ns: [60]AG_Node;
+  ts: [36]AG_Type;
+  scc_r: [60]int;
+  ts[PVA_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[PVA_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[PVA_T_INT] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int", size = 8};
+  ts[PVA_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false, name = "u8", size = 1};
+  ts[18] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+
+  ep: [1]PVA_ParamSym;
+  #assert PVA_build_sum_axioms(ns[..], ts[..], scc_r[..], dag[..], ctx[..], cone[..], tbuf[..], ep[0..<0], 0, AG_Loc.{}) == dag[0].n_true;
+
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "b", type = PVA_T_INT};
+  ns[3] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 13};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "b", field_index = 0, type = PVA_T_INT, a = 3};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = PVA_T_INT};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 4, b = 5};
+  ns[7] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 6};
+  ns[8] = AG_Node.{kind = AG_TAG_STRUCT, name = "Acct13", head = 2, contract_head = 7};
+  ts[13] = AG_Type.{kind = AG_KIND_STRUCT, decl = 8, name = "Acct13", size = 8};
+
+  ns[10] = AG_Node.{kind = AG_TAG_FIELD, name = "hi", type = PVA_T_INT, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_FIELD, name = "lo", type = PVA_T_INT, next = 12};
+  ns[12] = AG_Node.{kind = AG_TAG_FIELD, name = "tag", type = PVA_T_U8, next = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_FIELD, name = "un_p", type = PVA_T_INT};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 20};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "hi", field_index = 0, type = PVA_T_INT, a = 14};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "lo", field_index = 1, type = PVA_T_INT, a = 14};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 16, b = 5};
+  ns[18] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 15, b = 16};
+  ns[20] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 17, next = 21};
+  ns[21] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 18};
+  ns[23] = AG_Node.{kind = AG_TAG_STRUCT, name = "RevSpan", head = 10, contract_head = 20};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 23, name = "RevSpan"};
+  ts[21] = AG_Type.{kind = AG_KIND_VIEW, elem = 20, name = "[]RevSpan"};
+  ts[22] = AG_Type.{kind = AG_KIND_VIEW, elem = -1, name = "[]e_neg"};
+  ts[23] = AG_Type.{kind = AG_KIND_STRUCT, decl = -1, name = "BadD"};
+  ts[24] = AG_Type.{kind = AG_KIND_VIEW, elem = 23, name = "[]BadD"};
+  ns[24] = AG_Node.{kind = AG_TAG_STRUCT, name = "BadC", head = 2, contract_head = -1};
+  ts[25] = AG_Type.{kind = AG_KIND_STRUCT, decl = 24, name = "BadC"};
+  ts[26] = AG_Type.{kind = AG_KIND_VIEW, elem = 25, name = "[]BadC"};
+
+  PVA_dag_init(dag[..]);
+  ctx[0] = PVA_VcgCtx.{};
+  st0 := [1]PVA_SsaState.[PVA_SsaState.{path_cond = dag[0].n_true, reachable = true}];
+  vw_rv := PVA_fresh_sym_val(ns[..], ts[..], scc_r[..], dag[..], ctx[..], tbuf[..], 21, "rv", true, false, true, st0[..], AG_Loc.{});
+  vw_ss := PVA_fresh_sym_val(ns[..], ts[..], scc_r[..], dag[..], ctx[..], tbuf[..], 18, "ss", true, false, true, st0[..], AG_Loc.{});
+  aid_hi := dag[0].col_aids[vw_rv.col_start];
+  aid_lo := dag[0].col_aids[vw_rv.col_start + 1];
+  aid_tg := dag[0].col_aids[vw_rv.col_start + 2];
+  aid_un := dag[0].col_aids[vw_rv.col_start + 3];
+  aid_ss := dag[0].col_aids[vw_ss.col_start];
+  dag[0].arrs[aid_ss].elem_width = 64;
+
+  sum_lo := PVA_eval_slice_col_sum(dag[..], ctx[..], PVA_arr_node(dag[..], aid_lo), aid_lo, vw_rv.offset_node, vw_rv.count_node);
+  prms1 := [6]PVA_ParamSym.[
+    PVA_ParamSym.{name = "rv", type_id = 21, val = vw_rv},
+    PVA_ParamSym.{name = "sc", type_id = PVA_T_INT, val = PVA_SymVal.{kind = PVA_SYM_SCALAR}},
+    PVA_ParamSym.{name = "ss", type_id = 18, val = vw_ss},
+    PVA_ParamSym.{name = "e1", type_id = 22, val = vw_ss},
+    PVA_ParamSym.{name = "e2", type_id = 24, val = vw_ss},
+    PVA_ParamSym.{name = "e3", type_id = 26, val = vw_ss}
+  ];
+  #assert PVA_build_sum_axioms(ns[..], ts[..], scc_r[..], dag[..], ctx[..], cone[..], tbuf[..], prms1[..], 6, AG_Loc.{}) != dag[0].n_true;
+
+  sum_hi := PVA_eval_slice_col_sum(dag[..], ctx[..], PVA_arr_node(dag[..], aid_hi), aid_hi, vw_rv.offset_node, vw_rv.count_node);
+  _ = PVA_eval_slice_col_sum(dag[..], ctx[..], PVA_arr_node(dag[..], aid_tg), aid_tg, vw_rv.offset_node, vw_rv.count_node);
+  _ = PVA_eval_slice_col_sum(dag[..], ctx[..], PVA_arr_node(dag[..], aid_un), aid_un, vw_rv.offset_node, vw_rv.count_node);
+  _ = PVA_eval_slice_col_sum(dag[..], ctx[..], PVA_arr_node(dag[..], aid_ss), aid_ss, vw_ss.offset_node, vw_ss.count_node);
+  sum_hi_c1 := PVA_eval_slice_col_sum(dag[..], ctx[..], PVA_arr_node(dag[..], aid_hi), aid_hi, vw_rv.offset_node, PVA_c_bv(dag[..], 1, 64));
+  sum_hi_o1 := PVA_eval_slice_col_sum(dag[..], ctx[..], PVA_arr_node(dag[..], aid_hi), aid_hi, PVA_c_bv(dag[..], 1, 64), vw_rv.count_node);
+
+  c0 := PVA_c_bv(dag[..], 0, 64);
+  c5 := PVA_c_bv(dag[..], 5, 64);
+  // `bsi == 0` on `aid_lo` at `c0` AND `bsi == 1` on `aid_ss` at `c5`:
+  ctx[0].base_select_sites[0] = PVA_SelectSite.{aid = aid_lo, phys_idx = c0};
+  ctx[0].base_select_sites[1] = PVA_SelectSite.{aid = aid_ss, phys_idx = c5};
+  ctx[0].base_select_count = 2;
+
+  nn_b: [PVA_MAX_ARRS]bool; olo: [16]int; ohi: [16]int;
+  ord_n := PVA_probe_param_sum_cols(ns[..], ts[..], scc_r[..], dag[..], ctx[..], cone[..], tbuf[..], prms1[..], 6, AG_Loc.{}, nn_b[..], true, olo[..], ohi[..]);
+  #assert ord_n == 1 && olo[0] == aid_lo && ohi[0] == aid_hi && nn_b[aid_lo] && nn_b[aid_hi] && !nn_b[aid_tg] && !nn_b[aid_un] && !nn_b[aid_ss];
+  nn_f: [PVA_MAX_ARRS]bool; olo_f: [16]int; ohi_f: [16]int;
+  #assert PVA_probe_param_sum_cols(ns[..], ts[..], scc_r[..], dag[..], ctx[..], cone[..], tbuf[..], prms1[..], 6, AG_Loc.{}, nn_f[..], false, olo_f[..], ohi_f[..]) == 0;
+
+  ax := PVA_build_sum_axioms(ns[..], ts[..], scc_r[..], dag[..], ctx[..], cone[..], tbuf[..], prms1[..], 6, AG_Loc.{});
+  vm_v: [64]u64; sb_v: [512]u8; ab_v: [512]int;
+  #assert PV_validate_dag(dag[0].nodes[0..<dag[0].node_count], ax, dag[0].var_count, vm_v[..], sb_v[..], ab_v[..]);
+
+  sel0_lo := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_lo), c0);
+  sel0_hi := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_hi), c0);
+  sel5_lo := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_lo), c5);
+  sel5_hi := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_hi), c5);
+  ax_gt0 := PVA_mk_and(dag[..], ax, PVA_mk_bin(dag[..], PV_OP_SLT, 1, c0, vw_rv.count_node));
+  ax_eq0 := PVA_mk_and(dag[..], ax, PVA_mk_bin(dag[..], PV_OP_EQ, 1, vw_rv.count_node, c0));
+  #assert PVA_quick_valid_probe(dag[..], cone[..], ax_eq0, PVA_mk_bin(dag[..], PV_OP_EQ, 1, sum_lo, c0));
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], ax_eq0, PVA_mk_bin(dag[..], PV_OP_SLE, 1, sel0_lo, sum_lo));
+  // Pin `124:105` (`PV_OP_SLT` vs `PV_OP_SLE` on `idx < hi`): at `count == 0`, `sel0_lo == 0 && sel0_hi == 5` MUST stay consistent with `ax_eq0` (`0 - 0 <= 0 - 5` is FALSE, so `SLE` makes `ax_eq0 && sel0_lo == 0 && sel0_hi == 5` UNSAT in Omega!):
+  eq0_sels := PVA_mk_and(dag[..], ax_eq0, PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, sel0_lo, c0), PVA_mk_bin(dag[..], PV_OP_EQ, 1, sel0_hi, c5)));
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], eq0_sels, dag[0].n_false);
+  #assert PVA_quick_valid_probe(dag[..], cone[..], ax_gt0, PVA_mk_bin(dag[..], PV_OP_SLE, 1, c0, sum_lo));
+  #assert PVA_quick_valid_probe(dag[..], cone[..], ax_gt0, PVA_mk_bin(dag[..], PV_OP_SLE, 1, sum_lo, sum_hi));
+  #assert PVA_quick_valid_probe(dag[..], cone[..], ax_gt0, PVA_mk_bin(dag[..], PV_OP_SLE, 1, sel0_lo, sum_lo));
+  #assert PVA_quick_valid_probe(dag[..], cone[..], ax_gt0, PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_SUB_OVF_S, 1, sum_lo, sel0_lo)));
+  #assert PVA_quick_valid_probe(dag[..], cone[..], ax_gt0, PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_SUB_OVF_S, 1, sum_hi, sel0_hi)));
+  #assert PVA_quick_valid_probe(dag[..], cone[..], ax_gt0, PVA_mk_bin(dag[..], PV_OP_SLE, 1, PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, sum_lo, sel0_lo), PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, sum_hi, sel0_hi)));
+  // Pin `122:50` (`bsi` on `aid_ss` at `c5` must NOT emit `sel5_lo <= sum_lo` or `sum_lo - sel5_lo <= sum_hi - sel5_hi`):
+  ax_gt5 := PVA_mk_and(dag[..], ax, PVA_mk_bin(dag[..], PV_OP_SLT, 1, c5, vw_rv.count_node));
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], ax_gt5, PVA_mk_bin(dag[..], PV_OP_SLE, 1, sel5_lo, sum_lo));
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], ax_gt5, PVA_mk_bin(dag[..], PV_OP_SLE, 1, PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, sum_lo, sel5_lo), PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, sum_hi, sel5_hi)));
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], ax_gt0, PVA_mk_bin(dag[..], PV_OP_SLE, 1, sum_lo, sum_hi_c1));
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], ax_gt0, PVA_mk_bin(dag[..], PV_OP_SLE, 1, sum_lo, sum_hi_o1));
+}
+
+#test "PVA ast-sum-axioms 2: non-zero slice offset_node and bsi==1 matching pin-downs" {
+  tbuf: [16384]u8;
+  ns: [30]AG_Node; ts: [24]AG_Type; scc_r: [30]int;
+  ts[PVA_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[PVA_T_INT] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int", size = 8};
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "lo", type = PVA_T_INT, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "hi", type = PVA_T_INT, next = 13};
+  ns[13] = AG_Node.{kind = AG_TAG_FIELD, name = "pos_u", type = PVA_T_INT};
+  ns[4] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "self", type = 20};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "lo", field_index = 0, type = PVA_T_INT, a = 4};
+  ns[6] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "hi", field_index = 1, type = PVA_T_INT, a = 4};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "pos_u", field_index = 2, type = PVA_T_INT, a = 4};
+  ns[7] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0, type = PVA_T_INT};
+  ns[8] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 5, b = 7};
+  ns[9] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 6, b = 5};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = PVA_TOK_GE, type = PVA_T_BOOL, a = 14, b = 7};
+  ns[10] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 8, next = 11};
+  ns[11] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 9, next = 16};
+  ns[16] = AG_Node.{kind = AG_TAG_CONTRACT_CLAUSE, a = 15};
+  ns[12] = AG_Node.{kind = AG_TAG_STRUCT, name = "Span", head = 2, contract_head = 10};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 12, name = "Span"};
+  ts[21] = AG_Type.{kind = AG_KIND_VIEW, elem = 20, name = "[]Span"};
+
+  dag := [1]PVA_Dag.[PVA_Dag.{}]; PVA_dag_init(dag[..]);
+  ctx := [1]PVA_VcgCtx.[PVA_VcgCtx.{}]; cone := [1]PVA_Cone.[PVA_Cone.{}];
+  st := [1]PVA_SsaState.[PVA_SsaState.{path_cond = dag[0].n_true, reachable = true}];
+  vw := PVA_fresh_sym_val(ns[..], ts[..], scc_r[..], dag[..], ctx[..], tbuf[..], 21, "sp", true, false, true, st[..], AG_Loc.{});
+  aid_lo := dag[0].col_aids[vw.col_start];
+  aid_hi := dag[0].col_aids[vw.col_start + 1];
+  aid_pu := dag[0].col_aids[vw.col_start + 2];
+  c0 := PVA_c_bv(dag[..], 0, 64);
+  c1 := PVA_c_bv(dag[..], 1, 64);
+  c2 := PVA_c_bv(dag[..], 2, 64);
+  c4 := PVA_c_bv(dag[..], 4, 64);
+  c5 := PVA_c_bv(dag[..], 5, 64);
+  v_ix := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "ix", width = 64});
+  ixn := PVA_var_node(dag[..], v_ix);
+  // Record `sum_hi` FIRST (`shi == 0`!) and `sum_lo` SECOND (`si == 1`!), leaving `aid_pu` unused:
+  sum_hi := PVA_eval_slice_col_sum(dag[..], ctx[..], PVA_arr_node(dag[..], aid_hi), aid_hi, c2, c2);
+  sum_lo := PVA_eval_slice_col_sum(dag[..], ctx[..], PVA_arr_node(dag[..], aid_lo), aid_lo, c2, c2);
+  ctx[0].base_select_sites[0] = PVA_SelectSite.{aid = aid_lo, phys_idx = c1};
+  ctx[0].base_select_sites[1] = PVA_SelectSite.{aid = aid_lo, phys_idx = c2};
+  ctx[0].base_select_sites[2] = PVA_SelectSite.{aid = aid_lo, phys_idx = c4};
+  ctx[0].base_select_sites[3] = PVA_SelectSite.{aid = aid_lo, phys_idx = ixn};
+  ctx[0].base_select_count = 4;
+  prms := [2]PVA_ParamSym.[PVA_ParamSym.{name = "bd", type_id = -1, val = vw}, PVA_ParamSym.{name = "sp", type_id = 21, val = vw}];
+  nn2: [PVA_MAX_ARRS]bool; olo2: [8]int; ohi2: [8]int;
+  _ = PVA_probe_param_sum_cols(ns[..], ts[..], scc_r[..], dag[..], ctx[..], cone[..], tbuf[..], prms[..], 2, AG_Loc.{}, nn2[..], false, olo2[..], ohi2[..]);
+  #assert nn2[aid_lo] && nn2[aid_hi] && !nn2[aid_pu];
+  ax_c2 := PVA_build_sum_axioms(ns[..], ts[..], scc_r[..], dag[..], ctx[..], cone[..], tbuf[..], prms[..], 2, AG_Loc.{});
+  vm2: [64]u64; sb2: [512]u8; ab2: [512]int;
+  #assert PV_validate_dag(dag[0].nodes[0..<dag[0].node_count], ax_c2, dag[0].var_count, vm2[..], sb2[..], ab2[..]);
+  sel1_lo := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_lo), c1);
+  sel1_hi := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_hi), c1);
+  sel2_lo := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_lo), c2);
+  sel2_hi := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_hi), c2);
+  sel4_lo := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_lo), c4);
+  sel4_hi := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid_hi), c4);
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], ax_c2, PVA_mk_bin(dag[..], PV_OP_SLE, 1, sel1_lo, sum_lo));
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], ax_c2, PVA_mk_bin(dag[..], PV_OP_SLE, 1, PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, sum_lo, sel1_lo), PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, sum_hi, sel1_hi)));
+  #assert PVA_quick_valid_probe(dag[..], cone[..], ax_c2, PVA_mk_bin(dag[..], PV_OP_SLE, 1, sel2_lo, sum_lo));
+  #assert PVA_quick_valid_probe(dag[..], cone[..], ax_c2, PVA_mk_bin(dag[..], PV_OP_SLE, 1, PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, sum_lo, sel2_lo), PVA_mk_bin(dag[..], PV_OP_BV_SUB, 64, sum_hi, sel2_hi)));
+  // At `idx == c4 == hi` (`4 == 4`), `33 -> 34` (`SLT -> SLE`) folds `in_r` to `n_true`, making `sum_lo == 0 && sum_hi == 0 && sel4_lo == 0 && sel4_hi == 5` (`0 <= -5`) UNSAT in Omega!
+  eq_hi_sels := PVA_mk_and(dag[..], ax_c2, PVA_mk_and(dag[..], PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, sum_lo, c0), PVA_mk_bin(dag[..], PV_OP_EQ, 1, sum_hi, c0)), PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, sel4_lo, c0), PVA_mk_bin(dag[..], PV_OP_EQ, 1, sel4_hi, c5))));
+  #assert !PVA_quick_valid_probe(dag[..], cone[..], eq_hi_sels, dag[0].n_false);
+}

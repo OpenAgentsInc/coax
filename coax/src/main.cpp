@@ -44,6 +44,7 @@
 #include "sources.h"
 #include "verify-pass.h"
 #include "jobs-pass.h"
+#include "trap-elide.h"
 #else
 #include "proto_importer.h"
 #endif
@@ -1303,7 +1304,134 @@ static bool eff_bpf_admit(const File *file, const EmitOptions &opts) {
 }
 #endif
 } // namespace coax
-#include "trap_elide.cpp"
+namespace coax {
+
+bool trap_elide_disabled() {
+  const char *v = std::getenv("COAX_NO_TRAP_ELIDE");
+  return v && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
+static void sync_ag_trap_node_flags(const File *file, const std::vector<uint8_t> &node_flags, TrapElidePlan *plan) {
+  if (!file || !plan) return;
+  for (size_t id = 1; id < node_flags.size(); ++id) {
+    const uint8_t fl = node_flags[id];
+    if (!fl) continue;
+    void *obj = file_ag_object(file, (int64_t)id);
+    if (!obj) continue;
+    if (fl & 1u) plan->no_trap_exprs.insert(static_cast<const Expr *>(obj));
+    if (fl & 2u) plan->elided_exprs.insert(static_cast<const Expr *>(obj));
+    if (fl & 4u) plan->no_trap_assigns.insert(static_cast<const Stmt *>(obj));
+    if (fl & 8u) plan->elided_assigns.insert(static_cast<const Stmt *>(obj));
+    if (fl & 16u) plan->proved_asserts.insert(static_cast<const Stmt *>(obj));
+    if (fl & 32u) plan->proved_while_decreases.insert(static_cast<const Stmt *>(obj));
+    if (fl & 64u) plan->proved_loop_invariants.insert(static_cast<const Stmt *>(obj));
+    if (fl & 128u) plan->proved_call_decreases.insert(static_cast<const Expr *>(obj));
+  }
+}
+
+static bool run_coax_trap_elide(File *file, const EmitOptions &opts, bool enforce_contracts) {
+  if (!file) return true;
+  auto plan = std::make_shared<TrapElidePlan>();
+  plan->codegen_disabled = trap_elide_disabled();
+  const int64_t n_nodes = file_ag_node_count(file);
+  if (n_nodes <= 0) {
+    file->trap_elide = std::move(plan);
+    return true;
+  }
+  std::vector<int64_t> proc_ids(file->procs.count, 0);
+  for (int32_t i = 0; i < file->procs.count; ++i)
+    proc_ids[(size_t)i] = file->procs[i] ? file->procs[i]->ck_id : 0;
+  std::vector<int64_t> generic_ids(file->generics.count, 0);
+  for (int32_t i = 0; i < file->generics.count; ++i)
+    generic_ids[(size_t)i] = file->generics[i] ? file->generics[i]->ck_id : 0;
+
+  coax_t_TEP_Opts copts{};
+  copts.wrapping = opts.wrapping;
+  copts.metal = opts.metal;
+  copts.cuda = opts.cuda;
+  copts.metal_compute = opts.metal_compute;
+  copts.quantity_device = opts.quantity_device;
+  copts.goals = opts.goals;
+  copts.has_verification_contracts = file->has_verification_contracts;
+  copts.enforce_contracts = enforce_contracts;
+
+  std::vector<coax_t_TEP_RelDomain> dom_pool(512);
+  std::vector<coax_t_TEP_SymInfo> syms_buf(256);
+  std::vector<int64_t> tarjan_work(4 * std::max<size_t>(1, proc_ids.size()) + 8, 0);
+  std::vector<int64_t> failed_origins(std::max<size_t>(1, proc_ids.size()) + 8, 0);
+  std::vector<int64_t> scc_rep((size_t)n_nodes, 0);
+  std::vector<uint8_t> node_flags((size_t)n_nodes, 0);
+  std::vector<int64_t> elided_counts(std::max<size_t>(1, proc_ids.size()), 0);
+  const size_t ret_cap = std::max<size_t>(1024, (size_t)n_nodes / 2 + 64);
+  const size_t diag_cap = std::max<size_t>(256, proc_ids.size() * 4 + generic_ids.size() * 4 + 64);
+  std::vector<coax_t_TEP_RetainedSite> retained(ret_cap);
+  std::vector<coax_t_AG_Diag> diags(diag_cap);
+  std::vector<uint8_t> text_buf(std::max<size_t>(262144, ret_cap * 96));
+
+  const coax_t_TEP_RunResult res = TEP_admit_file(
+      file_ag_nodes(file), file_ag_types(file),
+      {proc_ids.data(), (int64_t)proc_ids.size()},
+      {generic_ids.data(), (int64_t)generic_ids.size()},
+      copts,
+      {dom_pool.data(), (int64_t)dom_pool.size()},
+      {syms_buf.data(), (int64_t)syms_buf.size()},
+      {tarjan_work.data(), (int64_t)tarjan_work.size()},
+      {failed_origins.data(), (int64_t)failed_origins.size()},
+      {scc_rep.data(), (int64_t)scc_rep.size()},
+      {node_flags.data(), (int64_t)node_flags.size()},
+      {elided_counts.data(), (int64_t)elided_counts.size()},
+      {retained.data(), (int64_t)retained.size()},
+      {diags.data(), (int64_t)diags.size()},
+      {text_buf.data(), (int64_t)text_buf.size()});
+
+  for (int32_t i = 0; i < file->procs.count; ++i) {
+    const ProcDecl *p = file->procs[i];
+    if (!p) continue;
+    if (p->ck_id > 0 && (size_t)p->ck_id < scc_rep.size() && scc_rep[(size_t)p->ck_id] > 0) {
+      plan->recursive_procs.insert(p);
+      if (const auto *rep = static_cast<const ProcDecl *>(file_ag_object(file, scc_rep[(size_t)p->ck_id])))
+        plan->scc_rep[p] = rep;
+    }
+    if (elided_counts[(size_t)i] > 0)
+      plan->summaries[p].elided_count = (int32_t)elided_counts[(size_t)i];
+  }
+  sync_ag_trap_node_flags(file, node_flags, plan.get());
+
+  const int64_t rc = std::min<int64_t>(res.retained_count, (int64_t)retained.size());
+  for (int64_t i = 0; i < rc; ++i) {
+    const auto &rs = retained[(size_t)i];
+    const auto *p = static_cast<const ProcDecl *>(file_ag_object(file, rs.proc_id));
+    if (!p) continue;
+    plan->summaries[p].retained.push_back({
+        Loc{(int32_t)rs.loc.line, (int32_t)rs.loc.column, (int32_t)rs.loc.offset},
+        std::string(rs.kind.data ? rs.kind.data : "", (size_t)rs.kind.count),
+        std::string(rs.condition.data ? rs.condition.data : "", (size_t)rs.condition.count),
+        (bool)rs.in_hot_context});
+  }
+  if (enforce_contracts) {
+    const int64_t dc = std::min<int64_t>(res.diag_count, (int64_t)diags.size());
+    for (int64_t i = 0; i < dc; ++i) {
+      const auto &d = diags[(size_t)i];
+      const std::string code(d.code.data ? d.code.data : "", (size_t)d.code.count);
+      const std::string msg(d.message.data ? d.message.data : "", (size_t)d.message.count);
+      const std::string fix(d.fix.data ? d.fix.data : "", (size_t)d.fix.count);
+      error_at(file->src, Loc{(int32_t)d.loc.line, (int32_t)d.loc.column, (int32_t)d.loc.offset},
+               code.c_str(), msg, fix);
+    }
+  }
+  file->trap_elide = std::move(plan);
+  return (bool)res.ok;
+}
+
+bool trap_elide_admit(File *file, const EmitOptions &opts) {
+  return run_coax_trap_elide(file, opts, true);
+}
+
+void trap_elide_refresh(File *file, const EmitOptions &opts) {
+  (void)run_coax_trap_elide(file, opts, false);
+}
+
+}  // namespace coax
 namespace coax {
 #ifndef COAX_BOOTSTRAP_IMPORTER
 static void ag_report_diag(const Source *src, coax_t_AG_Diag d) {
@@ -5999,7 +6127,143 @@ static bool cutoff_try_library_reads(const Source *, int32_t, const EmitOptions 
 static std::string cutoff_prove_verdict_key(const File *, const ProcDecl *, const EmitOptions &) { return ""; } static bool cutoff_lookup_prove_verdict(const std::string &, uint32_t *, uint64_t *) { return false; }
 #endif
 }  // namespace coax
-#include "prove.cpp"
+namespace coax {
+
+bool prove_admit(File *file, const EmitOptions &opts, const std::string &only_proc,
+                 bool verbose_report, bool json_report) {
+  if (!file) return true;
+  const bool any_target = file->has_prove || !only_proc.empty() || verbose_report || json_report;
+  if (!any_target) return true;
+
+#ifdef COAX_BOOTSTRAP_IMPORTER
+  (void)opts;
+  for (const ProcDecl *p : file->procs) {
+    if (p && p->prove) {
+      error_at(file->src, p->prove_loc.line ? p->prove_loc : p->loc, "E0937",
+               "#prove symbolic verification requires the final compiler, not build-only stage0");
+      return false;
+    }
+  }
+  return true;
+#else
+  const int64_t n_nodes = file_ag_node_count(file);
+  if (n_nodes <= 0) return true;
+
+  std::vector<int64_t> scc_rep((size_t)n_nodes, 0);
+  if (file->trap_elide) {
+    for (const auto &[proc_ptr, rep_ptr] : file->trap_elide->scc_rep) {
+      if (proc_ptr && rep_ptr && proc_ptr->ck_id > 0 && (size_t)proc_ptr->ck_id < scc_rep.size())
+        scc_rep[(size_t)proc_ptr->ck_id] = rep_ptr->ck_id;
+    }
+  }
+  std::vector<coax_t_PVA_Dag> dag_ws(1);
+  std::vector<coax_t_PVA_VcgCtx> ctx_ws(1);
+  std::vector<coax_t_PVA_PrepWork> pw_ws(1);
+  std::vector<coax_t_PVA_Cone> cone_a_ws(1);
+  std::vector<coax_t_PVA_Cone> cone_b_ws(1);
+  std::vector<coax_t_PVA_ModelData> mdl_ws(1);
+  std::vector<coax_t_PVA_SsaState> state_pool(1024);
+  std::vector<coax_t_PVA_ReturnEdge> ret_pool(512);
+  std::vector<uint8_t> node_flags((size_t)n_nodes, 0);
+  std::vector<uint8_t> text_buf(262144, 0);
+
+  bool all_ok = true;
+  std::unordered_set<const ProcDecl *> failed_origins;
+  std::vector<std::string> rnames;
+  rnames.reserve((size_t)file->procs.count);
+  std::vector<coax_t_PVA_ReportItem> reports;
+
+  for (const ProcDecl *p : file->procs) {
+    if (!p || p->generic || p->foreign || !p->body || p->ck_id <= 0) continue;
+    const std::string pname = to_std(p->name);
+    const bool matches_only = !only_proc.empty() && pname.find(only_proc) != std::string::npos;
+    if (!only_proc.empty()) {
+      if (!matches_only) continue;
+      if (!p->prove && !verbose_report && !json_report) continue;
+    } else if (!p->prove) {
+      continue;
+    }
+    if (p->origin && failed_origins.count(p->origin)) continue;
+
+    uint32_t obls = 0;
+    uint64_t steps = 0;
+    bool cached = false;
+    bool ok = false;
+    const std::string cache_key = cutoff_prove_verdict_key(file, p, opts);
+    if (!cache_key.empty() && cutoff_lookup_prove_verdict(cache_key, &obls, &steps)) {
+      cached = true;
+      ok = true;
+      PVA_mark_proc_traps_proved(file_ag_nodes(file), p->ck_id,
+                                 {node_flags.data(), (int64_t)node_flags.size()});
+    } else {
+      const coax_t_PVA_ProveProcOut out = PVA_prove_proc(
+          file_ag_nodes(file), file_ag_types(file),
+          {scc_rep.data(), (int64_t)scc_rep.size()},
+          p->ck_id, opts.wrapping, opts.prove_steps,
+          {dag_ws.data(), 1}, {ctx_ws.data(), 1}, {pw_ws.data(), 1},
+          {cone_a_ws.data(), 1}, {cone_b_ws.data(), 1}, {mdl_ws.data(), 1},
+          {state_pool.data(), (int64_t)state_pool.size()},
+          {ret_pool.data(), (int64_t)ret_pool.size()},
+          {node_flags.data(), (int64_t)node_flags.size()},
+          {text_buf.data(), (int64_t)text_buf.size()});
+      ok = (bool)out.ok;
+      obls = out.obligations;
+      steps = out.steps;
+      if (ok && !cache_key.empty()) {
+        cutoff_save_prove_verdict(cache_key, obls, steps);
+      } else if (!ok && out.has_diag) {
+        const auto &d = out.diag;
+        const std::string code(d.code.data ? d.code.data : "", (size_t)d.code.count);
+        const std::string msg(d.message.data ? d.message.data : "", (size_t)d.message.count);
+        const std::string fix(d.fix.data ? d.fix.data : "", (size_t)d.fix.count);
+        error_at(file->src, Loc{(int32_t)d.loc.line, (int32_t)d.loc.column, (int32_t)d.loc.offset},
+                 code.c_str(), msg, fix);
+      }
+    }
+    if (!ok) {
+      all_ok = false;
+      if (p->origin) failed_origins.insert(p->origin);
+    }
+    if (verbose_report || json_report) {
+      rnames.push_back(pname);
+      const std::string &rn = rnames.back();
+      coax_t_PVA_ReportItem ri{};
+      ri.name = {rn.data(), (int64_t)rn.size()};
+      ri.ok = ok;
+      ri.cached = cached;
+      ri.obligations = obls;
+      ri.steps = steps;
+      reports.push_back(ri);
+    }
+  }
+
+  if (file->trap_elide) {
+    sync_ag_trap_node_flags(file, node_flags, file->trap_elide.get());
+  }
+
+  if (!only_proc.empty() && reports.empty() && (verbose_report || json_report)) {
+    fprintf(stderr, "coax: no procedure matching '%s'\n", only_proc.c_str());
+    return false;
+  }
+
+  if (json_report && !g_diagnostics_json) {
+    std::vector<uint8_t> rbuf(std::max<size_t>(4096, reports.size() * 256 + 256), 0);
+    const int64_t n = PVA_format_prove_report(all_ok, true,
+                                              {reports.data(), (int64_t)reports.size()},
+                                              {rbuf.data(), (int64_t)rbuf.size()});
+    if (n > 0) fwrite(rbuf.data(), 1, (size_t)n, stdout);
+  } else if (verbose_report && all_ok && !g_json_errors) {
+    std::vector<uint8_t> rbuf(std::max<size_t>(4096, reports.size() * 256 + 256), 0);
+    const int64_t n = PVA_format_prove_report(all_ok, false,
+                                              {reports.data(), (int64_t)reports.size()},
+                                              {rbuf.data(), (int64_t)rbuf.size()});
+    if (n > 0) fwrite(rbuf.data(), 1, (size_t)n, stdout);
+  }
+  return all_ok;
+#endif
+}
+
+}  // namespace coax
 namespace coax {
 #ifdef COAX_BOOTSTRAP_IMPORTER
 bool proc_has_hole(const ProcDecl *) { return false; }

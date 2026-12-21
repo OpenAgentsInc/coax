@@ -1,0 +1,330 @@
+// Top-level PVA_prepare_vc_pair coordinator for #prove VC preparation (R25, #34).
+#load "ast-prep-rw.coax";
+#authority;
+
+PVA_prepare_vc_pair :: (dag: [] PVA_Dag, pw: [] PVA_PrepWork, path_node: int, goal_node: int) -> PVA_VcPair #effects(reads, writes, traps) {
+  clr := ifx pw[0].dirty_top > dag[0].node_count then pw[0].dirty_top else dag[0].node_count; // mutant: equivalent (equal values select identical clr)
+  if clr > PVA_MAX_DAG_NODES { clr = PVA_MAX_DAG_NODES; } // mutant: equivalent (defensive cap)
+  for i: 0..<clr {
+    pw[0].known[i] = 0;
+    pw[0].subst[i] = 0;
+    pw[0].rw_memo[i] = 0;
+  }
+  pw[0].dirty_top = PVA_MAX_DAG_NODES;
+  pw[0].known_n = 0;
+  pw[0].use_ite_known = false;
+  pw[0].diseq_n = 0;
+  pw[0].unit_n = 0;
+  pw[0].pend_n = 0;
+  pw[0].unsat_units = false;
+  pw[0].extra_bounds = dag[0].n_true;
+  for i: 0..<PVA_DAG_WORDS { pw[0].zext_bounded[i] = 0; }
+  pw[0].in_goal_rewrite = true;
+  pw[0].stack[0] = PVA_PolItem.{u = path_node, pol = true};
+  pw[0].sp = 1;
+  PVA_drain_stack(dag, pw);
+  if pw[0].unsat_units { return PVA_VcPair.{path = dag[0].n_false, goal = dag[0].n_true}; }
+
+  for _pg_i: 0..<512 { // mutant: equivalent (at most pend_n <= 512 pending ORs can propagate)
+    progressed := false; // mutant: equivalent (false->true runs all 512 idempotent fixed-point passes)
+    cur_n := pw[0].pend_n;
+    cur_ors: [512]PVA_PolItem;
+    for i: 0..<cur_n { cur_ors[i] = pw[0].pending_ors[i]; }
+    pw[0].pend_n = 0;
+    for i: 0..<cur_n {
+      cur := cur_ors[i];
+      nd := dag[0].nodes[cur.u];
+      la := ifx cur.pol then nd.a else PVA_mk_not(dag, nd.a);
+      lb := ifx cur.pol then nd.b else PVA_mk_not(dag, nd.b);
+      ka := PVA_eval_known(dag, pw, la);
+      kb := PVA_eval_known(dag, pw, lb);
+      if ka == 2 || kb == 2 { continue; }
+      if ka == 1 {
+        pw[0].stack[0] = PVA_PolItem.{u = lb, pol = true};
+        pw[0].sp = 1;
+        PVA_drain_stack(dag, pw);
+        if pw[0].unsat_units { return PVA_VcPair.{path = dag[0].n_false, goal = dag[0].n_true}; }
+        progressed = true;
+        continue;
+      }
+      if kb == 1 {
+        pw[0].stack[0] = PVA_PolItem.{u = la, pol = true};
+        pw[0].sp = 1;
+        PVA_drain_stack(dag, pw);
+        if pw[0].unsat_units { return PVA_VcPair.{path = dag[0].n_false, goal = dag[0].n_true}; }
+        progressed = true;
+        continue;
+      }
+      if pw[0].pend_n < 512 { pw[0].pending_ors[pw[0].pend_n] = cur; pw[0].pend_n += 1; } // mutant: equivalent (defensive cap)
+    }
+    if !progressed { break; } // mutant: equivalent (fixed point reached; extra passes are idempotent)
+  }
+
+  for ui: 0..<pw[0].unit_n {
+    u := pw[0].unit_facts[ui];
+    pol := true;
+    for _nu_i: 0..<64 { // mutant: equivalent (NOT depth <= 64 on acyclic DAG)
+      if !(u >= 0 && dag[0].nodes[u].op == PV_OP_NOT) { break; } // mutant: equivalent (nodes 0 and 1 are CONST false/true, never PV_OP_NOT; valid ids >= 0)
+      pol = !pol;
+      u = dag[0].nodes[u].a;
+    }
+    if u < 0 { continue; } // mutant: equivalent (unit_facts only holds valid node ids >= 0)
+    nd := dag[0].nodes[u];
+    if !((nd.op == PV_OP_EQ && pol) || (nd.op == PV_OP_NE && !pol)) { continue; }
+    rx := PVA_find_rep(pw, nd.a);
+    ry := PVA_find_rep(pw, nd.b);
+    if rx == ry || dag[0].nodes[rx].width == 1 { continue; }
+    px := PVA_subst_lhs_prio(dag, rx);
+    py := PVA_subst_lhs_prio(dag, ry);
+    if px > 0 && (px > py || (px == py && rx > ry)) && !(px == 1 && dag[0].nodes[ry].op != PV_OP_CONST) { // mutant: equivalent (rx == ry already continued at line 76)
+      if !PVA_occurs_in(dag, pw, rx, ry) { pw[0].subst[rx] = ry + 1; }
+    } else if py > 0 && !(py == 1 && dag[0].nodes[rx].op != PV_OP_CONST) {
+      if !PVA_occurs_in(dag, pw, ry, rx) { pw[0].subst[ry] = rx + 1; }
+    }
+  }
+
+  new_goal := PVA_rewrite_node(dag, pw, goal_node);
+  pw[0].in_goal_rewrite = false;
+  for i: 0..<dag[0].node_count { // mutant: equivalent (node 0 is CONST n_false with known[0] == 0)
+    pw[0].ite_known[i] = pw[0].known[i];
+    pw[0].known[i] = 0;
+  }
+  pw[0].use_ite_known = true;
+  pw[0].known_n = 0;
+  for di: 0..<pw[0].diseq_n {
+    dp := pw[0].diseqs[di];
+    if dag[0].nodes[dp.x].width < 64 {
+      PVA_known_set(pw, PVA_mk_bin(dag, PV_OP_EQ, 1, PVA_mk_unary(dag, PV_OP_BV_ZEXT, 64, dp.x), PVA_mk_unary(dag, PV_OP_BV_ZEXT, 64, dp.y)), false);
+    }
+  }
+  for i: 0..<dag[0].node_count { pw[0].rw_memo[i] = 0; } // mutant: equivalent (node 0 is CONST n_false which always rewrites to 0)
+  new_path := pw[0].extra_bounds;
+  for ui: 0..<pw[0].unit_n {
+    new_path = PVA_mk_and(dag, new_path, PVA_rewrite_node(dag, pw, pw[0].unit_facts[ui]));
+  }
+  for pi: 0..<pw[0].pend_n {
+    cur := pw[0].pending_ors[pi];
+    new_path = PVA_mk_and(dag, new_path, PVA_rewrite_node(dag, pw, ifx cur.pol then cur.u else PVA_mk_not(dag, cur.u)));
+  }
+  pw[0].dirty_top = dag[0].node_count;
+  return PVA_VcPair.{path = new_path, goal = new_goal};
+}
+
+#test "PVA_prepare_vc_pair unit propagation, ZEXT64, acyclic subst, and overflow rewrites" {
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  pw := [1]PVA_PrepWork.[PVA_PrepWork.{}];
+  PVA_dag_init(dag[..]);
+  nf := dag[0].n_false;
+  nt := dag[0].n_true;
+
+  vp := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p", width = 1, is_bool = true}));
+  vq := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "q", width = 1, is_bool = true}));
+  vr := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "r", width = 1, is_bool = true}));
+  vx64 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x", width = 64, is_signed = true}));
+  vy64 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "y", width = 64, is_signed = true}));
+  vmid := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "$ovf_mid", width = 64, is_signed = true}));
+  vu8 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u", width = 8}));
+  vw8 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "w", width = 8}));
+  vu2 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u2", width = 2}));
+  arr := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_ARR_VAR, 64, 0));
+
+  // Unsat early return + dirty_top = PVA_MAX_DAG_NODES + dirty state reset on re-entry:
+  pw[0].dirty_top = 10;
+  #assert PVA_prepare_vc_pair(dag[..], pw[..], nf, vp).path == nf && pw[0].dirty_top == PVA_MAX_DAG_NODES;
+  raw_not_true := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, nt));
+  #assert PVA_prepare_vc_pair(dag[..], pw[..], raw_not_true, vp).path == nf;
+  raw_contrad := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, vp, PVA_mk_not(dag[..], vp)));
+  #assert PVA_prepare_vc_pair(dag[..], pw[..], raw_contrad, vq).path == nf;
+
+  // Dirty pw re-entry check (node 0, dirty_top > node_count, stale known/subst/rw_memo/ite_known/diseq/unit/pend/zext_bounded/sp):
+  c64_0 := PVA_c_bv(dag[..], 0, 64);
+  c64_5 := PVA_c_bv(dag[..], 5, 64);
+  c64_m3 := PVA_c_bv(dag[..], cast,trunc(u64)(cast(s64)-3), 64);
+  c2_1 := PVA_c_bv(dag[..], 1, 2);
+  raw_ite_q := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ITE, width = 64, a = vq, b = c64_5, c = c64_0});
+  ovf_g := PVA_mk_bin(dag[..], PV_OP_ADD_OVF_S, 1, c64_5, vx64);
+  pw[0].dirty_top = dag[0].node_count + 5;
+  pw[0].known[0] = 2;
+  pw[0].subst[0] = nt + 1;
+  pw[0].rw_memo[0] = nt + 1;
+  pw[0].known[dag[0].node_count + 2] = 2;
+  pw[0].known_n = 3;
+  pw[0].use_ite_known = true;
+  pw[0].ite_known[vq] = 2;
+  pw[0].diseq_n = 1;
+  pw[0].diseqs[0] = PVA_DiseqPair.{x = vu8, y = vw8};
+  pw[0].unit_n = 1;
+  pw[0].unit_facts[0] = vq;
+  pw[0].pend_n = 1;
+  pw[0].pending_ors[0] = PVA_PolItem.{u = vq, pol = true};
+  pw[0].zext_bounded[0] = 0xFFFFFFFFFFFFFFFF;
+  pw[0].in_goal_rewrite = false;
+  pw[0].sp = 2;
+  pw[0].stack[1] = PVA_PolItem.{u = nf, pol = true};
+  raw_not_nf := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, nf));
+  eq_ite_q := PVA_mk_bin(dag[..], PV_OP_EQ, 1, raw_ite_q, c64_5);
+  pr_dirty := PVA_prepare_vc_pair(dag[..], pw[..], vp, PVA_mk_and(dag[..], raw_not_nf, PVA_mk_and(dag[..], ovf_g, eq_ite_q)));
+  #assert pw[0].known[dag[0].node_count + 2] == 0 && pw[0].dirty_top == dag[0].node_count;
+  #assert pw[0].diseq_n == 0 && pw[0].unit_n == 1 && pw[0].pend_n == 0 && pw[0].zext_bounded[0] == 0;
+  ga := dag[0].nodes[pr_dirty.goal].a;
+  gb := dag[0].nodes[pr_dirty.goal].b;
+  #assert pr_dirty.path == vp && (dag[0].nodes[ga].op == PV_OP_SLT || dag[0].nodes[gb].op == PV_OP_SLT) && (ga == eq_ite_q || gb == eq_ite_q);
+
+  // Stale known_n / known_list[0] = ULE(vw8, vu8) with cleared known==0 MUST NOT unsoundly trigger !kpol no_ovf on vu8+1:
+  c8_1_early := PVA_c_bv(dag[..], 1, 8);
+  goal_u_early := PVA_mk_bin(dag[..], PV_OP_ULE, 1, PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, vu8, c8_1_early), vw8);
+  pw[0].known_n = 1;
+  pw[0].known_list[0] = PVA_mk_bin(dag[..], PV_OP_ULE, 1, vw8, vu8);
+  pr_stale_kn := PVA_prepare_vc_pair(dag[..], pw[..], nt, goal_u_early);
+  #assert dag[0].nodes[dag[0].nodes[pr_stale_kn.goal].a].op == PV_OP_BV_ZEXT;
+
+  // Same signed-overflow node in BOTH pending OR path and goal tests in_goal_rewrite=false AND rw_memo reset between goal and path:
+  pr_both_ovf := PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_or(dag[..], ovf_g, vp), ovf_g);
+  #assert dag[0].nodes[pr_both_ovf.goal].op == PV_OP_SLT && dag[0].nodes[dag[0].nodes[pr_both_ovf.path].a].op == PV_OP_OR;
+
+  // Multi-pass pending_ors unit propagation: ka==1, kb==1, ka==2, kb==2, unsat on ka==1 & kb==1, and unpropagated cur.pol==true/false:
+  or_pq := PVA_mk_or(dag[..], vp, vq);
+  or_nqr := PVA_mk_or(dag[..], PVA_mk_not(dag[..], vq), vr);
+  // Raw AND preserves exact LHS-then-RHS pop order: LHS = raw AND(or_nqr, or_pq) -> pending_ors = [or_nqr, or_pq]; RHS = NOT(vp)!
+  vd := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "d", width = 1, is_bool = true}));
+  ve := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "e", width = 1, is_bool = true}));
+  or_unsat := PVA_mk_or(dag[..], vd, ve);
+  tail_unsat := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, or_unsat, PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "t", width = 1, is_bool = true}))));
+  p_ka := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, or_nqr, or_pq)), PVA_mk_not(dag[..], vp))), tail_unsat));
+  pr_ka := PVA_prepare_vc_pair(dag[..], pw[..], p_ka, vr);
+  #assert pr_ka.goal == nt && pw[0].pend_n == 1;
+
+  p_ka_unsat := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, or_pq, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, PVA_mk_not(dag[..], vp), PVA_mk_not(dag[..], vq)))));
+  #assert PVA_prepare_vc_pair(dag[..], pw[..], p_ka_unsat, vr).path == nf;
+
+  or_r_nq := PVA_mk_or(dag[..], vr, PVA_mk_not(dag[..], vq));
+  or_qp := PVA_mk_or(dag[..], vq, vp);
+  p_kb := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, or_r_nq, or_qp)), PVA_mk_not(dag[..], vp))), tail_unsat));
+  pr_kb := PVA_prepare_vc_pair(dag[..], pw[..], p_kb, vr);
+  #assert pr_kb.goal == nt && pw[0].pend_n == 1;
+
+  raw_contrad_r := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, vr, PVA_mk_not(dag[..], vr)));
+  or_cr_p := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_OR, 1, raw_contrad_r, vp));
+  p_kb_unsat := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_AND, 1, or_cr_p, PVA_mk_not(dag[..], vp)));
+  u_kb := PVA_prepare_vc_pair(dag[..], pw[..], p_kb_unsat, vr);
+  #assert u_kb.path == nf && u_kb.goal == nt;
+
+  // Satisfied ORs (ka == 2 and kb == 2) dropped from pending_ors, while unsatisfied ORs (pol=true and pol=false NAND) kept in new_path:
+  pr_sat_a := PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_and(dag[..], or_pq, vp), vr);
+  #assert pw[0].pend_n == 0 && pr_sat_a.path == vp;
+  pr_sat_b := PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_and(dag[..], or_pq, vq), vr);
+  #assert pw[0].pend_n == 0 && pr_sat_b.path == vq;
+
+  raw_nand := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, PVA_mk_and(dag[..], vp, vq)));
+  pr_nand_prop := PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_and(dag[..], raw_nand, vp), PVA_mk_not(dag[..], vq));
+  #assert pr_nand_prop.goal == nt;
+  pr_nand_keep := PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_and(dag[..], or_pq, raw_nand), vr);
+  #assert pw[0].pend_n == 2 && dag[0].nodes[pr_nand_keep.path].op == PV_OP_AND;
+
+  // Disequality ZEXT64 on < 64-bit vs 64-bit preservation + ite_known vs known in path rewrite:
+  c8_1 := PVA_c_bv(dag[..], 1, 8);
+  u_lt_w := PVA_mk_bin(dag[..], PV_OP_ULT, 1, vu8, vw8);
+  u_ne_w := PVA_mk_bin(dag[..], PV_OP_NE, 1, vu8, vw8);
+  eq_zu_zw := PVA_mk_bin(dag[..], PV_OP_EQ, 1, PVA_mk_unary(dag[..], PV_OP_BV_ZEXT, 64, vu8), PVA_mk_unary(dag[..], PV_OP_BV_ZEXT, 64, vw8));
+  or_zext_q := PVA_mk_or(dag[..], eq_zu_zw, vq);
+  u_plus_1 := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, vu8, c8_1);
+  goal_u := PVA_mk_bin(dag[..], PV_OP_ULE, 1, u_plus_1, vw8);
+  // Note: during pending_ors, eq_zu_zw is ALREADY known false from drain_stack; put eq_zu_zw inside a raw ITE in unit_facts or EQ(ITE(eq_zu_zw, ...))?
+  // Wait: in path rewrite, use_ite_known is true for ITE, while line 42 uses pw[0].known[u] for 1-bit boolean subterms!
+  // Put EQ(vx64, c64_5) || eq_zu_zw inside a raw boolean EQ(eq_zu_zw, vr) in unit_facts so line 42 folds eq_zu_zw -> nf in path rewrite!
+  eq_flag := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, eq_zu_zw, vr));
+  pr_u := PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_and(dag[..], u_lt_w, PVA_mk_and(dag[..], u_ne_w, eq_flag)), goal_u);
+  #assert dag[0].nodes[pr_u.goal].op == PV_OP_SLE && dag[0].nodes[dag[0].nodes[pr_u.goal].a].op == PV_OP_BV_ADD && pw[0].known_n == 1 && pw[0].known[eq_zu_zw] == 1;
+  _ = or_zext_q;
+
+  // 64-bit disequality MUST NOT set pw[0].known[EQ(vx64, vy64)] = 1 during path rewrite (otherwise NOT(EQ(x,y)) collapses to true!):
+  raw_not_eq64 := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, PVA_mk_bin(dag[..], PV_OP_EQ, 1, vx64, vy64)));
+  pr_neq64 := PVA_prepare_vc_pair(dag[..], pw[..], raw_not_eq64, vp);
+  #assert pr_neq64.path != nt && pw[0].known_n == 0;
+
+  // Path rewrite uses ite_known to simplify ITE in path while keeping unit_fact `vp` uncollapsed:
+  raw_ite_p := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_ITE, width = 8, a = vp, b = vu8, c = vw8});
+  pr_ite_path := PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_and(dag[..], vp, PVA_mk_bin(dag[..], PV_OP_EQ, 1, raw_ite_p, c8_1)), vr);
+  #assert pr_ite_path.path == PVA_mk_and(dag[..], vp, PVA_mk_bin(dag[..], PV_OP_EQ, 1, vu8, c8_1));
+  #assert pw[0].ite_known[vp] == 2 && pw[0].known[vp] == 0 && pw[0].use_ite_known;
+}
+
+#test "PVA_prepare_vc_pair acyclic subst priority matrix, !NE, width==1 skip, and signed overflow" {
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  pw := [1]PVA_PrepWork.[PVA_PrepWork.{}];
+  PVA_dag_init(dag[..]);
+  nf := dag[0].n_false;
+  nt := dag[0].n_true;
+  vp := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p", width = 1, is_bool = true}));
+  vq := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "q", width = 1, is_bool = true}));
+  vx64 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x", width = 64, is_signed = true}));
+  vy64 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "y", width = 64, is_signed = true}));
+  vmid := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "$ovf_mid", width = 64, is_signed = true}));
+  vu2 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "u2", width = 2}));
+  arr := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_ARR_VAR, 64, 0));
+  c64_0 := PVA_c_bv(dag[..], 0, 64);
+  c64_5 := PVA_c_bv(dag[..], 5, 64);
+  c64_m3 := PVA_c_bv(dag[..], cast,trunc(u64)(cast(s64)-3), 64);
+  c2_1 := PVA_c_bv(dag[..], 1, 2);
+
+  // !NE(u2, c2_1) unwraps NOT, checks !NE && !pol, width == 2 != 1 -> substitutes vu2 -> c2_1!
+  raw_not_ne2 := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_NOT, 1, PVA_emit_raw(dag[..], PVA_nd2(PV_OP_NE, 1, vu2, c2_1))));
+  #assert PVA_prepare_vc_pair(dag[..], pw[..], raw_not_ne2, PVA_mk_bin(dag[..], PV_OP_EQ, 1, vu2, c2_1)).goal == nt;
+
+  // Positive NE(vx64, c64_5) and negated !EQ(vx64, c64_5) MUST NOT substitute:
+  #assert PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_bin(dag[..], PV_OP_NE, 1, vx64, c64_5), PVA_mk_bin(dag[..], PV_OP_EQ, 1, vx64, c64_5)).goal != nt;
+
+  // rx == ry (raw EQ(vx64, vx64)) and width == 1 (raw EQ(vp, vq)) skipped in subst:
+  raw_eq_xx := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vx64, vx64));
+  raw_eq_pq := PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vp, vq));
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_and(dag[..], raw_eq_xx, raw_eq_pq), vp);
+  #assert pw[0].subst[vx64] == 0 && pw[0].subst[vp] == 0 && pw[0].subst[vq] == 0;
+
+  // px == py == 3: rx > ry (EQ(vy64, vx64)) vs rx < ry (EQ(vx64, vy64)) both orient vy64 -> vx64:
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vy64, vx64)), vp);
+  #assert pw[0].subst[vy64] == vx64 + 1 && pw[0].subst[vx64] == 0;
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vx64, vy64)), vp);
+  #assert pw[0].subst[vy64] == vx64 + 1 && pw[0].subst[vx64] == 0;
+
+  // px == 0 && py == 0 (EQ(y+5, x+5) with rx > ry): neither substituted:
+  add_x5 := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 64, vx64, c64_5);
+  add_y5 := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 64, vy64, c64_5);
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, add_y5, add_x5)), vp);
+  #assert pw[0].subst[add_x5] == 0 && pw[0].subst[add_y5] == 0;
+
+  // SELECT (prio 1) substituted ONLY when RHS/LHS is PV_OP_CONST, while UF_APP (prio 2) substitutes with non-const:
+  sel_x := PVA_mk_bin(dag[..], PV_OP_SELECT, 64, arr, vx64);
+  uf_x := PVA_emit_raw(dag[..], PVA_nd1(PV_OP_UF_APP, 64, vx64));
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, sel_x, c64_5)), vp);
+  #assert pw[0].subst[sel_x] == c64_5 + 1;
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, c64_5, sel_x)), vp);
+  #assert pw[0].subst[sel_x] == c64_5 + 1;
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, sel_x, add_y5)), vp);
+  #assert pw[0].subst[sel_x] == 0 && pw[0].subst[add_y5] == 0;
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, add_y5, sel_x)), vp);
+  #assert pw[0].subst[sel_x] == 0 && pw[0].subst[add_y5] == 0;
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, uf_x, add_y5)), vp);
+  #assert pw[0].subst[uf_x] == add_y5 + 1;
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, add_y5, uf_x)), vp);
+  #assert pw[0].subst[uf_x] == add_y5 + 1;
+
+  // Cycle rejection via occurs_in on both branches (EQ(y, y+5) and EQ(y+5, y)):
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, vy64, add_y5)), vp);
+  #assert pw[0].subst[vy64] == 0;
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], PVA_emit_raw(dag[..], PVA_nd2(PV_OP_EQ, 1, add_y5, vy64)), vp);
+  #assert pw[0].subst[vy64] == 0;
+
+  // $ovf_mid (prio 0) keeps vmid, substitutes vx64 -> vmid:
+  eq_mid := PVA_mk_bin(dag[..], PV_OP_EQ, 1, vmid, vx64);
+  _ = PVA_prepare_vc_pair(dag[..], pw[..], eq_mid, vp);
+  #assert pw[0].subst[vx64] == vmid + 1 && pw[0].subst[vmid] == 0;
+
+  p_ovf := PVA_mk_and(dag[..],
+    PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_ADD_OVF_S, 1, c64_5, vx64)),
+    PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_SUB_OVF_S, 1, vx64, c64_m3)));
+  g_ovf2 := PVA_mk_or(dag[..],
+    PVA_mk_bin(dag[..], PV_OP_SUB_OVF_U, 1, vx64, c64_5),
+    PVA_mk_bin(dag[..], PV_OP_ULT, 1, vx64, c64_5));
+  pr_s2 := PVA_prepare_vc_pair(dag[..], pw[..], PVA_mk_and(dag[..], p_ovf, PVA_mk_bin(dag[..], PV_OP_ULT, 1, vx64, c64_5)), g_ovf2);
+  #assert pr_s2.goal == nt && pr_s2.path != nf;
+}

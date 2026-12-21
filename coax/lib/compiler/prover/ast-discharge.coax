@@ -1,0 +1,190 @@
+// Multi-engine VC obligation discharge for #prove (R25, #34).
+#load "ast-shrink.coax";
+#authority;
+
+PVA_discharge_proc_obls :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  scc_rep: [] const int,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  pw: [] PVA_PrepWork,
+  cone: [] PVA_Cone,
+  sc: [] PVA_Cone,
+  mdl: [] PVA_ModelData,
+  text_buf: [] u8,
+  pid: int,
+  params: [] const PVA_ParamSym,
+  param_n: int,
+  prove_steps: u64,
+  node_flags: [] u8
+) -> PVA_ProveProcOut #effects(reads, writes, traps) {
+  p := nodes[pid];
+  pname := p.name;
+  if ctx[0].unsupported {
+    msg := PVA_fmt3(ctx, text_buf, "#prove procedure '", pname, PVA_fmt3(ctx, text_buf, "' uses construct outside decidable solver fragment: ", ctx[0].unsupported_reason, ""));
+    return PVA_fail_diag(ctx[0].unsupported_loc, "E0937", msg, "extract unsupported operations behind a contract-annotated helper or use #forall");
+  }
+  if dag[0].overflow {
+    msg := "#prove obligation (procedure DAG) exceeded solver DAG capacity";
+    return PVA_fail_diag(p.loc, "E0937", msg, PVA_fmt3(ctx, text_buf, "split '", pname, "' into smaller modular #prove lemmas"));
+  }
+
+  rem_steps := [1]u64.[prove_steps];
+  total_steps := [1]u64.[0];
+  obl_count := cast(u32)ctx[0].obl_count;
+  sum_axioms := PVA_build_sum_axioms(nodes, types, scc_rep, dag, ctx, cone, text_buf, params, param_n, p.loc);
+
+  var_model: [PV_MAX_USER_VARS]u64;
+  read_model: [PV_MAX_READS]PV_ReadWitness;
+
+  for oi: 0..<ctx[0].obl_count {
+    obl := ctx[0].obligations[oi];
+    oloc := PVA_pick_loc(obl.loc, p.loc);
+    base_path := ifx sum_axioms != dag[0].n_true then PVA_mk_and(dag, obl.path_node, sum_axioms) else obl.path_node; // mutant: equivalent (PVA_mk_and folds n_true to obl.path_node)
+    pr := PVA_prepare_vc_pair(dag, pw, base_path, obl.cond_node);
+    if pr.goal == dag[0].n_true || pr.path == dag[0].n_false { continue; } // mutant: equivalent (full_neg_vc below folds both to n_false)
+
+    full_neg_vc := PVA_mk_and(dag, pr.path, PVA_mk_not(dag, pr.goal));
+    if full_neg_vc == dag[0].n_false { continue; }
+    sliced_path := PVA_slice_relevant_path(dag, pr.path, pr.goal);
+    sliced_neg_vc := PVA_mk_and(dag, sliced_path, PVA_mk_not(dag, pr.goal));
+    if sliced_neg_vc == dag[0].n_false { continue; } // mutant: equivalent (sliced_path >= pr.path, so sliced_neg_vc == n_false implies full_neg_vc == n_false)
+
+    if rem_steps[0] == 0 {
+      msg := PVA_fmt_u64_msg(ctx, text_buf, "#prove exceeded --prove-steps budget (", prove_steps, PVA_fmt3(ctx, text_buf, ") on ", obl.description, ""));
+      return PVA_fail_diag(oloc, "E0937", msg, "increase --prove-steps N or add intermediate #assert / helper lemmas");
+    }
+
+    res := PVA_run_cone(dag, sliced_neg_vc, pr.goal, rem_steps[..], total_steps[..], cone, var_model[..], read_model[..]);
+    if res.status == PV_STATUS_UNSAT { continue; }
+    if sliced_neg_vc != full_neg_vc && res.status == PV_STATUS_SAT {
+      full_res := PVA_run_cone(dag, full_neg_vc, pr.goal, rem_steps[..], total_steps[..], cone, var_model[..], read_model[..]);
+      if full_res.status == PV_STATUS_UNSAT { continue; }
+      res = full_res;
+    }
+
+    if cone[0].overflow || dag[0].overflow {
+      msg := PVA_fmt3(ctx, text_buf, "#prove obligation (", obl.description, ") exceeded solver DAG capacity");
+      return PVA_fail_diag(oloc, "E0937", msg, PVA_fmt3(ctx, text_buf, "split '", pname, "' into smaller modular #prove lemmas"));
+    }
+    if res.status == PV_STATUS_INVALID {
+      msg := PVA_fmt3(ctx, text_buf, "#prove obligation (", obl.description, ") produced an unsupported solver term");
+      return PVA_fail_diag(oloc, "E0937", msg, "simplify expression or split into modular #prove lemmas");
+    }
+    if res.status != PV_STATUS_SAT {
+      msg := PVA_fmt_u64_msg(ctx, text_buf, PVA_fmt3(ctx, text_buf, "#prove obligation (", obl.description, ") exceeded --prove-steps budget ("), prove_steps, ")");
+      return PVA_fail_diag(oloc, "E0937", msg, "increase --prove-steps N or refactor into modular #prove lemmas");
+    }
+
+    PVA_shrink_and_fill_model(dag, full_neg_vc, pr.goal, rem_steps[..], total_steps[..], cone, sc, var_model[..], read_model[..], res.read_count, mdl);
+
+    cex := PVA_format_counterexample(nodes, types, scc_rep, dag, ctx, text_buf, pid, params, param_n, mdl);
+    err_code := ifx obl.kind == PVA_OBL_LOOP_INV_ENTRY || obl.kind == PVA_OBL_LOOP_INV_PRES then "E0935" else "E0936";
+    m0 := PVA_fmt3(ctx, text_buf, "#prove falsified ", obl.description, PVA_fmt3(ctx, text_buf, " in '", pname, "'"));
+    full_msg := ifx cex.bindings.count > 0 then PVA_fmt3(ctx, text_buf, m0, " — counterexample: ", cex.bindings) else m0; // mutant: equivalent (non-empty "name = val" binding always has count >= 5)
+    fix_msg := PVA_fmt3(ctx, text_buf, "reproduce with:\n", cex.snippet, "");
+    return PVA_fail_diag(oloc, err_code, full_msg, fix_msg);
+  }
+
+  PVA_mark_proc_traps_proved(nodes, pid, node_flags);
+  return PVA_ProveProcOut.{ok = true, obligations = obl_count, steps = total_steps[0]};
+}
+
+#test "PVA ast-discharge: error codes, full-VC retry, sliced==full single-solve, and E0935/E0936" {
+  tbuf: [65536]u8;
+  ns: [20]AG_Node; ts: [20]AG_Type; scc_r: [20]int; nf: [20]u8;
+  ts[PVA_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[PVA_T_INT] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int"};
+  ts[PVA_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false, name = "u8"};
+  ns[2] = AG_Node.{kind = AG_TAG_STMT_ASSERT};
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "p_test", type = PVA_T_VOID, b = 2, loc = AG_Loc.{line = 10}};
+  dag: [1]PVA_Dag; ctx: [1]PVA_VcgCtx; pw: [1]PVA_PrepWork; ca: [1]PVA_Cone; cb: [1]PVA_Cone; mdl: [1]PVA_ModelData;
+  no_p: [1]PVA_ParamSym;
+  vm_m: [PV_MAX_USER_VARS]u64; rm_m: [PV_MAX_READS]PV_ReadWitness;
+
+  PVA_dag_init(dag[..]);
+  ctx[0] = PVA_VcgCtx.{unsupported = true, unsupported_loc = AG_Loc.{line = 77}, unsupported_reason = "bad_op"};
+  r_un := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 1000, nf[..]);
+  #assert !r_un.ok && r_un.diag.code == "E0937" && r_un.diag.loc.line == 77;
+  ctx[0] = PVA_VcgCtx.{};
+  r_0 := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 0, nf[..]);
+  #assert r_0.ok && r_0.steps == 0;
+  dag[0].overflow = true;
+  r_do := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 1000, nf[..]);
+  #assert !r_do.ok && r_do.diag.code == "E0937" && r_do.diag.loc.line == 10;
+
+  // `sliced != full` UNSAT retry, `sliced != full` BOTH SAT (`res = full_res`), and `rem_steps == 0`:
+  PVA_dag_init(dag[..]);
+  ctx[0] = PVA_VcgCtx.{};
+  vz := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "z", width = 8});
+  vy := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "y", width = 8});
+  a_ir := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "ai", elem_type_id = PVA_T_U8, elem_width = 8});
+  zn := PVA_var_node(dag[..], vz); yn := PVA_var_node(dag[..], vy);
+  z_contrad := PVA_mk_bin(dag[..], PV_OP_EQ, 1, PVA_mk_bin(dag[..], PV_OP_BV_MUL, 8, zn, zn), PVA_c_bv(dag[..], 2, 8));
+  y_goal := PVA_mk_bin(dag[..], PV_OP_EQ, 1, yn, PVA_c_bv(dag[..], 5, 8));
+  ctx[0].obligations[0] = PVA_Obligation.{kind = PVA_OBL_ASSERT_STMT, description = "triv", path_node = y_goal, cond_node = y_goal};
+  ctx[0].obligations[1] = PVA_Obligation.{kind = PVA_OBL_ASSERT_STMT, description = "retry_obl", path_node = z_contrad, cond_node = y_goal, loc = AG_Loc.{line = 22}};
+  ctx[0].obl_count = 2;
+  r_ret := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 50000, nf[..]);
+  #assert r_ret.ok && r_ret.obligations == 2 && r_ret.steps > 0 && nf[2] == PVA_F_PROVED_ASSERT;
+  r_s0 := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 0, nf[..]);
+  #assert !r_s0.ok && r_s0.diag.code == "E0937" && r_s0.diag.loc.line == 22;
+
+  // `sliced != full` BOTH SAT (`res = full_res` updates `read_count` from 0 to 1 AND binds `z = 3`!):
+  z_sat := PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, PVA_mk_bin(dag[..], PV_OP_BV_MUL, 8, zn, zn), PVA_c_bv(dag[..], 9, 8)), PVA_mk_bin(dag[..], PV_OP_ULT, 1, zn, PVA_c_bv(dag[..], 10, 8)));
+  ir_rd := PVA_mk_bin(dag[..], PV_OP_NE, 1, PVA_mk_select(dag[..], 8, PVA_arr_node(dag[..], a_ir), PVA_c_bv(dag[..], 0, 64)), PVA_c_bv(dag[..], 0, 8));
+  ctx[0].obligations[0] = PVA_Obligation.{kind = PVA_OBL_ASSERT_STMT, description = "f_sat", path_node = PVA_mk_and(dag[..], z_sat, ir_rd), cond_node = y_goal};
+  ctx[0].obl_count = 1;
+  pz := [1]PVA_ParamSym.[PVA_ParamSym.{name = "z", type_id = PVA_T_U8, val = PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_U8, width = 8, is_signed = false, node = zn}}];
+  rf_sat := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, pz[..], 1, 50000, nf[..]);
+  #assert !rf_sat.ok && rf_sat.diag.code == "E0936" && mdl[0].read_count == 1 && rf_sat.diag.message == "#prove falsified f_sat in 'p_test' — counterexample: z = 3";
+
+  // `sliced == full` single-solve check (pins `&&` vs `||` on `sliced_neg_vc != full_neg_vc && res.status == PV_STATUS_SAT`):
+  PVA_dag_init(dag[..]);
+  ctx[0] = PVA_VcgCtx.{};
+  vv0 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v0.count", width = 64, is_slice_len = true});
+  vv0n := PVA_var_node(dag[..], vv0);
+  p_v0 := PVA_mk_or(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, vv0n, PVA_c_bv(dag[..], 6, 64)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, vv0n, PVA_c_bv(dag[..], 1, 64)));
+  g_v0 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, vv0n, PVA_c_bv(dag[..], 99, 64));
+  ctx[0].obligations[0] = PVA_Obligation.{kind = PVA_OBL_ASSERT_STMT, description = "eq_vc", path_node = p_v0, cond_node = g_v0};
+  ctx[0].obl_count = 1;
+  pr0 := PVA_prepare_vc_pair(dag[..], pw[..], p_v0, g_v0);
+  rem0 := [1]u64.[50000]; tot0 := [1]u64.[0];
+  _ = PVA_run_cone(dag[..], PVA_mk_and(dag[..], pr0.path, PVA_mk_not(dag[..], pr0.goal)), pr0.goal, rem0[..], tot0[..], ca[..], vm_m[..], rm_m[..]);
+  _ = PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, tot0[0] + 4150, nf[..]);
+  #assert mdl[0].var_bits[vv0] == 1;
+
+  ctx[0].obligations[0] = PVA_Obligation.{kind = PVA_OBL_ASSERT_STMT, description = "om1", path_node = dag[0].n_true, cond_node = PVA_mk_bin(dag[..], PV_OP_ULT, 1, vv0n, PVA_c_bv(dag[..], 6, 64)), loc = AG_Loc.{line = 33}};
+  r_s1 := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 1, nf[..]);
+  #assert !r_s1.ok && r_s1.diag.code == "E0937" && r_s1.diag.loc.line == 33 && r_s1.diag.message == "#prove obligation (om1) exceeded --prove-steps budget (1)";
+
+  dag_ov := [1]PVA_Dag.[PVA_Dag.{}]; PVA_dag_init(dag_ov[..]);
+  vx_o := PVA_alloc_var(dag_ov[..], PVA_VarMeta.{name = "xo", width = 64});
+  xn_o := PVA_var_node(dag_ov[..], vx_o);
+  lvl2: [270]int;
+  for k: 0..<270 { lvl2[k] = PVA_mk_bin(dag_ov[..], PV_OP_BV_ADD, 64, xn_o, PVA_c_bv(dag_ov[..], cast(u64)(k + 1), 64)); }
+  cnt_lv2 := 270;
+  for _st2: 0..<10 {
+    if cnt_lv2 <= 1 { break; }
+    nxt2 := 0;
+    for i: 0..<(cnt_lv2 / 2) { lvl2[nxt2] = PVA_mk_bin(dag_ov[..], PV_OP_BV_ADD, 64, lvl2[2 * i], lvl2[2 * i + 1]); nxt2 += 1; }
+    if (cnt_lv2 & 1) != 0 { lvl2[nxt2] = lvl2[cnt_lv2 - 1]; nxt2 += 1; }
+    cnt_lv2 = nxt2;
+  }
+  ctx[0].obligations[0] = PVA_Obligation.{kind = PVA_OBL_ASSERT_STMT, description = "big_c", path_node = dag_ov[0].n_true, cond_node = PVA_mk_bin(dag_ov[..], PV_OP_EQ, 1, lvl2[0], PVA_c_bv(dag_ov[..], 0, 64))};
+  r_co := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag_ov[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 5000, nf[..]);
+  #assert !r_co.ok && r_co.diag.code == "E0937" && r_co.diag.message == "#prove obligation (big_c) exceeded solver DAG capacity";
+
+  PVA_dag_init(dag[..]);
+  v_bad := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "bad_w", width = 7});
+  ctx[0].obligations[0] = PVA_Obligation.{kind = PVA_OBL_ASSERT_STMT, description = "inv_t", path_node = dag[0].n_true, cond_node = PVA_mk_bin(dag[..], PV_OP_EQ, 1, PVA_var_node(dag[..], v_bad), PVA_c_bv(dag[..], 1, 7))};
+  r_inv := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 5000, nf[..]);
+  #assert !r_inv.ok && r_inv.diag.code == "E0937" && r_inv.diag.message == "#prove obligation (inv_t) produced an unsupported solver term";
+
+  ctx[0].obligations[0] = PVA_Obligation.{kind = PVA_OBL_LOOP_INV_ENTRY, description = "inv_e", path_node = dag[0].n_true, cond_node = dag[0].n_false};
+  r_e1 := PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 5000, nf[..]);
+  #assert !r_e1.ok && r_e1.diag.code == "E0935" && r_e1.diag.message == "#prove falsified inv_e in 'p_test'";
+  ctx[0].obligations[0] = PVA_Obligation.{kind = PVA_OBL_LOOP_INV_PRES, description = "inv_p", path_node = dag[0].n_true, cond_node = dag[0].n_false};
+  #assert PVA_discharge_proc_obls(ns[..], ts[..], scc_r[..], dag[..], ctx[..], pw[..], ca[..], cb[..], mdl[..], tbuf[..], 1, no_p[0..<0], 0, 5000, nf[..]).diag.code == "E0935";
+}

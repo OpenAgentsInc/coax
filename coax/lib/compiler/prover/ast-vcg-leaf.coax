@@ -1,0 +1,445 @@
+// Non-recursive leaf helpers for the #prove AST Verification Condition Generator:
+// McCarthy view element writes, pure-callee UF ID table, observer slice-sum loop
+// reducer, and identifier-occurrence AST scanner (R25, #34).
+#load "ast-ops.coax";
+#authority;
+
+PVA_MAX_RETS      :: 64;
+PVA_MAX_BRANCHES  :: 64;
+PVA_MAX_CALL_ARGS :: 16;
+
+PVA_state_set_arr_node :: (st: [] PVA_SsaState, aid: int, anode: int) #effects(reads, writes, traps) {
+  if aid < 0 || aid >= PVA_MAX_ARRS { return; }
+  for i: st[0].arr_count..<aid {
+    st[0].arr_nodes[i] = -1;
+  }
+  if aid >= st[0].arr_count {
+    st[0].arr_count = aid + 1;
+  }
+  st[0].arr_nodes[aid] = anode;
+}
+
+PVA_compound_assign_binop :: (op: u32) -> u32 #pure {
+  if op == PVA_TOK_PLUS_EQUAL { return PVA_TOK_PLUS; }
+  if op == PVA_TOK_MINUS_EQUAL { return PVA_TOK_MINUS; }
+  if op == PVA_TOK_STAR_EQUAL { return PVA_TOK_STAR; }
+  if op == PVA_TOK_SLASH_EQUAL { return PVA_TOK_SLASH; }
+  if op == PVA_TOK_PERCENT_EQUAL { return PVA_TOK_PERCENT; }
+  if op == PVA_TOK_AMP_EQUAL { return PVA_TOK_AMP; }
+  if op == PVA_TOK_PIPE_EQUAL { return PVA_TOK_PIPE; }
+  if op == PVA_TOK_CARET_EQUAL { return PVA_TOK_CARET; }
+  if op == PVA_TOK_SHL_EQUAL { return PVA_TOK_SHL; }
+  return PVA_TOK_SHR;
+}
+
+PVA_write_view_elem :: (
+  nodes: [] const AG_Node,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  view: PVA_SymVal,
+  idx64: int,
+  val: PVA_SymVal,
+  st: [] PVA_SsaState,
+  loc: AG_Loc
+) #effects(reads, writes, traps) {
+  if view.kind != PVA_SYM_VIEW {
+    PVA_mark_unsupported(nodes, ctx, loc, "unsupported slice/array write target");
+    return;
+  }
+  phys_idx := PVA_mk_bin(dag, PV_OP_BV_ADD, 64, view.offset_node, idx64);
+  leaves: [PVA_MAX_LEAF_COLS]int;
+  leaf_n := [1]int.[0];
+  PVA_flatten_leaves(dag, val, leaves[..], leaf_n[..]);
+  if leaf_n[0] != view.col_count {
+    PVA_mark_unsupported(nodes, ctx, loc, "mismatched slice/array element shape on write");
+    return;
+  }
+  for c: 0..<leaf_n[0] {
+    aid := dag[0].col_aids[view.col_start + c];
+    PVA_state_set_arr_node(st, aid, ifx aid < st[0].arr_count then st[0].arr_nodes[aid] else -1);
+    prev := st[0].arr_nodes[aid];
+    ew := dag[0].arrs[aid].elem_width;
+    if prev < 0 || dag[0].nodes[prev].op == PV_OP_SELECT { prev = PVA_arr_node(dag, aid); } // mutant: equivalent (nodes 0 and 1 are CONST; arr_nodes holds -1 or >= 2)
+    if PVA_mk_select(dag, ew, prev, phys_idx) == leaves[c] { continue; }
+    st[0].arr_nodes[aid] = PVA_mk_store(dag, prev, phys_idx, leaves[c]);
+    if st[0].store_count < PVA_MAX_STORE_LOG { // mutant: equivalent (defensive store_log cap)
+      st[0].store_log[st[0].store_count] = PVA_StoreOp.{aid = aid, idx_node = phys_idx, val_node = leaves[c]};
+      st[0].store_count += 1;
+    }
+  }
+}
+
+PVA_proc_uf_id :: (ctx: [] PVA_VcgCtx, pid: int) -> u32 #effects(reads, writes, traps) {
+  for i: 0..<ctx[0].proc_uf_count {
+    if ctx[0].proc_uf_ids[i].pid == pid { return ctx[0].proc_uf_ids[i].uf_id; }
+  }
+  uf := ctx[0].next_uf_id;
+  ctx[0].next_uf_id = uf + 1;
+  if ctx[0].proc_uf_count < PVA_MAX_PROC_UFS { // mutant: equivalent (defensive proc_uf_ids cap)
+    ctx[0].proc_uf_ids[ctx[0].proc_uf_count] = PVA_ProcUf.{pid = pid, uf_id = uf};
+    ctx[0].proc_uf_count += 1;
+  }
+  return uf;
+}
+
+PVA_try_reduce_observer_sum_loop :: (
+  nodes: [] const AG_Node,
+  types: [] const AG_Type,
+  dag: [] PVA_Dag,
+  ctx: [] PVA_VcgCtx,
+  text_buf: [] u8,
+  sid: int,
+  st: [] PVA_SsaState
+) -> bool #effects(reads, writes, traps) {
+  s := nodes[sid];
+  if ctx[0].inline_depth == 0 || s.kind != AG_TAG_STMT_RANGE || PVA_valid_nid(nodes, s.contract_head) || !PVA_valid_nid(nodes, s.c) {
+    return false;
+  }
+  if !PVA_valid_nid(nodes, s.a) || nodes[s.a].kind != AG_TAG_EXPR_INT || nodes[s.a].value != 0 { return false; }
+  if !PVA_valid_nid(nodes, s.b) || nodes[s.b].kind != AG_TAG_EXPR_FIELD || nodes[s.b].name != "count" { return false; }
+  col_id := nodes[s.b].a;
+  if !PVA_valid_nid(nodes, col_id) || nodes[col_id].kind != AG_TAG_EXPR_IDENT { return false; }
+  col_name := nodes[col_id].name;
+  vli := PVA_state_find_local(ctx, st, col_name);
+  if vli < 0 || st[0].locals[vli].val.kind != PVA_SYM_VIEW { return false; }
+  vw := st[0].locals[vli].val;
+
+  body := nodes[s.c];
+  is_blk := body.kind == AG_TAG_STMT_BLOCK;
+  cur_s := ifx is_blk then body.head else s.c;
+  if !PVA_valid_nid(nodes, cur_s) { return false; }
+
+  acc_names: [16]string;
+  acc_cols: [16]int;
+  acc_n := 0;
+  for _sstep: 0..<nodes.count { // mutant: equivalent (acyclic stmt list <= nodes.count)
+    if !PVA_valid_nid(nodes, cur_s) { break; }
+    si := nodes[cur_s];
+    if si.kind != AG_TAG_STMT_ASSIGN || si.op != PVA_TOK_PLUS_EQUAL { return false; }
+    if !PVA_valid_nid(nodes, si.c) || nodes[si.c].kind != AG_TAG_EXPR_IDENT { return false; }
+    aname := nodes[si.c].name;
+    ali := PVA_state_find_local(ctx, st, aname);
+    if ali < 0 || st[0].locals[ali].val.kind != PVA_SYM_SCALAR || st[0].locals[ali].val.width != 64 { return false; }
+    if PVA_str_in_slice(acc_names[..], acc_n, aname) || acc_n >= 16 { return false; } // mutant: equivalent (defensive 16-accumulator cap)
+
+    fpath: [16]int;
+    fp_n := 0;
+    cur_e := si.a;
+    for _fstep: 0..<16 { // mutant: equivalent (defensive 16-deep field path cap)
+      if !(PVA_valid_nid(nodes, cur_e) && nodes[cur_e].kind == AG_TAG_EXPR_FIELD && nodes[cur_e].field_index >= 0) { break; }
+      fpath[fp_n] = nodes[cur_e].field_index;
+      fp_n += 1;
+      cur_e = nodes[cur_e].a;
+    }
+    if !PVA_valid_nid(nodes, cur_e) || nodes[cur_e].kind != AG_TAG_EXPR_INDEX { return false; }
+    ie := nodes[cur_e];
+    if !PVA_valid_nid(nodes, ie.a) || nodes[ie.a].kind != AG_TAG_EXPR_IDENT || nodes[ie.a].name != col_name { return false; }
+    if !PVA_valid_nid(nodes, ie.b) || nodes[ie.b].kind != AG_TAG_EXPR_IDENT || nodes[ie.b].name != s.name { return false; }
+
+    vt := PVA_phys_type(types, vw.type_id);
+    cur_t := ifx types[vt].kind == AG_KIND_STRING then PVA_T_U8 else types[vt].elem;
+    col_off := 0;
+    for rev: 0..<fp_n {
+      fi := fpath[fp_n - 1 - rev];
+      cur_t = PVA_phys_type(types, cur_t);
+      if !PVA_valid_tid(types, cur_t) || types[cur_t].kind != AG_KIND_STRUCT || !PVA_valid_nid(nodes, types[cur_t].decl) { return false; }
+      f := nodes[types[cur_t].decl].head;
+      fpos := 0;
+      for _mstep: 0..<nodes.count { // mutant: equivalent (acyclic struct field list <= nodes.count)
+        if !(PVA_valid_nid(nodes, f) && fpos < fi) { break; }
+        sub_cols: [PVA_MAX_LEAF_COLS]PVA_LeafCol;
+        sub_n := [1]int.[0];
+        if !PVA_collect_leaf_cols(nodes, types, ctx, text_buf, nodes[f].type, "", sub_cols[..], sub_n[..], s.loc) { return false; }
+        col_off += sub_n[0];
+        fpos += 1;
+        f = nodes[f].next;
+      }
+      if !PVA_valid_nid(nodes, f) { return false; }
+      cur_t = nodes[f].type;
+    }
+    if !PVA_scalar_type_info(types, cur_t).ok || col_off >= vw.col_count { return false; }
+    acc_names[acc_n] = aname;
+    acc_cols[acc_n] = col_off;
+    acc_n += 1;
+    if !is_blk { break; }
+    cur_s = si.next;
+  }
+
+  for i: 0..<acc_n {
+    aid := dag[0].col_aids[vw.col_start + acc_cols[i]];
+    cur_arr := ifx aid < st[0].arr_count && st[0].arr_nodes[aid] >= 0 then st[0].arr_nodes[aid] else PVA_arr_node(dag, aid); // mutant: equivalent (arr_nodes holds -1 or >= 2)
+    s_node := PVA_eval_slice_col_sum(dag, ctx, cur_arr, aid, vw.offset_node, vw.count_node);
+    ali := PVA_state_find_local(ctx, st, acc_names[i]);
+    st[0].locals[ali].val.node = PVA_mk_bin(dag, PV_OP_BV_ADD, 64, st[0].locals[ali].val.node, s_node);
+  }
+  return true;
+}
+
+PVA_expr_mentions_ident :: (nodes: [] const AG_Node, eid: int, target: string) -> bool #effects(reads, traps) {
+  if !PVA_valid_nid(nodes, eid) { return false; }
+  e := nodes[eid];
+  if e.kind == AG_TAG_EXPR_IDENT && e.name == target { return true; }
+  if PVA_expr_mentions_ident(nodes, e.a, target) || PVA_expr_mentions_ident(nodes, e.b, target) || PVA_expr_mentions_ident(nodes, e.c, target) {
+    return true;
+  }
+  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+    arg := e.head;
+    for _astep: 0..<nodes.count { // mutant: equivalent (acyclic arg/elem list <= nodes.count)
+      if !PVA_valid_nid(nodes, arg) { break; }
+      if PVA_expr_mentions_ident(nodes, arg, target) { return true; }
+      arg = nodes[arg].next;
+    }
+  }
+  return false;
+}
+
+#test "PVA ast-vcg-leaf: write_view_elem, proc_uf_id, observer_sum_loop, and expr_mentions_ident" {
+  tbuf: [4096]u8;
+  ns: [80]AG_Node;
+  ts: [28]AG_Type;
+  ts[PVA_T_VOID] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
+  ts[PVA_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};
+  ts[8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = true, name = "s8"};
+  ts[PVA_T_INT] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true, name = "int"};
+  ts[PVA_T_U8] = AG_Type.{kind = AG_KIND_INTEGER, bits = 8, is_signed = false, name = "u8"};
+  ts[16] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32, name = "f32"};
+  ts[18] = AG_Type.{kind = AG_KIND_STRING, name = "string"};
+
+  // Nested struct `Outer { z: int, p: CarriedTriple -> Triple { x: int, y: int, w: int } }` (4 64-bit cols):
+  ns[2] = AG_Node.{kind = AG_TAG_FIELD, name = "x", type = PVA_T_INT, next = 3};
+  ns[3] = AG_Node.{kind = AG_TAG_FIELD, name = "y", type = PVA_T_INT, next = 8};
+  ns[8] = AG_Node.{kind = AG_TAG_FIELD, name = "w", type = PVA_T_INT};
+  ns[4] = AG_Node.{kind = AG_TAG_STRUCT, name = "Triple", head = 2};
+  ts[20] = AG_Type.{kind = AG_KIND_STRUCT, decl = 4, name = "Triple"};
+  ts[23] = AG_Type.{kind = AG_KIND_INTEGER, carrier = 20, name = "CarriedTriple"};
+  ns[5] = AG_Node.{kind = AG_TAG_FIELD, name = "z", type = PVA_T_INT, next = 6};
+  ns[6] = AG_Node.{kind = AG_TAG_FIELD, name = "p", type = 23}; // field_index 1 -> carried struct!
+  ns[7] = AG_Node.{kind = AG_TAG_STRUCT, name = "Outer", head = 5};
+  ts[21] = AG_Type.{kind = AG_KIND_STRUCT, decl = 7, name = "Outer"};
+  ts[22] = AG_Type.{kind = AG_KIND_VIEW, elem = 21, length = 0, name = "[]Outer"};
+
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag[..]);
+  ctx := [1]PVA_VcgCtx.[PVA_VcgCtx.{}];
+  st := [1]PVA_SsaState.[PVA_SsaState.{path_cond = dag[0].n_true, reachable = true}];
+  loc := AG_Loc.{line = 5};
+
+  // PVA_proc_uf_id: fresh allocation + hit on pid:
+  #assert PVA_proc_uf_id(ctx[..], 10) == 1000 && PVA_proc_uf_id(ctx[..], 20) == 1001 && PVA_proc_uf_id(ctx[..], 10) == 1000 && ctx[0].proc_uf_count == 2;
+
+  // PVA_write_view_elem: non-view unsupported, shape mismatch, arr_count expansion, prev < 0 / SELECT fallback, redundant self-write skip, real store + store_log:
+  _ = PVA_alloc_sym_cols(dag[..], 1); // col_start > 0!
+  _ = PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "pad", elem_width = 64}); // aid > 0!
+  aid0 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "z", elem_width = 64, elem_signed = true});
+  aid1 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "px", elem_width = 64, elem_signed = true});
+  aid2 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "py", elem_width = 64, elem_signed = true});
+  aid3 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "pw", elem_width = 64, elem_signed = true});
+  cs := PVA_alloc_sym_cols(dag[..], 4);
+  dag[0].col_aids[cs] = aid0; dag[0].col_aids[cs + 1] = aid1; dag[0].col_aids[cs + 2] = aid2; dag[0].col_aids[cs + 3] = aid3;
+  c64_1 := PVA_c_bv(dag[..], 1, 64);
+  c64_2 := PVA_c_bv(dag[..], 2, 64);
+  c64_7 := PVA_c_bv(dag[..], 7, 64);
+  vlen := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "n", width = 64, is_signed = true}));
+  vw := PVA_SymVal.{kind = PVA_SYM_VIEW, type_id = 22, col_start = cs, col_count = 4, offset_node = c64_1, count_node = vlen};
+  sc1 := PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_INT, width = 64, is_signed = true, node = c64_7};
+
+  PVA_write_view_elem(ns[..], dag[..], ctx[..], sc1, c64_2, sc1, st[..], loc);
+  #assert ctx[0].unsupported;
+  ctx[0].unsupported = false;
+  PVA_write_view_elem(ns[..], dag[..], ctx[..], vw, c64_2, sc1, st[..], loc);
+  #assert ctx[0].unsupported;
+  ctx[0].unsupported = false;
+
+  phys3 := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 64, c64_1, c64_2);
+  sel0 := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid0), phys3);
+  sel1 := PVA_mk_select(dag[..], 64, PVA_arr_node(dag[..], aid1), phys3);
+  lvs := [4]int.[c64_7, sel1, c64_7, c64_7]; // col 0 writes, col 1 self-write skipped!
+  cur_c := [1]int.[0];
+  ov := PVA_unflatten_leaves(ns[..], ts[..], dag[..], 21, lvs[..], cur_c[..]);
+  st[0].arr_nodes[0] = 999; // dirty slot 0 must be cleared to -1 during _astep expansion!
+  st[0].arr_count = 0;
+  PVA_write_view_elem(ns[..], dag[..], ctx[..], vw, c64_2, ov, st[..], loc);
+  #assert !ctx[0].unsupported && st[0].arr_nodes[0] == -1 && st[0].arr_count == aid3 + 1 && st[0].arr_nodes[aid1] == -1 && st[0].store_count == 3;
+  #assert st[0].store_log[0].aid == aid0 && st[0].store_log[0].idx_node == phys3 && st[0].store_log[0].val_node == c64_7;
+  st[0].arr_nodes[aid2] = sel0;
+  PVA_write_view_elem(ns[..], dag[..], ctx[..], vw, c64_2, ov, st[..], loc);
+  #assert dag[0].nodes[st[0].arr_nodes[aid2]].a == PVA_arr_node(dag[..], aid2);
+
+  // PVA_expr_mentions_ident: invalid, direct ident, .a/.b/.c, EXPR_CALL (2nd arg), EXPR_ARRAY (2nd elem), non-matching:
+  ns[10] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "el"};
+  ns[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "other", next = 10};
+  ns[12] = AG_Node.{kind = AG_TAG_EXPR_IFX, a = 10};
+  ns[13] = AG_Node.{kind = AG_TAG_EXPR_IFX, b = 10};
+  ns[14] = AG_Node.{kind = AG_TAG_EXPR_IFX, c = 10};
+  ns[15] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 11};
+  ns[16] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, head = 11};
+  ns[17] = AG_Node.{kind = AG_TAG_EXPR_STRUCT, head = 11}; // struct does not scan head directly (only .a/.b/.c)
+  #assert !PVA_expr_mentions_ident(ns[..], -1, "el") && !PVA_expr_mentions_ident(ns[..], 17, "el");
+  for me: [6]int.[10, 12, 13, 14, 15, 16] {
+    #assert PVA_expr_mentions_ident(ns[..], me, "el") && !PVA_expr_mentions_ident(ns[..], me, "nope");
+  }
+
+  // PVA_try_reduce_observer_sum_loop: ali==0 accumulator, `xs[i].p.w` (fpath=[2,1], col_off=3), `xs[i].z` (col_off=0), STORE vs base arr, and all negative guards:
+  c64_0 := PVA_c_bv(dag[..], 0, 64);
+  st[0].local_count = 0;
+  PVA_state_set_local(ns[..], ctx[..], st[..], "s1", PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_INT, width = 64, is_signed = true, node = c64_1}, loc); // ali == 0!
+  PVA_state_set_local(ns[..], ctx[..], st[..], "xs", vw, loc);
+  PVA_state_set_local(ns[..], ctx[..], st[..], "s2", PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_INT, width = 64, is_signed = true, node = c64_2}, loc);
+  PVA_state_set_local(ns[..], ctx[..], st[..], "bad8", PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = 8, width = 8, is_signed = true, node = PVA_c_bv(dag[..], 0, 8)}, loc);
+
+  ns[20] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 0};
+  ns[21] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "xs"};
+  ns[22] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", a = 21};
+  ns[23] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "i"};
+  ns[24] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 21, b = 23}; // xs[i]
+  ns[25] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = 1, a = 24}; // xs[i].p (field 1)
+  ns[26] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = 2, a = 25}; // xs[i].p.w (field 2 -> col_off == 3, fpos loops twice!)
+  ns[27] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = 0, a = 24}; // xs[i].z (field 0 -> col_off == 0)
+  ns[28] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s1"};
+  ns[29] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "s2"};
+  ns[30] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 26, next = 31};
+  ns[31] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 29, a = 27};
+  ns[32] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 30};
+  ns[33] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 22, c = 32};
+
+  #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 33, st[..]);
+  ctx[0].inline_depth = 1;
+  // Set arr_count == aid3 (so aid3 == arr_count hits else branch, while aid0 < arr_count with STORE hits then branch!):
+  st[0].arr_count = aid3;
+  st[0].arr_nodes[aid3] = PVA_mk_store(dag[..], PVA_arr_node(dag[..], aid3), phys3, c64_7); // MUST be ignored because aid3 == arr_count!
+  #assert PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 33, st[..]);
+  n1 := st[0].locals[0].val.node;
+  n2 := st[0].locals[2].val.node;
+  // s1 accumulated aid3 (base UF, so n1 = ADD(c64_1, UF)), while s2 accumulated aid0 (STORE -> ITE, so n2 = ADD(c64_2, ITE))!
+  #assert dag[0].nodes[n1].op == PV_OP_BV_ADD && dag[0].nodes[n1].width == 64 && dag[0].nodes[dag[0].nodes[n1].b].op == PV_OP_UF_APP;
+  #assert dag[0].nodes[n2].op == PV_OP_BV_ADD && dag[0].nodes[n2].width == 64 && dag[0].nodes[dag[0].nodes[n2].b].op == PV_OP_ITE;
+
+  // Single-stmt body + string view:
+  ns[30].next = 99;
+  ns[34] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 22, c = 30};
+  #assert PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 34, st[..]);
+
+  aid_s := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "str", elem_width = 8});
+  cs_s := PVA_alloc_sym_cols(dag[..], 1);
+  dag[0].col_aids[cs_s] = aid_s;
+  st_v0 := [1]PVA_SsaState.[PVA_SsaState.{path_cond = dag[0].n_true, reachable = true}];
+  PVA_state_set_local(ns[..], ctx[..], st_v0[..], "sv", PVA_SymVal.{kind = PVA_SYM_VIEW, type_id = 18, col_start = cs_s, col_count = 1, offset_node = c64_0, count_node = c64_7}, loc); // vli == 0!
+  PVA_state_set_local(ns[..], ctx[..], st_v0[..], "s1", PVA_SymVal.{kind = PVA_SYM_SCALAR, type_id = PVA_T_INT, width = 64, is_signed = true, node = c64_1}, loc);
+  ns[40] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "sv"};
+  ns[41] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", a = 40};
+  ns[42] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 40, b = 23};
+  ns[43] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 42};
+  ns[44] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 41, c = 43};
+  #assert PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 44, st_v0[..]);
+  ns[36] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 0};
+  ns[37] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 41, c = 36};
+  #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 37, st_v0[..]);
+  ns[30].next = 30;
+  ns[38] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 30};
+  ns[39] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 22, c = 38};
+  #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 39, st[..]);
+
+  // Exhaustive negative rejection table for every guard in PVA_try_reduce_observer_sum_loop:
+  ns[45] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 1};
+  ns[46] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "len", a = 21};
+  ns[47] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", a = -1};
+  ns[48] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", a = 20};
+  ns[49] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "unres"};
+  ns[50] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", a = 49};
+  ns[51] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", a = 28}; // s1 is scalar, not view!
+  for bad_r: [9]AG_Node.[
+    AG_Node.{kind = AG_TAG_STMT_WHILE, name = "i", a = 20, b = 22, c = 43},
+    AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 22, c = -1},
+    AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = -1, b = 22, c = 43},
+    AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 21, b = 22, c = 43},
+    AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 45, b = 22, c = 43},
+    AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = -1, c = 43},
+    AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 20, c = 43},
+    AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 46, c = 43},
+    AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 47, c = 43}
+  ] {
+    ns[70] = bad_r;
+    #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 70, st[..]);
+  }
+  for bad_b: [3]int.[48, 50, 51] {
+    ns[70] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = bad_b, c = 43};
+    #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 70, st[..]);
+  }
+  ns[52] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "bad8"};
+  ns[53] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = -1, a = 24};
+  ns[54] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = 0, a = -1};
+  ns[55] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = -1, b = 23};
+  ns[56] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 20, b = 23};
+  ns[57] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 49, b = 23};
+  ns[58] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 21, b = -1};
+  ns[59] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 21, b = 20};
+  ns[60] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 21, b = 49};
+  ns[61] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = 9, a = 24}; // field_index out of bounds -> !valid(f)
+  for bad_s: [14]AG_Node.[
+    AG_Node.{kind = AG_TAG_STMT_RETURN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 27},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_EQUAL, c = 28, a = 27},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = -1, a = 27},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 20, a = 27},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 49, a = 27},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 21, a = 27},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 52, a = 27},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = -1},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 20},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 53},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 54},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 25},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 61},
+    AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 42}
+  ] {
+    ns[71] = bad_s;
+    ns[70] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 22, c = 71};
+    #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 70, st[..]);
+  }
+  for bad_i: [6]int.[55, 56, 57, 58, 59, 60] {
+    ns[71] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = bad_i};
+    ns[70] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 22, c = 71};
+    #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 70, st[..]);
+  }
+  // Bad struct/field types & col_off >= vw.col_count:
+  PVA_state_set_local(ns[..], ctx[..], st[..], "xs_short", PVA_SymVal.{kind = PVA_SYM_VIEW, type_id = 22, col_start = cs, col_count = 3, offset_node = c64_1, count_node = c64_7}, loc);
+  ns[62] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "xs_short"};
+  ns[63] = AG_Node.{kind = AG_TAG_EXPR_FIELD, name = "count", a = 62};
+  ns[64] = AG_Node.{kind = AG_TAG_EXPR_INDEX, a = 62, b = 23};
+  ns[65] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = 1, a = 64};
+  ns[66] = AG_Node.{kind = AG_TAG_EXPR_FIELD, field_index = 2, a = 65}; // col_off == 3 == col_count -> rejected!
+  ns[67] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, op = PVA_TOK_PLUS_EQUAL, c = 28, a = 66};
+  ns[68] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "i", a = 20, b = 63, c = 67};
+  #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 68, st[..]);
+  // Preceding field type f32 (`!collect_leaf_cols`) and invalid/non-struct elem on field access:
+  ns[5].type = 16; // Outer.z becomes f32 -> !PVA_collect_leaf_cols when skipping field 0!
+  #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 34, st[..]);
+  ctx[0].unsupported = false;
+  ts[22].elem = -1;
+  #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 34, st[..]);
+  ts[22].elem = 16;
+  #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 34, st[..]);
+  ts[24] = AG_Type.{kind = AG_KIND_STRUCT, decl = -1, name = "NoD"};
+  ts[22].elem = 24;
+  #assert !PVA_try_reduce_observer_sum_loop(ns[..], ts[..], dag[..], ctx[..], tbuf[..], 34, st[..]);
+
+  // PVA_state_set_arr_node & PVA_compound_assign_binop:
+  st_a := [1]PVA_SsaState.[PVA_SsaState.{}];
+  PVA_state_set_arr_node(st_a[..], -1, 10);
+  PVA_state_set_arr_node(st_a[..], PVA_MAX_ARRS, 10);
+  #assert st_a[0].arr_count == 0;
+  PVA_state_set_arr_node(st_a[..], 3, 42);
+  #assert st_a[0].arr_count == 4 && st_a[0].arr_nodes[0] == -1 && st_a[0].arr_nodes[2] == -1 && st_a[0].arr_nodes[3] == 42;
+  PVA_state_set_arr_node(st_a[..], 0, 99);
+  PVA_state_set_arr_node(st_a[..], 1, 77);
+  #assert st_a[0].arr_count == 4 && st_a[0].arr_nodes[0] == 99 && st_a[0].arr_nodes[1] == 77 && st_a[0].arr_nodes[3] == 42;
+  #assert PVA_compound_assign_binop(PVA_TOK_PLUS_EQUAL) == PVA_TOK_PLUS;
+  #assert PVA_compound_assign_binop(PVA_TOK_MINUS_EQUAL) == PVA_TOK_MINUS;
+  #assert PVA_compound_assign_binop(PVA_TOK_STAR_EQUAL) == PVA_TOK_STAR;
+  #assert PVA_compound_assign_binop(PVA_TOK_SLASH_EQUAL) == PVA_TOK_SLASH;
+  #assert PVA_compound_assign_binop(PVA_TOK_PERCENT_EQUAL) == PVA_TOK_PERCENT;
+  #assert PVA_compound_assign_binop(PVA_TOK_AMP_EQUAL) == PVA_TOK_AMP;
+  #assert PVA_compound_assign_binop(PVA_TOK_PIPE_EQUAL) == PVA_TOK_PIPE;
+  #assert PVA_compound_assign_binop(PVA_TOK_CARET_EQUAL) == PVA_TOK_CARET;
+  #assert PVA_compound_assign_binop(PVA_TOK_SHL_EQUAL) == PVA_TOK_SHL;
+  #assert PVA_compound_assign_binop(PVA_TOK_SHR_EQUAL) == PVA_TOK_SHR;
+}

@@ -1,0 +1,748 @@
+// Symbolic Verification Condition IR DAG builder, hash-consing, constant folding,
+// and eager McCarthy read-over-write reduction for #prove (R25, #34).
+#load "../ast-graph.coax";
+#load "vcg.coax";
+#authority;
+
+PVA_SYM_INVALID  :: cast(u8)0;
+PVA_SYM_VOID     :: cast(u8)1;
+PVA_SYM_SCALAR   :: cast(u8)2;
+PVA_SYM_STRUCT   :: cast(u8)3;
+PVA_SYM_OPTIONAL :: cast(u8)4;
+PVA_SYM_RESULT   :: cast(u8)5;
+PVA_SYM_VIEW     :: cast(u8)6;
+
+PVA_MAX_DAG_NODES :: 8192;
+PVA_DAG_WORDS     :: 128;   // PVA_MAX_DAG_NODES / 64
+PVA_HASH_CAP      :: 16384; // power of 2 >= 2 * PVA_MAX_DAG_NODES
+PVA_MAX_VARS      :: 512;
+PVA_MAX_ARRS      :: 128;
+PVA_MAX_SYM_POOL  :: 12288;
+PVA_MAX_COL_POOL  :: 1024;
+
+PVA_valid_nid :: (nodes: [] const AG_Node, id: int) -> bool #effects(reads, traps) {
+  return id > 0 && id < nodes.count;
+}
+
+PVA_valid_tid :: (types: [] const AG_Type, tid: int) -> bool #effects(reads, traps) {
+  return tid > 0 && tid < types.count;
+}
+
+PVA_VarMeta :: struct {
+  name: string;
+  type_id: int;
+  width: u32 = 64;
+  is_signed: bool;
+  is_bool: bool;
+  is_param: bool;
+  is_slice_len: bool;
+  slice_arr_id: int = -1;
+  opt_val_vid: int = -1;
+  is_internal: bool;
+}
+
+PVA_ArrMeta :: struct {
+  param_name: string;
+  elem_type_id: int;
+  elem_width: u32 = 8;
+  elem_signed: bool;
+  len_vid: int = -1;
+  fixed_len: int = -1;
+  is_string: bool;
+}
+
+// Pool-backed symbolic value tree (Struct fields, Optional[0], Result[0..2], or View SoA columns):
+PVA_SymVal :: struct {
+  kind: u8;
+  is_signed: bool;
+  is_fixed_array: bool;
+  width: u32 = 64;
+  type_id: int;
+  node: int = -1;
+  field_start: int;
+  field_count: int;
+  col_start: int;
+  col_count: int;
+  offset_node: int = -1;
+  count_node: int = -1;
+}
+
+PVA_Dag :: struct {
+  nodes: [PVA_MAX_DAG_NODES]PV_Node;
+  node_count: int;
+  ht_slots: [PVA_HASH_CAP]int; // stores node_id + 1 (0 == empty)
+  vars: [PVA_MAX_VARS]PVA_VarMeta;
+  var_count: int;
+  arrs: [PVA_MAX_ARRS]PVA_ArrMeta;
+  arr_count: int;
+  sym_fields: [PVA_MAX_SYM_POOL + 64]PVA_SymVal;
+  sym_field_top: int;
+  col_aids: [PVA_MAX_COL_POOL + 64]int;
+  col_top: int;
+  n_false: int = -1;
+  n_true: int = -1;
+  ht_dirty: bool;
+  overflow: bool;
+}
+
+PVA_hash_node :: (n: PV_Node) -> u64 #effects(reads, writes, traps) {
+  p: u64 = 1099511628211;
+  h: u64 = 1469598103934665603;
+  h = mul_wrap(h ^ cast(u64)n.op, p);
+  h = mul_wrap(h ^ cast(u64)n.width, p);
+  h = mul_wrap(h ^ cast(u64)n.flags, p);
+  h = mul_wrap(h ^ cast,trunc(u64)n.a, p);
+  h = mul_wrap(h ^ cast,trunc(u64)n.b, p);
+  h = mul_wrap(h ^ cast,trunc(u64)n.c, p);
+  h = mul_wrap(h ^ n.imm, p);
+  return h;
+}
+
+PVA_node_eq :: (a: PV_Node, b: PV_Node) -> bool #pure {
+  return a.op == b.op && a.width == b.width && a.flags == b.flags &&
+         a.a == b.a && a.b == b.b && a.c == b.c && a.imm == b.imm;
+}
+
+PVA_emit_raw :: (dag: [] PVA_Dag, nd: PV_Node) -> int #effects(reads, writes, traps) {
+  mask := cast(u64)(PVA_HASH_CAP - 1);
+  slot := cast(int)(PVA_hash_node(nd) & mask);
+  for _step: 0..<PVA_HASH_CAP { // mutant: equivalent (table load factor <= 0.5 since PVA_MAX_DAG_NODES * 2 == PVA_HASH_CAP)
+    ent := dag[0].ht_slots[slot];
+    if ent == 0 {
+      if dag[0].node_count >= PVA_MAX_DAG_NODES {
+        dag[0].overflow = true;
+        return 0;
+      }
+      id := dag[0].node_count;
+      dag[0].nodes[id] = nd;
+      dag[0].node_count = id + 1;
+      dag[0].ht_slots[slot] = id + 1;
+      dag[0].ht_dirty = true;
+      return id;
+    }
+    idx := ent - 1;
+    if PVA_node_eq(dag[0].nodes[idx], nd) { return idx; }
+    slot = (slot + 1) & (PVA_HASH_CAP - 1);
+  }
+  dag[0].overflow = true; // mutant: equivalent (unreachable because PVA_MAX_DAG_NODES < PVA_HASH_CAP guarantees >= 8192 empty slots)
+  return 0; // mutant: equivalent (unreachable)
+}
+
+PVA_nd0 :: (op: u32, w: u32, a: int, imm: u64) -> PV_Node #pure {
+  return PV_Node.{op = op, width = w, a = a, b = -1, c = -1, imm = imm};
+}
+
+PVA_nd1 :: (op: u32, w: u32, a: int) -> PV_Node #pure {
+  return PV_Node.{op = op, width = w, a = a, b = -1, c = -1};
+}
+
+PVA_nd2 :: (op: u32, w: u32, a: int, b: int) -> PV_Node #pure {
+  return PV_Node.{op = op, width = w, a = a, b = b, c = -1};
+}
+
+PVA_dag_init :: (dag: [] PVA_Dag) #effects(reads, writes, traps) {
+  dag[0].node_count = 0;
+  dag[0].var_count = 0;
+  dag[0].arr_count = 0;
+  dag[0].sym_field_top = 0;
+  dag[0].col_top = 0;
+  dag[0].overflow = false;
+  if dag[0].ht_dirty {
+    for i: 0..<PVA_HASH_CAP { dag[0].ht_slots[i] = 0; }
+  }
+  dag[0].n_false = PVA_emit_raw(dag, PVA_nd0(PV_OP_CONST, 1, -1, 0));
+  dag[0].n_true  = PVA_emit_raw(dag, PVA_nd0(PV_OP_CONST, 1, -1, 1));
+}
+
+PVA_const_val :: (dag: [] const PVA_Dag, id: int) -> u64? #effects(reads, traps) {
+  if id < 0 || id >= dag[0].node_count || dag[0].nodes[id].op != PV_OP_CONST { return null; }
+  nd := dag[0].nodes[id];
+  return some(nd.imm & PV_mask(nd.width));
+}
+
+PVA_c_bool :: (dag: [] const PVA_Dag, b: bool) -> int #effects(reads, traps) {
+  return ifx b then dag[0].n_true else dag[0].n_false;
+}
+
+PVA_c_bv :: (dag: [] PVA_Dag, v: u64, w: u32) -> int #effects(reads, writes, traps) {
+  if w == 1 { return PVA_c_bool(dag, (v & 1) != 0); }
+  return PVA_emit_raw(dag, PVA_nd0(PV_OP_CONST, w, -1, v & PV_mask(w)));
+}
+
+PVA_alloc_var :: (dag: [] PVA_Dag, m: PVA_VarMeta) -> int #effects(reads, writes, traps) {
+  if dag[0].var_count >= PVA_MAX_VARS {
+    dag[0].overflow = true;
+    return 0;
+  }
+  vid := dag[0].var_count;
+  dag[0].vars[vid] = m;
+  dag[0].var_count = vid + 1;
+  return vid;
+}
+
+PVA_var_node :: (dag: [] PVA_Dag, vid: int) -> int #effects(reads, writes, traps) {
+  return PVA_emit_raw(dag, PVA_nd0(PV_OP_VAR, dag[0].vars[vid].width, vid, 0));
+}
+
+PVA_alloc_arr :: (dag: [] PVA_Dag, m: PVA_ArrMeta) -> int #effects(reads, writes, traps) {
+  if dag[0].arr_count >= PVA_MAX_ARRS {
+    dag[0].overflow = true;
+    return 0;
+  }
+  aid := dag[0].arr_count;
+  dag[0].arrs[aid] = m;
+  dag[0].arr_count = aid + 1;
+  return aid;
+}
+
+PVA_arr_node :: (dag: [] PVA_Dag, aid: int) -> int #effects(reads, writes, traps) {
+  return PVA_emit_raw(dag, PVA_nd0(PV_OP_ARR_VAR, dag[0].arrs[aid].elem_width, aid, 0));
+}
+
+PVA_alloc_sym_fields :: (dag: [] PVA_Dag, count: int) -> int #effects(reads, writes, traps) {
+  if count <= 0 { return 0; }
+  if dag[0].sym_field_top + count > PVA_MAX_SYM_POOL {
+    dag[0].overflow = true;
+    return PVA_MAX_SYM_POOL;
+  }
+  st := dag[0].sym_field_top;
+  dag[0].sym_field_top = st + count;
+  return st;
+}
+
+PVA_alloc_sym_cols :: (dag: [] PVA_Dag, count: int) -> int #effects(reads, writes, traps) {
+  if count <= 0 { return 0; }
+  if dag[0].col_top + count > PVA_MAX_COL_POOL {
+    dag[0].overflow = true;
+    return PVA_MAX_COL_POOL;
+  }
+  st := dag[0].col_top;
+  dag[0].col_top = st + count;
+  return st;
+}
+
+PVA_popcount64 :: (x: u64) -> int #effects(traps) {
+  v := x;
+  c := 0;
+  while v != 0 {
+    v = v & (v - 1);
+    c += 1;
+  }
+  return c;
+}
+
+PVA_mk_and :: (dag: [] PVA_Dag, a_in: int, b_in: int) -> int #effects(reads, writes, traps) {
+  if a_in == dag[0].n_false || b_in == dag[0].n_false { return dag[0].n_false; }
+  if a_in == dag[0].n_true { return b_in; }
+  if b_in == dag[0].n_true || a_in == b_in { return a_in; }
+  a := a_in;
+  b := b_in;
+  if a > b { t := a; a = b; b = t; } // mutant: equivalent (a == b already returned above)
+  return PVA_emit_raw(dag, PVA_nd2(PV_OP_AND, 1, a, b));
+}
+
+PVA_mk_or :: (dag: [] PVA_Dag, a: int, b: int) -> int #effects(reads, writes, traps) {
+  if a == dag[0].n_true || b == dag[0].n_true { return dag[0].n_true; }
+  if a == dag[0].n_false { return b; }
+  if b == dag[0].n_false || a == b { return a; }
+  return PVA_emit_raw(dag, PVA_nd2(PV_OP_OR, 1, a, b));
+}
+
+PVA_mk_not :: (dag: [] PVA_Dag, a: int) -> int #effects(reads, writes, traps) {
+  if a == dag[0].n_true { return dag[0].n_false; }
+  if a == dag[0].n_false { return dag[0].n_true; }
+  nd := dag[0].nodes[a];
+  if nd.op == PV_OP_NOT { return nd.a; }
+  if nd.op == PV_OP_OR {
+    na := PVA_mk_not(dag, nd.a);
+    nb := PVA_mk_not(dag, nd.b);
+    return PVA_mk_and(dag, na, nb);
+  }
+  return PVA_emit_raw(dag, PVA_nd1(PV_OP_NOT, 1, a));
+}
+
+PVA_mk_imp :: (dag: [] PVA_Dag, a: int, b: int) -> int #effects(reads, writes, traps) {
+  if a == dag[0].n_false || b == dag[0].n_true || a == b { return dag[0].n_true; }
+  if a == dag[0].n_true { return b; }
+  if b == dag[0].n_false { return PVA_mk_not(dag, a); }
+  return PVA_emit_raw(dag, PVA_nd2(PV_OP_IMP, 1, a, b));
+}
+
+PVA_mk_ite :: (dag: [] PVA_Dag, c: int, t: int, e: int) -> int #effects(reads, writes, traps) {
+  if c == dag[0].n_true || t == e { return t; }
+  if c == dag[0].n_false { return e; }
+  tw := dag[0].nodes[t].width;
+  if tw == 1 {
+    if t == dag[0].n_false { return PVA_mk_and(dag, PVA_mk_not(dag, c), e); }
+    if t == dag[0].n_true { return PVA_mk_or(dag, c, e); }
+    if e == dag[0].n_false { return PVA_mk_and(dag, c, t); }
+    if e == dag[0].n_true { return PVA_mk_or(dag, PVA_mk_not(dag, c), t); }
+  }
+  return PVA_emit_raw(dag, PV_Node.{op = PV_OP_ITE, width = tw, a = c, b = t, c = e});
+}
+
+PVA_mk_unary :: (dag: [] PVA_Dag, op: u32, w: u32, a: int) -> int #effects(reads, writes, traps) {
+  aw := dag[0].nodes[a].width;
+  switch PVA_const_val(dag, a) {
+    case some(va) {
+      if op == PV_OP_BV_NOT { return PVA_c_bv(dag, va ^ 18446744073709551615, w); }
+      if op == PV_OP_BV_NEG { return PVA_c_bv(dag, sub_wrap(cast(u64)0, va), w); }
+      if op == PV_OP_BV_ZEXT || op == PV_OP_BV_TRUNC { return PVA_c_bv(dag, va, w); }
+      if op == PV_OP_BV_SEXT { return PVA_c_bv(dag, PV_sext_u64(va, aw), w); }
+    }
+    case none {}
+  }
+  if op == PV_OP_BV_ZEXT || op == PV_OP_BV_SEXT || op == PV_OP_BV_TRUNC {
+    if aw == w { return a; }
+  }
+  return PVA_emit_raw(dag, PVA_nd1(op, w, a));
+}
+
+PVA_mk_bin :: (dag: [] PVA_Dag, op: u32, w: u32, a_in: int, b_in: int) -> int #effects(reads, writes, traps) {
+  a := a_in;
+  b := b_in;
+  ca := PVA_const_val(dag, a);
+  cb := PVA_const_val(dag, b);
+  switch ca {
+    case some(va) {
+      switch cb {
+        case some(vb) {
+          aw := dag[0].nodes[a].width;
+          if op == PV_OP_EQ { return PVA_c_bool(dag, va == vb); }
+          if op == PV_OP_NE { return PVA_c_bool(dag, va != vb); }
+          if op == PV_OP_ULT { return PVA_c_bool(dag, va < vb); }
+          if op == PV_OP_ULE { return PVA_c_bool(dag, va <= vb); }
+          if op == PV_OP_SLT { return PVA_c_bool(dag, PV_sext_s64(va, aw) < PV_sext_s64(vb, aw)); }
+          if op == PV_OP_SLE { return PVA_c_bool(dag, PV_sext_s64(va, aw) <= PV_sext_s64(vb, aw)); }
+          if op == PV_OP_BV_ADD { return PVA_c_bv(dag, add_wrap(va, vb), w); }
+          if op == PV_OP_BV_SUB { return PVA_c_bv(dag, sub_wrap(va, vb), w); }
+          if op == PV_OP_BV_MUL { return PVA_c_bv(dag, mul_wrap(va, vb), w); }
+          if op == PV_OP_BV_AND { return PVA_c_bv(dag, va & vb, w); }
+          if op == PV_OP_BV_OR  { return PVA_c_bv(dag, va | vb, w); }
+          if op == PV_OP_BV_XOR { return PVA_c_bv(dag, va ^ vb, w); }
+          if op == PV_OP_BV_SHL { return PVA_c_bv(dag, ifx vb >= cast(u64)w then 0 else (va << vb), w); }
+          if op == PV_OP_BV_LSHR { return PVA_c_bv(dag, ifx vb >= cast(u64)w then 0 else (va >> vb), w); }
+        }
+        case none {}
+      }
+    }
+    case none {}
+  }
+  if op == PV_OP_EQ && a == b { return dag[0].n_true; }
+  if op == PV_OP_NE && a == b { return dag[0].n_false; }
+  if op == PV_OP_EQ || op == PV_OP_NE {
+    if a > b { t := a; a = b; b = t; } // mutant: equivalent (a == b already returned above)
+  }
+  if op == PV_OP_SLE {
+    switch ca {
+      case some(va) {
+        if va == 0 {
+          if dag[0].nodes[b].op == PV_OP_BV_ZEXT && dag[0].nodes[b].width > dag[0].nodes[dag[0].nodes[b].a].width { return dag[0].n_true; }
+        }
+      }
+      case none {}
+    }
+  }
+  if op == PV_OP_SLT {
+    switch cb {
+      case some(vb) {
+        if vb == 0 {
+          if dag[0].nodes[a].op == PV_OP_BV_ZEXT && dag[0].nodes[a].width > dag[0].nodes[dag[0].nodes[a].a].width { return dag[0].n_false; }
+        }
+      }
+      case none {}
+    }
+  }
+  if op == PV_OP_BV_ADD {
+    switch cb { case some(vb) { if vb == 0 { return a; } } case none {} }
+    switch ca { case some(va) { if va == 0 { return b; } } case none {} }
+    if dag[0].nodes[a].op == PV_OP_BV_SUB {
+      if dag[0].nodes[a].b == b { return dag[0].nodes[a].a; }
+    }
+  }
+  if op == PV_OP_BV_SUB {
+    switch cb { case some(vb) { if vb == 0 { return a; } } case none {} }
+    if a == b { return PVA_c_bv(dag, 0, w); }
+    if dag[0].nodes[a].op == PV_OP_BV_ADD {
+      if dag[0].nodes[a].a == b { return dag[0].nodes[a].b; }
+      if dag[0].nodes[a].b == b { return dag[0].nodes[a].a; }
+    }
+  }
+  if op == PV_OP_BV_MUL {
+    has_k: bool;
+    k: u64;
+    x: int;
+    switch ca {
+      case some(va) { has_k = true; k = va & PV_mask(w); x = b; }
+      case none {
+        switch cb {
+          case some(vb) { has_k = true; k = vb & PV_mask(w); x = a; }
+          case none {}
+        }
+      }
+    }
+    if has_k {
+      if k == 0 { return PVA_c_bv(dag, 0, w); }
+      if k == 1 { return x; }
+      if PVA_popcount64(k) <= 8 {
+        sum := PVA_c_bv(dag, 0, w);
+        for bit_i: 0..<cast(int)w {
+          bit := cast(u64)bit_i;
+          if ((k >> bit) & 1) != 0 {
+            term := ifx bit == 0 then x else PVA_emit_raw(dag, PVA_nd2(PV_OP_BV_SHL, w, x, PVA_c_bv(dag, bit, w)));
+            sum = PVA_mk_bin(dag, PV_OP_BV_ADD, w, sum, term);
+          }
+        }
+        return sum;
+      }
+    }
+  }
+  return PVA_emit_raw(dag, PVA_nd2(op, w, a, b));
+}
+
+PVA_mk_select :: (dag: [] PVA_Dag, w: u32, arr: int, idx: int) -> int #effects(reads, writes, traps) {
+  if dag[0].nodes[arr].op == PV_OP_STORE {
+    st := dag[0].nodes[arr];
+    if st.b == idx { return st.c; }
+    prev_sel := PVA_mk_select(dag, w, st.a, idx);
+    eq_idx := PVA_mk_bin(dag, PV_OP_EQ, 1, st.b, idx);
+    return PVA_mk_ite(dag, eq_idx, st.c, prev_sel);
+  }
+  return PVA_emit_raw(dag, PVA_nd2(PV_OP_SELECT, w, arr, idx));
+}
+
+PVA_mk_store :: (dag: [] PVA_Dag, arr: int, idx: int, val: int) -> int #effects(reads, writes, traps) {
+  return PVA_emit_raw(dag, PV_Node.{op = PV_OP_STORE, width = dag[0].nodes[val].width, a = arr, b = idx, c = val});
+}
+
+PVA_mk_uf :: (dag: [] PVA_Dag, uf_id: u32, w: u32, args: [] const int) -> int #effects(reads, writes, traps) {
+  ar := ifx args.count > 3 then 3 else args.count; // mutant: equivalent (min(3, 3) == 3)
+  a := ifx ar >= 1 then args[0] else -1;
+  b := ifx ar >= 2 then args[1] else -1;
+  c := ifx ar >= 3 then args[2] else -1;
+  return PVA_emit_raw(dag, PV_Node.{op = PV_OP_UF_APP, width = w, flags = cast(u32)ar, a = a, b = b, c = c, imm = cast(u64)uf_id});
+}
+
+#test "PVA_Dag hash-consing, capacities, boolean & bitvector folding, and McCarthy select" {
+  ns: [4]AG_Node;
+  ts: [4]AG_Type;
+  #assert !PVA_valid_nid(ns[..], 0) && PVA_valid_nid(ns[..], 1) && PVA_valid_nid(ns[..], 3) && !PVA_valid_nid(ns[..], 4);
+  #assert !PVA_valid_tid(ts[..], 0) && PVA_valid_tid(ts[..], 1) && PVA_valid_tid(ts[..], 3) && !PVA_valid_tid(ts[..], 4);
+
+  // Pin exact FNV-1a mix across all 7 fields of PV_Node:
+  h_ref := PVA_hash_node(PV_Node.{op = 1, width = 8, flags = 2, a = 3, b = 4, c = 5, imm = 6});
+  #assert h_ref != PVA_hash_node(PV_Node.{op = 2, width = 8, flags = 2, a = 3, b = 4, c = 5, imm = 6});
+  #assert h_ref != PVA_hash_node(PV_Node.{op = 1, width = 9, flags = 2, a = 3, b = 4, c = 5, imm = 6});
+  #assert h_ref != PVA_hash_node(PV_Node.{op = 1, width = 8, flags = 3, a = 3, b = 4, c = 5, imm = 6});
+  #assert h_ref != PVA_hash_node(PV_Node.{op = 1, width = 8, flags = 2, a = 9, b = 4, c = 5, imm = 6});
+  #assert h_ref != PVA_hash_node(PV_Node.{op = 1, width = 8, flags = 2, a = 3, b = 9, c = 5, imm = 6});
+  #assert h_ref != PVA_hash_node(PV_Node.{op = 1, width = 8, flags = 2, a = 3, b = 4, c = 9, imm = 6});
+  #assert h_ref != PVA_hash_node(PV_Node.{op = 1, width = 8, flags = 2, a = 3, b = 4, c = 5, imm = 9});
+  // Exact FNV-1a value check:
+  p_fnv: u64 = 1099511628211;
+  hexp := mul_wrap(mul_wrap(mul_wrap(mul_wrap(mul_wrap(mul_wrap(mul_wrap(cast(u64)1469598103934665603 ^ 1, p_fnv) ^ 8, p_fnv) ^ 2, p_fnv) ^ 3, p_fnv) ^ 4, p_fnv) ^ 5, p_fnv) ^ 6, p_fnv);
+  #assert h_ref == hexp;
+
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  dag[0].overflow = true;
+  dag[0].ht_dirty = true;
+  dag[0].ht_slots[4095] = 99;
+  PVA_dag_init(dag[..]);
+  #assert !dag[0].overflow && dag[0].ht_slots[4095] == 0 && dag[0].n_false == 0 && dag[0].n_true == 1 && dag[0].node_count == 2;
+  #assert PVA_c_bool(dag[..], false) == 0 && PVA_c_bool(dag[..], true) == 1;
+  #assert PVA_c_bv(dag[..], 2, 1) == 0 && PVA_c_bv(dag[..], 3, 1) == 1;
+  dag_f := [1]PVA_Dag.[PVA_Dag.{}];
+  PVA_dag_init(dag_f[..]);
+  _ = PVA_c_bv(dag_f[..], 777, 16); // id 2
+  _ = PVA_c_bv(dag_f[..], 888, 16); // id 3
+  PVA_dag_init(dag_f[..]);
+  #assert PVA_c_bv(dag_f[..], 888, 16) == 2;
+
+  // Collision linear-probe + wraparound at slot 4095 -> 0:
+  nd_p := PV_Node.{op = PV_OP_CONST, width = 16, a = -1, b = -1, c = -1, imm = 42};
+  sl_p := cast(int)(PVA_hash_node(nd_p) & 4095);
+  dag[0].ht_slots[sl_p] = 1; // occupied by node 0 (n_false != nd_p)!
+  id_p := PVA_emit_raw(dag[..], nd_p);
+  #assert id_p == 2 && PVA_emit_raw(dag[..], nd_p) == 2;
+  // Also test wraparound from slot 4095 -> 0 when slot 4095 is occupied:
+  PVA_dag_init(dag[..]);
+  // Find a const imm whose slot == PVA_HASH_CAP - 1:
+  wrap_imm: u64 = 0;
+  hmask := cast(u64)(PVA_HASH_CAP - 1);
+  for cand: 0..<32768 {
+    if (PVA_hash_node(PV_Node.{op = PV_OP_CONST, width = 32, a = -1, b = -1, c = -1, imm = cast(u64)cand}) & hmask) == hmask {
+      wrap_imm = cast(u64)cand;
+      break;
+    }
+  }
+  dag[0].ht_slots[PVA_HASH_CAP - 1] = 1;
+  w_id := PVA_c_bv(dag[..], wrap_imm, 32);
+  #assert w_id == 2 && dag[0].ht_slots[0] == 3 && PVA_c_bv(dag[..], wrap_imm, 32) == 2;
+
+  // Reset clean DAG and test const_val, vars, arrs, sym pools, overflow caps:
+  PVA_dag_init(dag[..]);
+  c8_ff := PVA_c_bv(dag[..], 511, 8); // masks to 255!
+  switch PVA_const_val(dag[..], -1) { case some(_) { #assert false; } case none {} }
+  switch PVA_const_val(dag[..], dag[0].node_count) { case some(_) { #assert false; } case none {} }
+  switch PVA_const_val(dag[..], c8_ff) { case some(v) { #assert v == 255; } case none { #assert false; } }
+  dag[0].nodes[c8_ff].imm = 511; // raw unmasked imm still masked by const_val!
+  switch PVA_const_val(dag[..], c8_ff) { case some(v) { #assert v == 255; } case none { #assert false; } }
+  dag[0].nodes[c8_ff].imm = 255;
+
+  v0 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x", width = 8, is_signed = true});
+  v1 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "y", width = 8});
+  b0 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p", width = 1, is_bool = true});
+  b1 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "q", width = 1, is_bool = true});
+  nx := PVA_var_node(dag[..], v0);
+  ny := PVA_var_node(dag[..], v1);
+  np := PVA_var_node(dag[..], b0);
+  nq := PVA_var_node(dag[..], b1);
+  switch PVA_const_val(dag[..], nx) { case some(_) { #assert false; } case none {} }
+  a0 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "s", elem_width = 8});
+  na := PVA_arr_node(dag[..], a0);
+  #assert dag[0].nodes[na].op == PV_OP_ARR_VAR && dag[0].nodes[na].width == 8 && dag[0].nodes[na].a == a0;
+
+  // Boolean constructors: not, and (canonical swap!), or (preserves order!), imp, ite (1-bit and 8-bit):
+  nf := dag[0].n_false;
+  nt := dag[0].n_true;
+  #assert PVA_mk_not(dag[..], nt) == nf && PVA_mk_not(dag[..], nf) == nt;
+  not_p := PVA_mk_not(dag[..], np);
+  #assert PVA_mk_not(dag[..], not_p) == np;
+  or_pq := PVA_mk_or(dag[..], np, nq);
+  or_qp := PVA_mk_or(dag[..], nq, np);
+  #assert or_pq != or_qp && dag[0].nodes[or_qp].a == nq;
+  #assert PVA_mk_not(dag[..], or_pq) == PVA_mk_and(dag[..], not_p, PVA_mk_not(dag[..], nq));
+  #assert PVA_mk_and(dag[..], nf, np) == nf && PVA_mk_and(dag[..], np, nf) == nf;
+  #assert PVA_mk_and(dag[..], nt, np) == np && PVA_mk_and(dag[..], np, nt) == np && PVA_mk_and(dag[..], np, np) == np;
+  #assert PVA_mk_and(dag[..], nq, np) == PVA_mk_and(dag[..], np, nq) && dag[0].nodes[PVA_mk_and(dag[..], nq, np)].a == np;
+  #assert PVA_mk_or(dag[..], nt, np) == nt && PVA_mk_or(dag[..], np, nt) == nt;
+  #assert PVA_mk_or(dag[..], nf, np) == np && PVA_mk_or(dag[..], np, nf) == np && PVA_mk_or(dag[..], np, np) == np;
+  #assert PVA_mk_imp(dag[..], nf, np) == nt && PVA_mk_imp(dag[..], np, nt) == nt && PVA_mk_imp(dag[..], np, np) == nt;
+  #assert PVA_mk_imp(dag[..], nt, np) == np && PVA_mk_imp(dag[..], np, nf) == not_p;
+  imp_pq := PVA_mk_imp(dag[..], np, nq);
+  #assert dag[0].nodes[imp_pq].op == PV_OP_IMP && dag[0].nodes[imp_pq].a == np && dag[0].nodes[imp_pq].b == nq;
+
+  #assert PVA_mk_ite(dag[..], nt, nx, ny) == nx && PVA_mk_ite(dag[..], nf, nx, ny) == ny && PVA_mk_ite(dag[..], np, nx, nx) == nx;
+  #assert PVA_mk_ite(dag[..], np, nf, nq) == PVA_mk_and(dag[..], not_p, nq);
+  #assert PVA_mk_ite(dag[..], np, nt, nq) == PVA_mk_or(dag[..], np, nq);
+  #assert PVA_mk_ite(dag[..], np, nq, nf) == PVA_mk_and(dag[..], np, nq);
+  #assert PVA_mk_ite(dag[..], np, nq, nt) == PVA_mk_or(dag[..], not_p, nq);
+  b2 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "r", width = 1, is_bool = true});
+  nr := PVA_var_node(dag[..], b2);
+  ite_b := PVA_mk_ite(dag[..], np, nq, nr);
+  ite_8 := PVA_mk_ite(dag[..], np, nx, ny);
+  #assert dag[0].nodes[ite_b].op == PV_OP_ITE && dag[0].nodes[ite_b].width == 1;
+  #assert dag[0].nodes[ite_8].op == PV_OP_ITE && dag[0].nodes[ite_8].width == 8 && dag[0].nodes[ite_8].c == ny;
+
+  // Unary & binary constant folding + algebraic simplifications:
+  c8_0 := PVA_c_bv(dag[..], 0, 8);
+  c8_1 := PVA_c_bv(dag[..], 1, 8);
+  c8_5 := PVA_c_bv(dag[..], 5, 8);
+  #assert PVA_mk_unary(dag[..], PV_OP_BV_NOT, 8, c8_5) == PVA_c_bv(dag[..], 250, 8);
+  #assert PVA_mk_unary(dag[..], PV_OP_BV_NEG, 8, c8_5) == PVA_c_bv(dag[..], 251, 8);
+  #assert PVA_mk_unary(dag[..], PV_OP_BV_ZEXT, 16, c8_ff) == PVA_c_bv(dag[..], 255, 16);
+  #assert PVA_mk_unary(dag[..], PV_OP_BV_SEXT, 16, c8_ff) == PVA_c_bv(dag[..], 65535, 16);
+  #assert PVA_mk_unary(dag[..], PV_OP_BV_TRUNC, 8, PVA_c_bv(dag[..], 517, 16)) == c8_5;
+  #assert PVA_mk_unary(dag[..], PV_OP_BV_ZEXT, 8, nx) == nx && PVA_mk_unary(dag[..], PV_OP_BV_SEXT, 8, nx) == nx && PVA_mk_unary(dag[..], PV_OP_BV_TRUNC, 8, nx) == nx;
+  zx16 := PVA_mk_unary(dag[..], PV_OP_BV_ZEXT, 16, nx);
+  #assert dag[0].nodes[zx16].op == PV_OP_BV_ZEXT && dag[0].nodes[zx16].width == 16;
+  #assert dag[0].nodes[PVA_mk_unary(dag[..], PV_OP_BV_NEG, 8, nx)].op == PV_OP_BV_NEG;
+
+  #assert PVA_mk_bin(dag[..], PV_OP_EQ, 1, c8_5, c8_5) == nt && PVA_mk_bin(dag[..], PV_OP_EQ, 1, c8_5, c8_1) == nf;
+  #assert PVA_mk_bin(dag[..], PV_OP_NE, 1, c8_5, c8_1) == nt && PVA_mk_bin(dag[..], PV_OP_NE, 1, c8_5, c8_5) == nf;
+  #assert PVA_mk_bin(dag[..], PV_OP_ULT, 1, c8_5, c8_ff) == nt && PVA_mk_bin(dag[..], PV_OP_ULT, 1, c8_5, c8_5) == nf;
+  #assert PVA_mk_bin(dag[..], PV_OP_ULE, 1, c8_5, c8_5) == nt && PVA_mk_bin(dag[..], PV_OP_ULE, 1, c8_ff, c8_5) == nf;
+  #assert PVA_mk_bin(dag[..], PV_OP_SLT, 1, c8_ff, c8_5) == nt && PVA_mk_bin(dag[..], PV_OP_SLT, 1, c8_5, c8_5) == nf;
+  #assert PVA_mk_bin(dag[..], PV_OP_SLE, 1, c8_ff, c8_ff) == nt && PVA_mk_bin(dag[..], PV_OP_SLE, 1, c8_5, c8_ff) == nf;
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, c8_ff, c8_5) == PVA_c_bv(dag[..], 4, 8);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_SUB, 8, c8_1, c8_5) == PVA_c_bv(dag[..], 252, 8);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_MUL, 8, c8_ff, c8_5) == PVA_c_bv(dag[..], 251, 8);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_AND, 8, c8_5, PVA_c_bv(dag[..], 3, 8)) == c8_1;
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_OR, 8, c8_5, PVA_c_bv(dag[..], 2, 8)) == PVA_c_bv(dag[..], 7, 8);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_XOR, 8, c8_5, c8_1) == PVA_c_bv(dag[..], 4, 8);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_SHL, 8, c8_1, c8_5) == PVA_c_bv(dag[..], 32, 8);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_SHL, 8, c8_1, PVA_c_bv(dag[..], 8, 8)) == c8_0;
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_LSHR, 8, PVA_c_bv(dag[..], 32, 8), c8_5) == c8_1;
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_LSHR, 8, c8_ff, PVA_c_bv(dag[..], 8, 8)) == c8_0;
+  // Non-folded binary op (ASHR on consts) emits raw node:
+  #assert dag[0].nodes[PVA_mk_bin(dag[..], PV_OP_BV_ASHR, 8, c8_ff, c8_1)].op == PV_OP_BV_ASHR;
+
+  #assert PVA_mk_bin(dag[..], PV_OP_EQ, 1, nx, nx) == nt && PVA_mk_bin(dag[..], PV_OP_NE, 1, nx, nx) == nf;
+  #assert PVA_mk_bin(dag[..], PV_OP_EQ, 1, ny, nx) == PVA_mk_bin(dag[..], PV_OP_EQ, 1, nx, ny);
+  #assert PVA_mk_bin(dag[..], PV_OP_NE, 1, ny, nx) == PVA_mk_bin(dag[..], PV_OP_NE, 1, nx, ny);
+  c16_0 := PVA_c_bv(dag[..], 0, 16);
+  #assert PVA_mk_bin(dag[..], PV_OP_SLE, 1, c16_0, zx16) == nt;
+  #assert PVA_mk_bin(dag[..], PV_OP_SLT, 1, zx16, c16_0) == nf;
+  // Same-width raw ZEXT does NOT sign-fold:
+  raw_zx8 := PVA_emit_raw(dag[..], PV_Node.{op = PV_OP_BV_ZEXT, width = 8, a = nx, b = -1, c = -1});
+  #assert PVA_mk_bin(dag[..], PV_OP_SLE, 1, c8_0, raw_zx8) != nt && PVA_mk_bin(dag[..], PV_OP_SLT, 1, raw_zx8, c8_0) != nf;
+
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, nx, c8_0) == nx && PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, c8_0, nx) == nx;
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_SUB, 8, nx, c8_0) == nx && PVA_mk_bin(dag[..], PV_OP_BV_SUB, 8, nx, nx) == c8_0;
+  xy := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, nx, ny);
+  x_sub_y := PVA_mk_bin(dag[..], PV_OP_BV_SUB, 8, nx, ny);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_SUB, 8, xy, nx) == ny && PVA_mk_bin(dag[..], PV_OP_BV_SUB, 8, xy, ny) == nx;
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, x_sub_y, ny) == nx && PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, x_sub_y, nx) != ny;
+
+  // MUL by 0, 1, popcount 8 (255 in 16-bit -> ADD tree), popcount 9 (511 in 16-bit -> BV_MUL):
+  v16 := PVA_var_node(dag[..], PVA_alloc_var(dag[..], PVA_VarMeta.{name = "z16", width = 16}));
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_MUL, 16, c16_0, v16) == c16_0;
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_MUL, 16, v16, PVA_c_bv(dag[..], 1, 16)) == v16;
+  m_pop8 := PVA_mk_bin(dag[..], PV_OP_BV_MUL, 16, PVA_c_bv(dag[..], 255, 16), v16);
+  m_pop9 := PVA_mk_bin(dag[..], PV_OP_BV_MUL, 16, v16, PVA_c_bv(dag[..], 511, 16));
+  #assert dag[0].nodes[m_pop8].op == PV_OP_BV_ADD && dag[0].nodes[m_pop9].op == PV_OP_BV_MUL;
+
+  // McCarthy select/store + UF arity + capacity overflows:
+  st1 := PVA_mk_store(dag[..], na, c8_1, c8_5);
+  #assert PVA_mk_select(dag[..], 8, st1, c8_1) == c8_5;
+  #assert PVA_mk_select(dag[..], 8, st1, c8_0) == PVA_mk_select(dag[..], 8, na, c8_0);
+  sel_sym := PVA_mk_select(dag[..], 8, st1, nx);
+  #assert dag[0].nodes[sel_sym].op == PV_OP_ITE && dag[0].nodes[sel_sym].b == c8_5;
+
+  uf_args := [4]int.[nx, ny, c8_1, c8_5];
+  uf0 := PVA_mk_uf(dag[..], 7, 8, uf_args[0..<0]);
+  uf1 := PVA_mk_uf(dag[..], 7, 8, uf_args[0..<1]);
+  uf2 := PVA_mk_uf(dag[..], 7, 8, uf_args[0..<2]);
+  uf3 := PVA_mk_uf(dag[..], 7, 8, uf_args[0..<3]);
+  uf4 := PVA_mk_uf(dag[..], 7, 8, uf_args[0..<4]);
+  #assert dag[0].nodes[uf0].flags == 0 && dag[0].nodes[uf0].a == -1 && dag[0].nodes[uf0].imm == 7;
+  #assert dag[0].nodes[uf1].flags == 1 && dag[0].nodes[uf1].a == nx && dag[0].nodes[uf1].b == -1;
+  #assert dag[0].nodes[uf2].flags == 2 && dag[0].nodes[uf2].b == ny && dag[0].nodes[uf2].c == -1;
+  #assert uf3 == uf4 && dag[0].nodes[uf3].flags == 3 && dag[0].nodes[uf3].c == c8_1;
+
+  // Pool & table capacity boundary checks:
+  #assert PVA_alloc_sym_fields(dag[..], 0) == 0 && PVA_alloc_sym_cols(dag[..], 0) == 0;
+  #assert PVA_alloc_sym_fields(dag[..], PVA_MAX_SYM_POOL) == 0 && !dag[0].overflow;
+  #assert PVA_alloc_sym_fields(dag[..], 1) == PVA_MAX_SYM_POOL && dag[0].overflow;
+  dag[0].overflow = false;
+  #assert PVA_alloc_sym_cols(dag[..], PVA_MAX_COL_POOL) == 0 && !dag[0].overflow;
+  #assert PVA_alloc_sym_cols(dag[..], 1) == PVA_MAX_COL_POOL && dag[0].overflow;
+  dag[0].overflow = false;
+  dag[0].var_count = PVA_MAX_VARS - 1;
+  #assert PVA_alloc_var(dag[..], PVA_VarMeta.{name = "last"}) == PVA_MAX_VARS - 1 && !dag[0].overflow;
+  #assert PVA_alloc_var(dag[..], PVA_VarMeta.{name = "ovf"}) == 0 && dag[0].overflow;
+  dag[0].overflow = false;
+  dag[0].arr_count = PVA_MAX_ARRS - 1;
+  #assert PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "al"}) == PVA_MAX_ARRS - 1 && !dag[0].overflow;
+  #assert PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "ao"}) == 0 && dag[0].overflow;
+  dag[0].overflow = false;
+  dag[0].node_count = PVA_MAX_DAG_NODES - 1;
+  #assert PVA_c_bv(dag[..], 999991, 32) == PVA_MAX_DAG_NODES - 1 && !dag[0].overflow;
+  #assert PVA_c_bv(dag[..], 999992, 32) == 0 && dag[0].overflow;
+}
+
+#test "PVA_Dag node_eq, dirty-init, PV_validate_dag, and PV_eval_dag pin-down" {
+  base := PV_Node.{op = 1, width = 8, flags = 2, a = 3, b = 4, c = 5, imm = 6};
+  #assert PVA_node_eq(base, base);
+  #assert !PVA_node_eq(base, PV_Node.{op = 2, width = 8, flags = 2, a = 3, b = 4, c = 5, imm = 6});
+  #assert !PVA_node_eq(base, PV_Node.{op = 1, width = 9, flags = 2, a = 3, b = 4, c = 5, imm = 6});
+  #assert !PVA_node_eq(base, PV_Node.{op = 1, width = 8, flags = 3, a = 3, b = 4, c = 5, imm = 6});
+  #assert !PVA_node_eq(base, PV_Node.{op = 1, width = 8, flags = 2, a = 9, b = 4, c = 5, imm = 6});
+  #assert !PVA_node_eq(base, PV_Node.{op = 1, width = 8, flags = 2, a = 3, b = 9, c = 5, imm = 6});
+  #assert !PVA_node_eq(base, PV_Node.{op = 1, width = 8, flags = 2, a = 3, b = 4, c = 9, imm = 6});
+  #assert !PVA_node_eq(base, PV_Node.{op = 1, width = 8, flags = 2, a = 3, b = 4, c = 5, imm = 9});
+  #assert PVA_nd0(1, 8, 3, 6).b == -1 && PVA_nd0(1, 8, 3, 6).c == -1;
+  #assert PVA_nd1(4, 1, 3).b == -1 && PVA_nd1(4, 1, 3).c == -1;
+  #assert PVA_nd2(5, 1, 3, 4).c == -1;
+
+  dag := [1]PVA_Dag.[PVA_Dag.{}];
+  dag[0].var_count = 5;
+  dag[0].arr_count = 5;
+  dag[0].sym_field_top = 5;
+  dag[0].col_top = 5;
+  dag[0].ht_dirty = true;
+  dag[0].ht_slots[0] = 77;
+  PVA_dag_init(dag[..]);
+  #assert dag[0].var_count == 0 && dag[0].arr_count == 0 && dag[0].sym_field_top == 0 && dag[0].col_top == 0 && dag[0].ht_slots[0] == 0;
+  #assert dag[0].nodes[0].width == 1 && dag[0].nodes[0].a == -1 && dag[0].nodes[1].width == 1 && dag[0].nodes[1].a == -1 && dag[0].nodes[1].imm == 1;
+  dag[0].nodes[dag[0].node_count] = PV_Node.{op = PV_OP_CONST, width = 8, imm = 7};
+  switch PVA_const_val(dag[..], dag[0].node_count) { case some(_) { #assert false; } case none {} }
+  dag[0].nodes[dag[0].node_count] = PV_Node.{};
+  switch PVA_const_val(dag[..], 0) { case some(v) { #assert v == 0; } case none { #assert false; } }
+  switch PVA_const_val(dag[..], 1) { case some(v) { #assert v == 1; } case none { #assert false; } }
+  c64_1 := PVA_c_bv(dag[..], 1, 64);
+  c64_64 := PVA_c_bv(dag[..], 64, 64);
+  c64_0 := PVA_c_bv(dag[..], 0, 64);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_SHL, 64, c64_1, c64_64) == c64_0;
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_LSHR, 64, c64_1, c64_64) == c64_0;
+  c2_3 := PVA_c_bv(dag[..], 3, 2);
+  #assert dag[0].nodes[c2_3].width == 2 && dag[0].nodes[c2_3].imm == 3;
+  // Remove c2_3 (width 2 isn't in BB_valid_width) before PV_validate_dag by re-init:
+  PVA_dag_init(dag[..]);
+
+  #assert PVA_alloc_sym_fields(dag[..], 3) == 0 && PVA_alloc_sym_fields(dag[..], 0) == 0 && dag[0].sym_field_top == 3;
+  #assert PVA_alloc_sym_cols(dag[..], 3) == 0 && PVA_alloc_sym_cols(dag[..], 0) == 0 && dag[0].col_top == 3;
+
+  vx := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "x", width = 8});
+  vy := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "y", width = 8});
+  vp := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "p", width = 1, is_bool = true});
+  vq := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "q", width = 1, is_bool = true});
+  #assert vx == 0 && vy == 1 && vp == 2 && vq == 3 && dag[0].var_count == 4;
+  a0 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "a0", elem_width = 8});
+  a1 := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "a1", elem_width = 8});
+  #assert a0 == 0 && a1 == 1 && dag[0].arr_count == 2 && dag[0].arrs[0].param_name == "a0";
+
+  nx := PVA_var_node(dag[..], vx);
+  ny := PVA_var_node(dag[..], vy);
+  np := PVA_var_node(dag[..], vp);
+  nq := PVA_var_node(dag[..], vq);
+  na := PVA_arr_node(dag[..], a0);
+
+  // Shift boundary vb == 7 vs 8 on w == 8:
+  c8_0 := PVA_c_bv(dag[..], 0, 8);
+  c8_1 := PVA_c_bv(dag[..], 1, 8);
+  c8_2 := PVA_c_bv(dag[..], 2, 8);
+  c8_5 := PVA_c_bv(dag[..], 5, 8);
+  c8_7 := PVA_c_bv(dag[..], 7, 8);
+  c8_128 := PVA_c_bv(dag[..], 128, 8);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_SHL, 8, c8_1, c8_7) == c8_128;
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_LSHR, 8, c8_128, c8_7) == c8_1;
+
+  // Canonical EQ/NE ordering (ny > nx -> swapped to nx, ny!), non-ZEXT SLE/SLT, ADD on ADD:
+  eq_yx := PVA_mk_bin(dag[..], PV_OP_EQ, 1, ny, nx);
+  ne_yx := PVA_mk_bin(dag[..], PV_OP_NE, 1, ny, nx);
+  #assert dag[0].nodes[eq_yx].a == nx && dag[0].nodes[eq_yx].b == ny;
+  #assert dag[0].nodes[ne_yx].a == nx && dag[0].nodes[ne_yx].b == ny;
+  #assert PVA_mk_bin(dag[..], PV_OP_SLE, 1, c8_0, nx) != dag[0].n_true;
+  #assert PVA_mk_bin(dag[..], PV_OP_SLT, 1, nx, c8_0) != dag[0].n_false;
+  add_xy := PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, nx, ny);
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_ADD, 8, add_xy, ny) != nx;
+
+  // MUL: k==1 on LHS, k==2 on LHS, k==5 on LHS (shift-add 5*x!), and non-const x*y:
+  #assert PVA_mk_bin(dag[..], PV_OP_BV_MUL, 8, c8_1, nx) == nx;
+  mul_2x := PVA_mk_bin(dag[..], PV_OP_BV_MUL, 8, c8_2, nx);
+  mul_5x := PVA_mk_bin(dag[..], PV_OP_BV_MUL, 8, c8_5, nx);
+  mul_xy := PVA_mk_bin(dag[..], PV_OP_BV_MUL, 8, nx, ny);
+  #assert mul_2x != nx && dag[0].nodes[mul_xy].op == PV_OP_BV_MUL;
+
+  // Symbolic McCarthy select(store(na, nx, 5), ny) + UF + boolean ops -> validate & evaluate whole DAG!
+  st_sym := PVA_mk_store(dag[..], na, nx, c8_5);
+  sel_sym := PVA_mk_select(dag[..], 8, st_sym, ny);
+  ufa := [1]int.[nx];
+  uf_x := PVA_mk_uf(dag[..], 3, 8, ufa[..]);
+  b_and := PVA_mk_and(dag[..], np, nq);
+  b_or  := PVA_mk_or(dag[..], np, nq);
+  b_imp := PVA_mk_imp(dag[..], PVA_mk_not(dag[..], np), b_or);
+  chk1 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, mul_5x, PVA_c_bv(dag[..], 35, 8));
+  chk2 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, sel_sym, c8_5);
+  chk3 := PVA_mk_bin(dag[..], PV_OP_EQ, 1, uf_x, mul_2x);
+  root := PVA_mk_and(dag[..], PVA_mk_and(dag[..], b_and, b_imp), PVA_mk_and(dag[..], chk1, PVA_mk_and(dag[..], chk2, chk3)));
+
+  n := dag[0].node_count;
+  vmod: [8]u64;
+  sort_b: [512]u8;
+  abase_b: [512]int;
+  #assert PV_validate_dag(dag[0].nodes[0..<n], root, dag[0].var_count, vmod[..], sort_b[..], abase_b[..]);
+
+  // Evaluate at x=7, y=7 (nx==ny -> sel_sym==5!), p=1, q=1, uf_x=14 -> root == true!
+  vvals := [4]u64.[7, 7, 1, 1];
+  rwit := [1]PV_ReadWitness.[PV_ReadWitness.{arr_id = a0, idx_bits = 7, val_bits = 99}];
+  uf_v: [512]u64;
+  uf_v[uf_x] = 14;
+  scratch: [512]u64;
+  #assert PV_eval_dag(dag[0].nodes[0..<n], root, vvals[..], rwit[..], uf_v[..], scratch[..]) && scratch[root] == 1;
+  // Evaluate at x=7, y=2 (nx!=ny -> sel_sym reads rwit==99 != 5!) -> chk2 == 0!
+  vvals2 := [4]u64.[7, 2, 1, 1];
+  rwit2 := [1]PV_ReadWitness.[PV_ReadWitness.{arr_id = a0, idx_bits = 2, val_bits = 99}];
+  #assert !PV_eval_dag(dag[0].nodes[0..<n], root, vvals2[..], rwit2[..], uf_v[..], scratch[..]) && scratch[sel_sym] == 99 && scratch[root] == 0;
+}

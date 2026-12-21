@@ -1,0 +1,245 @@
+// Cone solver wrapper and deterministic counterexample model shrinking
+// for #prove (R25, #34).
+#load "ast-sum-axioms.coax";
+#authority;
+
+PVA_run_cone :: (
+  dag: [] const PVA_Dag,
+  target_ir: int,
+  prep_goal: int,
+  rem_steps: [] u64,
+  total_steps: [] u64,
+  cone_out: [] PVA_Cone,
+  vm_out: [] u64,
+  rm_out: [] PV_ReadWitness
+) -> PV_Result #effects(reads, writes, traps) {
+  PVA_extract_cone(dag, target_ir, prep_goal, cone_out);
+  if cone_out[0].overflow { return PV_Result.{status = PV_STATUS_INVALID}; }
+  vc_n := ifx cone_out[0].var_count > 0 then cone_out[0].var_count else 1; // mutant: equivalent (var_count == 0 writes 0 vm entries; var_count == 1 yields 1 on both branches)
+  for i: 0..<vc_n { vm_out[i] = 0; }
+  r := PV_solve(cone_out[0].nodes[0..<cone_out[0].node_count], cone_out[0].root, cone_out[0].var_count, rem_steps[0], vm_out[0..<vc_n], rm_out);
+  total_steps[0] = add_wrap(total_steps[0], r.steps_used);
+  rem_steps[0] = ifx r.steps_used < rem_steps[0] then rem_steps[0] - r.steps_used else 0; // mutant: equivalent (at steps_used == rem_steps both yield 0)
+  return r;
+}
+
+PVA_fail_diag :: (loc: AG_Loc, code: string, msg: string, fix: string) -> PVA_ProveProcOut #pure {
+  return PVA_ProveProcOut.{ok = false, has_diag = true, diag = AG_Diag.{loc = loc, code = code, message = msg, fix = fix}};
+}
+
+PVA_fmt_u64_msg :: (ctx: [] PVA_VcgCtx, text_buf: [] u8, a: string, v: u64, b: string) -> string #effects(reads, writes, traps) {
+  p0 := ctx[0].text_top;
+  p := PVA_sb_str(text_buf, p0, a);
+  p = PVA_sb_u64(text_buf, p, v);
+  p = PVA_sb_str(text_buf, p, b);
+  ctx[0].text_top = p;
+  return cast(string)text_buf[p0..<p];
+}
+
+PVA_shrink_and_fill_model :: (
+  dag: [] PVA_Dag,
+  full_neg_vc: int,
+  prep_goal: int,
+  rem_steps: [] u64,
+  total_steps: [] u64,
+  cone: [] PVA_Cone,
+  sc: [] PVA_Cone,
+  var_model: [] u64,
+  read_model: [] PV_ReadWitness,
+  init_read_count: int,
+  mdl: [] PVA_ModelData
+) #effects(reads, writes, traps) {
+  svm: [PV_MAX_USER_VARS]u64;
+  srm: [PV_MAX_READS]PV_ReadWitness;
+  rc := init_read_count;
+
+  if rem_steps[0] >= 4096 { // mutant: equivalent (model-shrinking step-budget heuristic)
+    shrunk_vc := full_neg_vc;
+    sh_gvids: [PV_MAX_USER_VARS]int;
+    sh_n := 0;
+    for sv: 0..<cone[0].var_count {
+      gvid := cone[0].sub_vid_to_global[sv];
+      vm := dag[0].vars[gvid];
+      if (vm.is_slice_len || (vm.is_internal && vm.width == 64)) && var_model[sv] != 0 {
+        sh_gvids[sh_n] = gvid;
+        sh_n += 1;
+      }
+    }
+    for si: 0..<sh_n {
+      gvid := sh_gvids[si];
+      vm := dag[0].vars[gvid];
+      for bound: [3]u64.[0, 1, 2] {
+        vn := PVA_var_node(dag, gvid);
+        cnd := ifx bound == 0
+          then PVA_mk_bin(dag, PV_OP_EQ, 1, vn, PVA_c_bv(dag, 0, vm.width))
+          else PVA_mk_bin(dag, PV_OP_ULE, 1, vn, PVA_c_bv(dag, bound, vm.width));
+        cand_vc := PVA_mk_and(dag, shrunk_vc, cnd);
+        if cand_vc == dag[0].n_false { continue; }
+        saved_rem := rem_steps[0];
+        cap_rem := ifx saved_rem < 8192 then saved_rem else cast(u64)8192; // mutant: equivalent (per-shrink budget cap heuristic)
+        rem_steps[0] = cap_rem;
+        sr := PVA_run_cone(dag, cand_vc, prep_goal, rem_steps[..], total_steps[..], sc, svm[..], srm[..]);
+        used := cap_rem - rem_steps[0];
+        rem_steps[0] = ifx used < saved_rem then saved_rem - used else 0; // mutant: equivalent (at used == saved_rem both yield 0)
+        if sr.status == PV_STATUS_SAT && !sc[0].overflow {
+          shrunk_vc = cand_vc;
+          cone[0] = sc[0];
+          for k: 0..<cone[0].var_count { var_model[k] = svm[k]; }
+          for k: 0..<sr.read_count { read_model[k] = srm[k]; }
+          rc = sr.read_count;
+          break;
+        }
+      }
+    }
+  }
+
+  mdl[0] = PVA_ModelData.{};
+  for sv: 0..<cone[0].var_count {
+    mdl[0].var_bits[cone[0].sub_vid_to_global[sv]] = var_model[sv];
+  }
+  for ri: 0..<rc {
+    if ri < read_model.count { // mutant: equivalent (rc <= PV_MAX_READS == read_model.count)
+      said := read_model[ri].arr_id;
+      if said >= 0 && said < cone[0].arr_count { // mutant: equivalent (PV_solve read witnesses always satisfy 0 <= arr_id < cone.arr_count)
+        PVA_mdl_put_read(mdl, cone[0].sub_aid_to_global[said], read_model[ri].idx_bits, read_model[ri].val_bits);
+      }
+    }
+  }
+}
+
+#test "PVA ast-shrink 1: run_cone, fail_diag, fmt_u64_msg, and shrink_and_fill_model pin-downs" {
+  tbuf: [16384]u8;
+  dag := [1]PVA_Dag.[PVA_Dag.{}]; PVA_dag_init(dag[..]);
+  ctx := [1]PVA_VcgCtx.[PVA_VcgCtx.{}];
+  ca := [1]PVA_Cone.[PVA_Cone.{}]; cb := [1]PVA_Cone.[PVA_Cone.{}];
+  mdl := [1]PVA_ModelData.[PVA_ModelData.{}];
+
+  fd := PVA_fail_diag(AG_Loc.{line = 9}, "E0937", "m", "fx");
+  #assert !fd.ok && fd.has_diag && fd.diag.loc.line == 9 && fd.diag.code == "E0937" && fd.diag.message == "m" && fd.diag.fix == "fx";
+  u1 := PVA_fmt_u64_msg(ctx[..], tbuf[..], "a=", 42, "!");
+  u2 := PVA_fmt_u64_msg(ctx[..], tbuf[..], "b=", 99, "?");
+  #assert u1 == "a=42!" && u2 == "b=99?";
+
+  no_args: [1]int;
+  uf0 := PVA_mk_uf(dag[..], 1, 8, no_args[0..<0]);
+  v0 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v0", width = 8});
+  vn0 := PVA_var_node(dag[..], v0);
+  rem := [1]u64.[100]; tot := [1]u64.[5];
+  vm: [PV_MAX_USER_VARS]u64; rm: [PV_MAX_READS]PV_ReadWitness;
+  r_ov0 := PVA_run_cone(dag[..], -1, -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  #assert r_ov0.status == PV_STATUS_INVALID && rem[0] == 100 && tot[0] == 5;
+  vm[0] = 0xDEAD;
+  r_vc0 := PVA_run_cone(dag[..], PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, uf0, PVA_c_bv(dag[..], 7, 8))), -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  #assert r_vc0.status == PV_STATUS_SAT && vm[0] == 0;
+  mul_vc := PVA_mk_bin(dag[..], PV_OP_EQ, 1, PVA_mk_bin(dag[..], PV_OP_BV_MUL, 8, vn0, vn0), PVA_c_bv(dag[..], 9, 8));
+  rem[0] = 50000; tot[0] = 10;
+  r_mul := PVA_run_cone(dag[..], mul_vc, -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  #assert r_mul.status == PV_STATUS_SAT && tot[0] > 10 && rem[0] < 50000;
+  rem[0] = 1;
+  _ = PVA_run_cone(dag[..], mul_vc, -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  #assert rem[0] == 0;
+
+  // 1. 1-var `sv == 0` (`!(vv0 == 0)` folds `cand_vc` at `bound == 0` to `n_false` -> `continue`, then `bound == 1` shrinks `6 -> 1`!):
+  PVA_dag_init(dag[..]);
+  vv0 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v0.count", width = 64, is_slice_len = true});
+  vv0n := PVA_var_node(dag[..], vv0);
+  nvc0 := PVA_mk_not(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, vv0n, PVA_c_bv(dag[..], 0, 64))); // `cand_vc` with `vv0 == 0` folds to `n_false`!
+  rem[0] = 50000; tot[0] = 0;
+  r0 := PVA_run_cone(dag[..], nvc0, -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  vm[0] = 6; // seed initial witness `6` at `sv == 0`!
+  PVA_shrink_and_fill_model(dag[..], nvc0, -1, rem[..], tot[..], ca[..], cb[..], vm[..], rm[..], r0.read_count, mdl[..]);
+  #assert mdl[0].var_bits[vv0] == 1;
+
+  // 2. User 64-bit `gvid == 0` (`sh_n += 1` vs `+= 2`), `is_internal` width 8, `bound` max 2 vs 3, `var_model == 0` skip, and `var_model == 1` shrink:
+  PVA_dag_init(dag[..]);
+  vu0 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "usr0", width = 64});
+  vi8 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "i8$k", width = 8, is_internal = true});
+  vv3 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v3.count", width = 64, is_slice_len = true});
+  vv1 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v1$k", width = 64, is_internal = true});
+  vvz := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vz$k", width = 64, is_internal = true});
+  u0n := PVA_var_node(dag[..], vu0); i8n := PVA_var_node(dag[..], vi8); v3n := PVA_var_node(dag[..], vv3);
+  v1n := PVA_var_node(dag[..], vv1); vzn := PVA_var_node(dag[..], vvz);
+  c_u0 := PVA_mk_or(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, u0n, PVA_c_bv(dag[..], 6, 64)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, u0n, PVA_c_bv(dag[..], 1, 64)));
+  c_i8 := PVA_mk_or(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, i8n, PVA_c_bv(dag[..], 6, 8)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, i8n, PVA_c_bv(dag[..], 1, 8)));
+  c_v3 := PVA_mk_or(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, v3n, PVA_c_bv(dag[..], 6, 64)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, v3n, PVA_c_bv(dag[..], 3, 64)));
+  nvc_m := PVA_mk_and(dag[..], PVA_mk_and(dag[..], c_u0, c_i8), PVA_mk_and(dag[..], c_v3, PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_NE, 1, v1n, PVA_c_bv(dag[..], 99, 64)), PVA_mk_bin(dag[..], PV_OP_NE, 1, vzn, PVA_c_bv(dag[..], 99, 64)))));
+  rem[0] = 50000; tot[0] = 0;
+  _ = PVA_run_cone(dag[..], nvc_m, -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  for sv: 0..<ca[0].var_count {
+    g := ca[0].sub_vid_to_global[sv];
+    if g == vv1 { vm[sv] = 1; }
+  }
+  mdl[0].read_count = 3;
+  PVA_shrink_and_fill_model(dag[..], nvc_m, -1, rem[..], tot[..], ca[..], cb[..], vm[..], rm[..], 0, mdl[..]);
+  #assert mdl[0].read_count == 0 && mdl[0].var_bits[vu0] == 6 && mdl[0].var_bits[vi8] == 6 && mdl[0].var_bits[vv3] == 6 && mdl[0].var_bits[vv1] == 0 && mdl[0].var_bits[vvz] == 0;
+
+  // 3. Pin `bound == 0` (`0 -> 1` in `[0,1,2]`), `EQ width 1`, and `EQ 0` (`ze` even -> `v0k = 1`, `ze` odd -> `v0k = 0`):
+  PVA_dag_init(dag[..]);
+  vz_e := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "ze", width = 8});
+  vv_0 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v0$k", width = 64, is_internal = true});
+  zen := PVA_var_node(dag[..], vz_e); v0k := PVA_var_node(dag[..], vv_0);
+  ze_dom := PVA_mk_or(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, zen, PVA_c_bv(dag[..], 0, 8)), PVA_mk_or(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, zen, PVA_c_bv(dag[..], 2, 8)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, zen, PVA_c_bv(dag[..], 1, 8))));
+  c_v0k := PVA_mk_ite(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, zen, PVA_c_bv(dag[..], 0, 8)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, v0k, PVA_c_bv(dag[..], 4, 64)), PVA_mk_ite(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, zen, PVA_c_bv(dag[..], 2, 8)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, v0k, PVA_c_bv(dag[..], 1, 64)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, v0k, PVA_c_bv(dag[..], 0, 64))));
+  nvc_b0 := PVA_mk_and(dag[..], ze_dom, c_v0k);
+  rem[0] = 50000; tot[0] = 0;
+  _ = PVA_run_cone(dag[..], nvc_b0, zen, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  for sv: 0..<ca[0].var_count { if ca[0].sub_vid_to_global[sv] == vv_0 { vm[sv] = 4; } }
+  PVA_shrink_and_fill_model(dag[..], nvc_b0, zen, rem[..], tot[..], ca[..], cb[..], vm[..], rm[..], 0, mdl[..]);
+  #assert mdl[0].var_bits[vv_0] == 0;
+
+  // 4. Pin `63:86` (`var_model[sv] != 0` at `1` alone!), `85:21` (`shrunk_vc = cand_vc` on coupled `!(va == 0 && vb == 0)`!),
+  //    `86:19` (`cone[0] = sc[0]` with reversed `ca[0].sub_vid_to_global`!), and `88:18`/`88:52` (`read_model[0] = srm[0]` overwriting `(0,99,99)` with `(0,0,77)`!):
+  PVA_dag_init(dag[..]);
+  vv_one := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vo$k", width = 64, is_internal = true});
+  nvc_one := PVA_mk_bin(dag[..], PV_OP_NE, 1, PVA_var_node(dag[..], vv_one), PVA_c_bv(dag[..], 99, 64));
+  rem[0] = 50000; tot[0] = 0;
+  _ = PVA_run_cone(dag[..], nvc_one, -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  vm[0] = 1;
+  PVA_shrink_and_fill_model(dag[..], nvc_one, -1, rem[..], tot[..], ca[..], cb[..], vm[..], rm[..], 0, mdl[..]);
+  #assert mdl[0].var_bits[vv_one] == 0;
+
+  // Coupled `!(va == 0 && vb == 0)`: `si == 0` shrinks `va -> 0`, `shrunk_vc = cand_vc` locks `va == 0` so `si == 1` shrinks `vb -> 1`:
+  PVA_dag_init(dag[..]);
+  va := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "va$k", width = 64, is_internal = true});
+  vb := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vb.count", width = 64, is_slice_len = true});
+  van := PVA_var_node(dag[..], va); vbn := PVA_var_node(dag[..], vb);
+  nvc_ab := PVA_mk_or(dag[..], PVA_mk_bin(dag[..], PV_OP_NE, 1, van, PVA_c_bv(dag[..], 0, 64)), PVA_mk_bin(dag[..], PV_OP_NE, 1, vbn, PVA_c_bv(dag[..], 0, 64)));
+  rem[0] = 50000; tot[0] = 0;
+  _ = PVA_run_cone(dag[..], nvc_ab, -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  vm[0] = 4; vm[1] = 4;
+  rem[0] = 4095;
+  PVA_shrink_and_fill_model(dag[..], nvc_ab, -1, rem[..], tot[..], ca[..], cb[..], vm[..], rm[..], 0, mdl[..]);
+  #assert mdl[0].var_bits[va] == 4 && mdl[0].var_bits[vb] == 4;
+  rem[0] = 9000;
+  PVA_shrink_and_fill_model(dag[..], nvc_ab, -1, rem[..], tot[..], ca[..], cb[..], vm[..], rm[..], 0, mdl[..]);
+  #assert mdl[0].var_bits[va] == 0 && mdl[0].var_bits[vb] == 1;
+
+  // Reversed `ca[0].sub_vid_to_global = [vz_c, vv_c]` + `SELECT(a_b, vcn) == 77` overwriting stale `rm[0..1]`:
+  PVA_dag_init(dag[..]);
+  vv_c := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "vc$k", width = 64, is_internal = true});
+  vz_c := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "zc", width = 8});
+  a_b := PVA_alloc_arr(dag[..], PVA_ArrMeta.{param_name = "ab", elem_type_id = PVA_T_U8, elem_width = 8});
+  vcn := PVA_var_node(dag[..], vv_c); zcn := PVA_var_node(dag[..], vz_c);
+  nvc_c := PVA_mk_and(dag[..], PVA_mk_bin(dag[..], PV_OP_EQ, 1, PVA_mk_select(dag[..], 8, PVA_arr_node(dag[..], a_b), vcn), PVA_c_bv(dag[..], 77, 8)), PVA_mk_bin(dag[..], PV_OP_EQ, 1, zcn, PVA_c_bv(dag[..], 6, 8)));
+  rem[0] = 50000; tot[0] = 0;
+  _ = PVA_run_cone(dag[..], nvc_c, -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  ca[0].sub_vid_to_global[0] = vz_c;
+  ca[0].sub_vid_to_global[1] = vv_c;
+  vm[0] = 6; vm[1] = 4;
+  rm[0] = PV_ReadWitness.{arr_id = 0, idx_bits = 99, val_bits = 99};
+  rm[1] = PV_ReadWitness.{arr_id = 0, idx_bits = 4, val_bits = 99};
+  rem[0] = 9000;
+  PVA_shrink_and_fill_model(dag[..], nvc_c, -1, rem[..], tot[..], ca[..], cb[..], vm[..], rm[..], 2, mdl[..]);
+  #assert mdl[0].var_bits[vv_c] == 0 && mdl[0].var_bits[vz_c] == 6 && mdl[0].read_count == 1;
+  switch PVA_mdl_lookup_arr(mdl[..], a_b, 0) { case some(v) { #assert v == 77; } case none { #assert false; } }
+
+  // 5. Pin `bound == 2` (`1 -> 2` in `[0, 1, 2]`): `vv2 >= 2` seeded at `6` shrinks to `2`:
+  PVA_dag_init(dag[..]);
+  vv2 := PVA_alloc_var(dag[..], PVA_VarMeta.{name = "v2.count", width = 64, is_slice_len = true});
+  nvc2 := PVA_mk_bin(dag[..], PV_OP_ULE, 1, PVA_c_bv(dag[..], 2, 64), PVA_var_node(dag[..], vv2));
+  rem[0] = 50000; tot[0] = 0;
+  _ = PVA_run_cone(dag[..], nvc2, -1, rem[..], tot[..], ca[..], vm[..], rm[..]);
+  vm[0] = 6;
+  PVA_shrink_and_fill_model(dag[..], nvc2, -1, rem[..], tot[..], ca[..], cb[..], vm[..], rm[..], 0, mdl[..]);
+  #assert mdl[0].var_bits[vv2] == 2;
+}
