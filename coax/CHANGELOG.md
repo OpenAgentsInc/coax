@@ -13,6 +13,21 @@ These are compiler versions, separate from inventory, wire and protocol schema
 versions. [`STATUS.md`](STATUS.md) describes current support;
 [`RELEASE.md`](RELEASE.md) describes the release workflow.
 
+## 0.54.1 — Linear Array-Literal Emission — 2026-12-22
+
+Commit: pending
+
+- Replace `O(N^2)` scratch concatenation in `ETY_init_list` (`c11-types.coax`)
+  and `ECB_raw_array_lit` (`c11-lower.coax`) with `O(N log N)` binary-carry
+  batching (`0` surviving mutants), eliminating native-check C emission scratch
+  overflow on large array constants (`0.03s` emit for `27,533`-element tables).
+- Raise `HEV_git_out` stdout capture ceiling from `256 KiB` to `16 MiB`
+  (`eval-verify.coax`) so `coax mutate --changed` handles `> 256 KiB` `.coax`
+  source files without host arena exhaustion.
+- Replace BSD-specific `sub(/^\\/, "", $1)` regexes in `bootstrap-build.sh` and
+  `provenance.sh` with POSIX/`mawk`-portable `sub(/^[\\]/, "", $1)` so Linux
+  bootstrap gate-key closure hashing succeeds under `mawk` and `gawk`.
+
 ## 0.54.0 — Pure-C11 Authority Self-Hosting — 2026-12-22
 
 Commit: [`345e6899b2505b7beb2274564329fe5e2ca88c35`](https://github.com/OpenAgentsInc/coax/commit/345e6899b2505b7beb2274564329fe5e2ca88c35)

@@ -4628,7 +4628,7 @@ HEV_git_out :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, dir: string, a1: string, a2
   if argc_ex >= 1 { av[3] = a1; }
   if argc_ex >= 2 { av[4] = a2; }
   if argc_ex >= 3 { av[5] = a3; }
-  sp := HIO_spawn(mem, ar, av, "", 3, 30000, 262144, 256);
+  sp := HIO_spawn(mem, ar, av, "", 3, 30000, 16777216, 256);
   if ar[0].need_grow || sp.rc != 0 { return false; }
   out_s[0] = sp.stdout_s;
   return true;

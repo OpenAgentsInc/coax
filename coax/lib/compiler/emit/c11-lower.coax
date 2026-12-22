@@ -1010,7 +1010,8 @@ ECB_raw_struct_lit :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const
 ECB_raw_array_lit :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const AG_Node, e: AG_Node) -> string #effects(reads, writes, traps) {
   seq := ECB_list_sequenced(nodes, e.head, false, em.opts.wrapping, !em.opts.metal);
   pref := "";
-  acc := ECB_sc_join3(em, "((", ECB_c_type(em, types, nodes, e.type), "){{");
+  head_s := ECB_sc_join3(em, "((", ECB_c_type(em, types, nodes, e.type), "){{");
+  carry: [24]string;
   batch: [64]string;
   bcnt := 0; // mutant: equivalent (batch[0] is default-initialized to "" and bcnt reaches 62 < 64 at item 30 before resetting to 0)
   has_el := false;
@@ -1029,14 +1030,28 @@ ECB_raw_array_lit :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] const 
     if has_el { batch[bcnt] = ", "; bcnt += 1; }
     batch[bcnt] = elem_s; bcnt += 1;
     if bcnt >= 62 { // mutant: equivalent (batch flush threshold in 1..62 only changes associative string-join chunking without changing concatenated output)
-      acc = ECB_sc_join2(em, acc, ECB_sc_join(em, batch[0..<bcnt]));
+      chunk := ECB_sc_join(em, batch[0..<bcnt]);
       bcnt = 0;
+      lv := 0; // mutant: equivalent (starting carry merge at slot 1 leaves slot 0 empty and preserves associative left-to-right concatenation)
+      while lv < 23 && carry[lv].count > 0 { // mutant: equivalent (lv < 23 only caps carry height at 2^23 * 31 > 250M elements, unreachable in bounded ASTs)
+        chunk = ECB_sc_join2(em, carry[lv], chunk);
+        carry[lv] = "";
+        lv += 1; // mutant: equivalent (lv+=0 folds in slot 0 after clearing carry[0]; lv+=2 uses even slots; both preserve exact left-to-right concatenation)
+      }
+      carry[lv] = chunk;
     }
     has_el = true;
     ch = nodes[ch].next;
   }
-  if bcnt > 0 { acc = ECB_sc_join2(em, acc, ECB_sc_join(em, batch[0..<bcnt])); } // mutant: equivalent (joining batch[0..<0] appends empty string)
-  acc = ECB_sc_join2(em, acc, "}})");
+  tail := ifx bcnt > 0 then ECB_sc_join(em, batch[0..<bcnt]) else ""; // mutant: equivalent (joining batch[0..<0] returns "")
+  body := "";
+  for k: 0..<24 { // mutant: equivalent (levels >= max reached carry level are empty "")
+    idx := 23 - k;
+    if carry[idx].count > 0 { // mutant: equivalent (joining "" is identity; every non-empty 31-item batch chunk has .count >= 61 > 1)
+      body = ECB_sc_join2(em, body, carry[idx]);
+    }
+  }
+  acc := ECB_sc_join3(em, head_s, ECB_sc_join2(em, body, tail), "}})");
   return ECB_ordered_wrap(em, pref, acc, false);
 }
 
@@ -5110,4 +5125,38 @@ ECB_emit_ensures_contracts :: (em: ECB_Emitter, types: [] const AG_Type, nodes: 
   ns[71].contract_head = 0; ns[71].decreases_head = 1;
   st[0].out_len = 0; ECB_emit_entry_contracts(em, ts[..], ns[..], 71);
   #assert cast(string)out_b[0..<st[0].out_len] == "  coax_pdec_0 = UINT64_C(2);\n";
+}
+
+#test "ECB_raw_array_lit binary carry merges multi-batch array literals in O(N log N) scratch" {
+  ts: [20]AG_Type;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, bits = 64, name = "int"};
+  ts[17] = AG_Type.{kind = AG_KIND_ARRAY, elem = 11, length = 100, size = 800, alignment = 8, name = "[100]int"};
+  ns: [104]AG_Node;
+  for i: 0..<100 {
+    nid := 2 + i;
+    ns[nid] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = cast(u64)i, next = ifx i == 99 then 0 else (nid + 1)};
+  }
+  ns[1] = AG_Node.{kind = AG_TAG_EXPR_ARRAY, type = 17, head = 2};
+  st: [1]ECB_State; out_b: [64]u8; sc_b: [16384]u8; pf_b: [64]u8; note_b: [64]u8;
+  notes: [2]ECB_OptNote; temps: [4]ERT_Span; cti: [4]int; ctl: [4]int; ctp: [4]int; ctloc: [4]int;
+  rm: [4]s64; uc: [4]bool; ucl: [4]int; txl: [2]ECB_TxLocal; scps: [2]ECB_DeferScope; defs: [2]int;
+  ls: [2]int; lpi: [2]int; lids: [4]int; lsps: [4]ERT_Span;
+  ef: [4]u8; ec: [4]int; rs: [1]ECB_RetainedSite; scc: [4]int; vi: [4]int; ci: [4]int;
+  ms: [1]ECB_MutSite; me: [1]u8; mx: [4]int; ur: [1]ERT_UnitRange; gr: [1]ERT_GenRange; cp: [1]ETY_CtVal;
+  em := ECB_Emitter.{
+    st = st[..], opts = ECB_EmitOpts.{}, src_path = "a.coax", src_norm_abs_path = "a.coax",
+    units = ur[0..<0], gens = gr[0..<0], ct_pool = cp[0..<0], elide_flags = ef[..], elided_counts = ec[..],
+    retained_sites = rs[0..<0], scc_rep = scc[..], verif_ids = vi[..], cov_ids = ci[..],
+    mut_sites = ms[0..<0], mut_emitted = me[0..<0], mut_expr_idx = mx[..],
+    out_bytes = out_b[..], sc_bytes = sc_b[..], pf_bytes = pf_b[..], note_bytes = note_b[..],
+    notes = notes[..], temps = temps[..], ct_ids = cti[..], ct_list = ctl[..], ct_part = ctp[..], ct_local_id = ctloc[..],
+    ref_masks = rm[..], unchecked = uc[..], unchecked_list = ucl[..], tx_locals = txl[..], scopes = scps[..],
+    defer_stmts = defs[..], loop_scopes = ls[..], loop_post_inv = lpi[..], lowered_ids = lids[..], lowered_spans = lsps[..]
+  };
+  res := ECB_raw_array_lit(em, ts[..], ns[..], ns[1]);
+  #assert !st[0].overflow && res.count == 1309;
+  #assert res[0..<29] == "((coax_a100_s64){{INT64_C(0),";
+  #assert res[409..<436] == ", INT64_C(31), INT64_C(32)," && res[825..<852] == ", INT64_C(63), INT64_C(64),";
+  #assert res[1228..<1255] == ", INT64_C(94), INT64_C(95)," && res[1254..<1309] == ", INT64_C(96), INT64_C(97), INT64_C(98), INT64_C(99)}})";
 }

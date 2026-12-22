@@ -362,7 +362,7 @@ HFE_make_ecd_work :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, env:
   tmp_b := HIO_bytes(mem, ar, byte_cap);
   tmp2_b := HIO_bytes(mem, ar, tmp2_cap);
   em_out := HIO_bytes(mem, ar, ifx byte_cap / 4 > 262144 then byte_cap / 4 else 262144);
-  em_sc := HIO_bytes(mem, ar, ifx byte_cap / 2 > 524288 then byte_cap / 2 else 524288);
+  em_sc := HIO_bytes(mem, ar, ifx byte_cap > 524288 then byte_cap else 524288);
   em_pf := HIO_bytes(mem, ar, ifx byte_cap / 8 > 65536 then byte_cap / 8 else 65536);
   em_note := HIO_bytes(mem, ar, ifx 8192 * scale > 16384 then 8192 * scale else 16384);
   diag_b := HIO_bytes(mem, ar, ifx 16384 * scale > 32768 then 16384 * scale else 32768);

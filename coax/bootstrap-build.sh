@@ -99,7 +99,7 @@ stage0_identity() {
   local path
   {
     printf 'coax-stage0-c11-v1\0'
-    find src bootstrap -type f -print0 | sort -z | xargs -0 "${sha_cmd[@]}" | awk '{ sub(/^\\/, "", $1); print $1 }'
+    find src bootstrap -type f -print0 | sort -z | xargs -0 "${sha_cmd[@]}" | awk '{ sub(/^[\\]/, "", $1); print $1 }'
     printf 'flags\0%s\0' "${c_flags[*]}"
     printf 'cc\0%s\0%s\0' "$(command -v "${CC:-cc}")" "$("${CC:-cc}" --version)"
     printf 'host\0%s\0%s\0' "$(uname -s)" "$(uname -m)"
@@ -127,7 +127,7 @@ gate_key() {
     [[ ${#files[@]} -gt 0 ]] || return 0
     closure="$({
       printf '%s\0' "${deps//"$root"\//}"
-      "${sha_cmd[@]}" "${files[@]}" | awk '{ sub(/^\\/, "", $1); print $1 }'
+      "${sha_cmd[@]}" "${files[@]}" | awk '{ sub(/^[\\]/, "", $1); print $1 }'
     } | sha)"
   fi
   [[ -n "$closure" ]] || return 0

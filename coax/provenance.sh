@@ -33,7 +33,7 @@ emit_input_digests() {
   tr '\0' '\n' < "$listing" > "$names"
   PREFIX="$root/" awk '
     BEGIN { plen = length(ENVIRON["PREFIX"]) }
-    NR == FNR { sub(/^\\/, "", $1); d[NR] = $1; n_d = NR; next }
+    NR == FNR { sub(/^[\\]/, "", $1); d[NR] = $1; n_d = NR; next }
     {
       rel = substr($0, plen + 1)
       if (!(FNR in d) || length(d[FNR]) != 64) exit 1

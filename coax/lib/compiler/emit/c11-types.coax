@@ -509,14 +509,36 @@ ETY_init_list :: (
     return ERT_join(scratch, end_ps[..]);
   }
   if t.kind == AG_KIND_ARRAY {
-    acc := "{{";
+    carry: [24]string;
+    batch: [64]string;
+    bcnt := 0; // mutant: equivalent (batch[0] is default-initialized to "" and bcnt reaches 62 < 64 before resetting to 0)
     for i: 0..<v.child_count {
       sub := ETY_init_list(scratch, types, nodes, ct_pool, v.child_off + i);
-      sep := ifx i > 0 then ", " else "";
-      ps := [3]string.[acc, sep, sub];
-      acc = ERT_join(scratch, ps[..]);
+      if i > 0 { batch[bcnt] = ", "; bcnt += 1; }
+      batch[bcnt] = sub; bcnt += 1;
+      if bcnt >= 62 { // mutant: equivalent (batch flush threshold in 1..62 only changes associative string-join chunking without changing concatenated output)
+        chunk := ERT_join(scratch, batch[0..<bcnt]);
+        bcnt = 0;
+        lv := 0; // mutant: equivalent (starting carry merge at slot 1 leaves slot 0 empty and preserves associative left-to-right concatenation)
+        while lv < 23 && carry[lv].count > 0 { // mutant: equivalent (lv < 23 only caps carry height at 2^23 * 31 > 250M elements)
+          pair := [2]string.[carry[lv], chunk];
+          chunk = ERT_join(scratch, pair[..]);
+          carry[lv] = "";
+          lv += 1; // mutant: equivalent (lv+=0 folds in slot 0 after clearing carry[0]; lv+=2 uses even slots; both preserve exact left-to-right concatenation)
+        }
+        carry[lv] = chunk;
+      }
     }
-    end_ps := [2]string.[acc, "}}"];
+    tail := ifx bcnt > 0 then ERT_join(scratch, batch[0..<bcnt]) else ""; // mutant: equivalent (joining batch[0..<0] returns "")
+    body := "";
+    for k: 0..<24 { // mutant: equivalent (levels >= max reached carry level are empty "")
+      cidx := 23 - k;
+      if carry[cidx].count > 0 { // mutant: equivalent (joining "" is identity; every non-empty 31-item batch chunk has .count >= 61 > 1)
+        pair := [2]string.[body, carry[cidx]];
+        body = ERT_join(scratch, pair[..]);
+      }
+    }
+    end_ps := [4]string.["{{", body, tail, "}}"];
     return ERT_join(scratch, end_ps[..]);
   }
   return "{0}";
@@ -2717,4 +2739,23 @@ ETY_emit_debug_map :: (
   #assert !ETY_emit_debug_map(tiny[..], sc[..], "f.coax", "/f.coax", units[..], gens[0..<0], ts[..], ns[..], dm_p[..]);
   out[0] = ERT_Buf.{bytes = out_raw[..]}; tiny[0] = ERT_Buf.{bytes = tiny_raw[0..<1]};
   #assert !ETY_emit_debug_map(out[..], tiny[..], "f.coax", "/f.coax", units[..], gens[0..<0], ts[..], ns[..], dm_p[..]);
+}
+
+#test "ETY_init_list binary carry merges multi-batch array literals in O(N log N) scratch" {
+  ts: [20]AG_Type; ns: [4]AG_Node;
+  ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, is_signed = true, size = 8, bits = 64, name = "int"};
+  ts[17] = AG_Type.{kind = AG_KIND_ARRAY, elem = 11, length = 100, size = 800, alignment = 8, name = "[100]int"};
+  pool: [101]ETY_CtVal;
+  pool[0] = ETY_CtVal.{type = 17, child_off = 1, child_count = 100};
+  for i: 0..<100 {
+    pool[1 + i] = ETY_CtVal.{type = 11, bits = cast(u64)i};
+  }
+  sc_raw: [16384]u8;
+  sc := [1]ERT_Buf.[ERT_Buf.{bytes = sc_raw[..]}];
+  res := ETY_init_list(sc[..], ts[..], ns[..], pool[..], 0);
+  #assert !sc[0].overflow && res.count == 1292;
+  #assert res[0..<13] == "{{INT64_C(0),";
+  #assert res[393..<420] == ", INT64_C(31), INT64_C(32)," && res[809..<836] == ", INT64_C(63), INT64_C(64),";
+  #assert res[1212..<1239] == ", INT64_C(94), INT64_C(95)," && res[1238..<1292] == ", INT64_C(96), INT64_C(97), INT64_C(98), INT64_C(99)}}";
 }
