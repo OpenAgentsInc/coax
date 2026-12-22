@@ -15,7 +15,7 @@ versions. [`STATUS.md`](STATUS.md) describes current support;
 
 ## 0.54.2 — Large-Kernel GPU Scaling — 2026-12-22
 
-Commit: pending
+Commit: [`e1c419d2ba9142e3c0f64fb04d443ca6acd0f1da`](https://github.com/OpenAgentsInc/coax/commit/e1c419d2ba9142e3c0f64fb04d443ca6acd0f1da)
 
 - Scale per-scope local-variable set capacity via `CMA_Work.set_cap`
   (`compute-common.coax`, `emit-cmds.coax`, `0` surviving mutants) so CUDA and
