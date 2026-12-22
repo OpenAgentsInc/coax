@@ -13,6 +13,21 @@ These are compiler versions, separate from inventory, wire and protocol schema
 versions. [`STATUS.md`](STATUS.md) describes current support;
 [`RELEASE.md`](RELEASE.md) describes the release workflow.
 
+## 0.54.2 — Large-Kernel GPU Scaling — 2026-12-22
+
+Commit: pending
+
+- Scale per-scope local-variable set capacity via `CMA_Work.set_cap`
+  (`compute-common.coax`, `emit-cmds.coax`, `0` surviving mutants) so CUDA and
+  Metal compute group admission (`E0700`/`E0702`) handles unrolled GPU kernels
+  with `> 64` thread-local variables without false shared-write refusals.
+- Widen `EGN_NarCtx` scope, local, assignment, and loop-extent tables in
+  `gpu-narrow.coax` (`2,048` locals / `4,096` assignments, `0` surviving
+  mutants) for heavily unrolled Metal 4 and CUDA MoE kernels.
+- Scale `ECD_Work.em_note` with `list_cap * 16` when `--notes` is active
+  (`frontend-passes.coax`) so multi-module library bundles emit full
+  optimization/trap-elision JSONL notes in a single pass.
+
 ## 0.54.1 — Linear Array-Literal Emission — 2026-12-22
 
 Commit: [`29eaa5244a717fd9a0e63bb803e9194f6a85f424`](https://github.com/OpenAgentsInc/coax/commit/29eaa5244a717fd9a0e63bb803e9194f6a85f424)

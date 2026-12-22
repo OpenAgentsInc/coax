@@ -80,6 +80,7 @@ CMA_Work :: struct {
   group_idx: [] CMA_GroupIdx;
   parts: [] int;
   str_pool: [] string;
+  set_cap: int;
 }
 
 CMA_State :: struct {
@@ -482,10 +483,16 @@ CMA_find_fact_aux :: (facts: [] const CMA_Fact, fact_n: int, kind: u32, id: int,
   return false;
 }
 
+CMA_set_cap :: (wk: CMA_Work) -> int #export_c #pure {
+  if wk.set_cap > 0 { return wk.set_cap; }
+  return CMA_SET_CAP;
+}
+
 CMA_set_alloc :: (st: [] CMA_State, wk: CMA_Work) -> CMA_StrSet #export_c #effects(reads, writes, traps) {
+  cap := CMA_set_cap(wk);
   start := st[0].str_top;
-  if start + CMA_SET_CAP <= wk.str_pool.count {
-    st[0].str_top = start + CMA_SET_CAP;
+  if start + cap <= wk.str_pool.count {
+    st[0].str_top = start + cap;
   }
   return CMA_StrSet.{start = start, count = 0};
 }
@@ -498,7 +505,7 @@ CMA_set_has :: (wk: CMA_Work, set: CMA_StrSet, name: string) -> bool #export_c #
 }
 
 CMA_set_add :: (wk: CMA_Work, set: CMA_StrSet, name: string) -> CMA_StrSet #export_c #effects(reads, writes, traps) {
-  if CMA_set_has(wk, set, name) || set.count >= CMA_SET_CAP || set.start + set.count >= wk.str_pool.count {
+  if CMA_set_has(wk, set, name) || set.count >= CMA_set_cap(wk) || set.start + set.count >= wk.str_pool.count {
     return set;
   }
   wk.str_pool[set.start + set.count] = name;
@@ -1763,4 +1770,19 @@ CMA_TEST_TYPES :: [16]AG_Type.[
   ns[71] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = 37, a = 2, b = 2};
   ns[71].b = 144; ns[144] = AG_Node.{kind = AG_TAG_EXPR_INT, value = 32};
   #assert !CMA_ws_uniform(ns[..], wk, 71, dv, true);
+}
+
+
+#test "CMA_set_cap scales per-scope local variable set capacity beyond 64 for large GPU kernels" {
+  #assert CMA_set_cap(CMA_Work.{set_cap = 0}) == 64;
+  #assert CMA_set_cap(CMA_Work.{set_cap = -1}) == 64;
+  #assert CMA_set_cap(CMA_Work.{set_cap = 1}) == 1;
+  spool: [140]string;
+  wk := CMA_Work.{str_pool = spool[..], set_cap = 66};
+  st: [1]CMA_State;
+  s := CMA_set_alloc(st[..], wk);
+  #assert s.start == 0 && st[0].str_top == 66;
+  alpha := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_!@#$%^&*";
+  for k: 0..<68 { s = CMA_set_add(wk, s, alpha[k..<k + 2]); }
+  #assert s.count == 66 && CMA_set_has(wk, s, alpha[65..<67]) && !CMA_set_has(wk, s, alpha[66..<68]);
 }

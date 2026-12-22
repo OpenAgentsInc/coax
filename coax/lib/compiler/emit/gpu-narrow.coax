@@ -582,20 +582,20 @@ EGN_NarCtx :: struct {
   param_names: [128]string;
   param_types: [128]int;
   param_assigned: [128]bool;
-  scope_names: [128]string;
-  scope_stmts: [128]int;
+  scope_names: [2048]string;
+  scope_stmts: [2048]int;
   scope_sp: int;
   loop_stack: [32]int;
   loop_sp: int;
-  locals: [256]int;
-  local_depth: [256]int;
+  locals: [2048]int;
+  local_depth: [2048]int;
   nlocals: int;
-  asgn_stmt: [512]int;
-  asgn_owner: [512]int;
-  asgn_off: [512]int;
-  asgn_len: [512]int;
+  asgn_stmt: [4096]int;
+  asgn_owner: [4096]int;
+  asgn_off: [4096]int;
+  asgn_len: [4096]int;
   nasgn: int;
-  around_pool: [2048]int;
+  around_pool: [16384]int;
   naround: int;
   frames: [256]EGN_NIv;
   nframes: int;
@@ -1299,7 +1299,7 @@ EGN_analyze_narrow :: (
   EGN_nar_resolve_stmt(types, nodes, nodes[pid].b, ctx[..], res_kind, res_target, nflags);
   for i: 0..<ctx[0].nparams { param_assigned_out[i] = ctx[0].param_assigned[i]; }
 
-  grew: [256]int;
+  grew: [2048]int;
   changed := true;
   while changed {
     changed = false;
@@ -2697,4 +2697,26 @@ EGN_analyze_narrow :: (
   wk[6] = EGN_WK_THREAD_LOOP; wv[6] = 32;
   sws = EGN_analyze_narrow(ts[..], ws[..], 1, wk[0..<50], wv[0..<50], rk[0..<50], rt[0..<50], cp[0..<50], niv[0..<50], nf[0..<50], pa[..], false, notes[..], nbuf[..], nst[..]);
   #assert sws.any && sws.guard == 3;
+}
+
+
+#test "EGN_NarCtx supports >1024 in-scope local variables for unrolled GPU kernels" {
+  ts: [16]AG_Type;
+  ts[1] = AG_Type.{kind = AG_KIND_VOID};
+  ts[6] = AG_Type.{kind = AG_KIND_FLOATING, bits = 32};
+  ts[11] = AG_Type.{kind = AG_KIND_INTEGER, bits = 64, is_signed = true};
+  ns: [1040]AG_Node;
+  ns[1] = AG_Node.{kind = AG_TAG_PROC, name = "k_wide", flags = AG_F_FLAG, head = 2, b = 3, type = 1};
+  ns[2] = AG_Node.{kind = AG_TAG_PARAM, name = "p0", type = 11};
+  ns[3] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 10};
+  for i: 0..<1025 {
+    ns[10 + i] = AG_Node.{kind = AG_TAG_STMT_VAR, name = ifx i == 0 then "p0" else "f", type = 6, next = ifx i < 1024 then (11 + i) else 4};
+  }
+  ns[4] = AG_Node.{kind = AG_TAG_STMT_VAR, name = "v", type = 11, a = 5};
+  ns[5] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "p0", type = 11};
+  wk: [1040]u8; wv: [1040]s64; rk: [1040]u8; rt: [1040]int; cp: [1040]s32;
+  niv: [1040]EGN_NIv; nf: [1040]u8; pa: [128]bool;
+  notes: [4]EGN_Note; nbuf: [64]u8; nst: [1]EGN_NoteState;
+  sm := EGN_analyze_narrow(ts[..], ns[..], 1, wk[..], wv[..], rk[..], rt[..], cp[..], niv[..], nf[..], pa[..], false, notes[..], nbuf[..], nst[..]);
+  #assert !sm.any && EGN_niv_eq(niv[4], EGN_niv_full());
 }

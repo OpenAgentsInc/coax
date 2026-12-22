@@ -1299,7 +1299,8 @@ HEM_cma_admit_and_marshal :: (
   pc := ifx f[0].procs.count + 16 > 64 then f[0].procs.count + 16 else 64;
   fcap := ifx nc * 4 > 1024 then nc * 4 else 1024;
   rcap := ifx nc / 2 > 256 then nc / 2 else 256;
-  scap := ifx nc * 4 > 65536 then nc * 4 else 65536;
+  vcap := ifx nc > 1024 then 4096 else 256;
+  scap := ifx vcap * 128 > nc * 8 then vcap * 128 else nc * 8;
   if !HIO_require(ar, CDRV_F_CMA_FACTS, mem.cma_facts.count, fcap) ||
      !HIO_require(ar, CDRV_F_CMA_DIAGS, mem.cma_diags.count, fcap) ||
      !HIO_require(ar, CDRV_F_CMA_ARRAYS, mem.cma_arrays.count, rcap) ||
@@ -1317,7 +1318,8 @@ HEM_cma_admit_and_marshal :: (
     done_procs = iblk[0..<pc], active_procs = iblk[pc ..< pc * 2], seen_procs = iblk[pc * 2 ..< pc * 3],
     seen_types = seen_t, arrays = mem.cma_arrays[0..<rcap],
     ranges = mem.cma_ranges[0..<rcap], saved_ranges = mem.cma_ranges[rcap ..< rcap * 2],
-    group_idx = mem.cma_gidxs[0..<nc], parts = iblk[pc * 3 ..< pc * 3 + 4096], str_pool = spool
+    group_idx = mem.cma_gidxs[0..<nc], parts = iblk[pc * 3 ..< pc * 3 + 4096], str_pool = spool,
+    set_cap = vcap
   };
   st: [1] CMA_State;
   ok := CMA_admit(

@@ -1,7 +1,7 @@
 # 27. Inside coax0
 
 <!-- coax-release:current:start -->
-Current compiler: **coax0 0.54.1**. Status inventory schema: **1**.
+Current compiler: **coax0 0.54.2**. Status inventory schema: **1**.
 <!-- coax-release:current:end -->
 
 The driver embeds the version and status from a generated header. The authored

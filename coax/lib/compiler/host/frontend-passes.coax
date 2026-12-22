@@ -345,7 +345,7 @@ HFE_make_ecd_work :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, env:
   base_b := src_sz * 8 + 262144;
   byte_cap := (ifx base_b > 524288 then base_b else 524288) * scale;
   tmp2_cap := ifx byte_cap > 1048576 then byte_cap else 1048576;
-  dcap := 256 * scale;
+  dcap := (ifx idx_cap / 4 > 256 then idx_cap / 4 else 256) * scale;
   if !HIO_require(ar, CDRV_F_ECB_NOTES, mem.ecb_notes.count, list_cap) ||
      !HIO_require(ar, CDRV_F_ERT_SPANS, mem.ert_spans.count, list_cap * 3) ||
      !HIO_require(ar, CDRV_F_ECB_TXLOCS, mem.ecb_txlocs.count, list_cap) ||
@@ -364,8 +364,9 @@ HFE_make_ecd_work :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, env:
   em_out := HIO_bytes(mem, ar, ifx byte_cap / 4 > 262144 then byte_cap / 4 else 262144);
   em_sc := HIO_bytes(mem, ar, ifx byte_cap > 524288 then byte_cap else 524288);
   em_pf := HIO_bytes(mem, ar, ifx byte_cap / 8 > 65536 then byte_cap / 8 else 65536);
-  em_note := HIO_bytes(mem, ar, ifx 8192 * scale > 16384 then 8192 * scale else 16384);
-  diag_b := HIO_bytes(mem, ar, ifx 16384 * scale > 32768 then 16384 * scale else 32768);
+  note_cap := ifx env.opts.notes then (ifx list_cap * 16 > 65536 * scale then list_cap * 16 else 65536 * scale) else 16384;
+  em_note := HIO_bytes(mem, ar, note_cap);
+  diag_b := HIO_bytes(mem, ar, ifx dcap * 128 > 32768 then dcap * 128 else 32768);
   ct_ids := HIO_ints(mem, ar, idx_cap);
   ct_list := HIO_ints(mem, ar, list_cap);
   ct_part := HIO_ints(mem, ar, list_cap);

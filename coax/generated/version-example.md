@@ -1,4 +1,4 @@
 ```bash
 $ coax/bin/coax version
-coax0 0.54.1
+coax0 0.54.2
 ```
