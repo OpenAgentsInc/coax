@@ -704,34 +704,47 @@ ECB_vs_save_stack :: (v: [] ECB_VScan) -> int #effects(reads, writes, traps) {
   return off;
 }
 
+ECB_vs_push :: (stk: [] int, sp: [] int, v: [] ECB_VScan, id: int) #effects(reads, writes, traps) {
+  if id <= 0 || v[0].overflow { return; }
+  if sp[0] >= stk.count { v[0].overflow = true; return; }
+  stk[sp[0]] = id;
+  sp[0] += 1;
+}
+
 ECB_vscan_expr :: (nodes: [] const AG_Node, eid: int, v: [] ECB_VScan) #effects(reads, writes, traps) {
-  if eid <= 0 || v[0].overflow { return; }
-  e := nodes[eid];
-  if e.kind == AG_TAG_EXPR_INDEX {
-    if v[0].idx_cnt >= ECB_VS_IDX_CAP { v[0].overflow = true; return; }
-    off := ECB_vs_save_stack(v);
-    if v[0].overflow { return; }
-    k := v[0].idx_cnt;
-    v[0].idx_eids[k] = eid;
-    v[0].idx_off[k] = off;
-    v[0].idx_len[k] = v[0].stack_len;
-    v[0].idx_cnt = k + 1;
-  }
-  ECB_vscan_expr(nodes, e.a, v);
-  ECB_vscan_expr(nodes, e.b, v);
-  ECB_vscan_expr(nodes, e.c, v);
-  if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
-    ch := e.head;
-    while ch != 0 {
-      ECB_vscan_expr(nodes, ch, v);
-      ch = nodes[ch].next;
+  stk: [256]int;
+  sp := [1]int.[0];
+  ECB_vs_push(stk[..], sp[..], v, eid);
+  while sp[0] > 0 && !v[0].overflow {
+    sp[0] -= 1;
+    cur := stk[sp[0]];
+    e := nodes[cur];
+    if e.kind == AG_TAG_EXPR_INDEX {
+      if v[0].idx_cnt >= ECB_VS_IDX_CAP { v[0].overflow = true; return; }
+      off := ECB_vs_save_stack(v);
+      if v[0].overflow { return; }
+      k := v[0].idx_cnt;
+      v[0].idx_eids[k] = cur;
+      v[0].idx_off[k] = off;
+      v[0].idx_len[k] = v[0].stack_len;
+      v[0].idx_cnt = k + 1;
     }
-  } else if e.kind == AG_TAG_EXPR_STRUCT {
-    fi := e.head;
-    while fi != 0 {
-      ECB_vscan_expr(nodes, nodes[fi].a, v);
-      fi = nodes[fi].next;
+    if e.kind == AG_TAG_EXPR_CALL || e.kind == AG_TAG_EXPR_ARRAY {
+      ch := e.head;
+      while ch != 0 {
+        ECB_vs_push(stk[..], sp[..], v, ch);
+        ch = nodes[ch].next;
+      }
+    } else if e.kind == AG_TAG_EXPR_STRUCT {
+      fi := e.head;
+      while fi != 0 {
+        ECB_vs_push(stk[..], sp[..], v, nodes[fi].a);
+        fi = nodes[fi].next;
+      }
     }
+    ECB_vs_push(stk[..], sp[..], v, e.c);
+    ECB_vs_push(stk[..], sp[..], v, e.b);
+    ECB_vs_push(stk[..], sp[..], v, e.a);
   }
 }
 
@@ -829,41 +842,70 @@ ECB_vs_outer_slice :: (v: [] const ECB_VScan, csid: int) -> [] const int #effect
   return v[0].around_pool[0..<0];
 }
 
+ECB_AffItem :: struct {
+  id: int;
+  cs: int;
+  dp: int;
+}
+
 ECB_vs_affine :: (types: [] const AG_Type, nodes: [] const AG_Node, eid: int, v: [] const ECB_VScan, around: [] const int, depth: int) -> bool #effects(reads, traps) {
-  if eid <= 0 || nodes[eid].type != ETY_TID_INT || depth > 64 { return false; }
-  e := nodes[eid];
-  if e.kind == AG_TAG_EXPR_INT { return true; }
-  if e.kind == AG_TAG_EXPR_IDENT {
-    if e.constant != 0 {
-      ce := nodes[e.constant].a;
-      return ce > 0 && nodes[ce].kind == AG_TAG_EXPR_INT;
+  if depth < 0 { return false; } // mutant: equivalent (all callers pass depth >= 0; guards stack bound for negative inputs)
+  stk: [128]ECB_AffItem;
+  stk[0] = ECB_AffItem.{id = eid, cs = 0, dp = depth};
+  sp := 1;
+  while sp > 0 {
+    sp -= 1;
+    top := stk[sp];
+    cur := top.id;
+    cs := top.cs;
+    dp := top.dp;
+    if cur <= 0 || nodes[cur].type != ETY_TID_INT || dp > 64 { return false; }
+    e := nodes[cur];
+    if e.kind == AG_TAG_EXPR_INT { continue; }
+    ar := ifx cs > 0 then ECB_vs_outer_slice(v, cs) else around;
+    if e.kind == AG_TAG_EXPR_IDENT {
+      if e.constant != 0 {
+        ce := nodes[e.constant].a;
+        if ce <= 0 || nodes[ce].kind != AG_TAG_EXPR_INT { return false; }
+        continue;
+      }
+      lp := nodes[v[0].loop_sid];
+      if e.name == lp.name {
+        if lp.type != ETY_TID_INT || ECB_vs_decl_count(v, e.name) != 0 || ECB_vs_is_assigned(v, e.name) { return false; }
+        continue;
+      }
+      csid := ECB_vs_counter(nodes, v, e.name, ar);
+      if csid != 0 {
+        stk[sp] = ECB_AffItem.{id = nodes[csid].b, cs = csid, dp = dp + 1}; sp += 1;
+        stk[sp] = ECB_AffItem.{id = nodes[csid].a, cs = csid, dp = dp + 1}; sp += 1;
+        continue;
+      }
+      if !ECB_vs_invariant(nodes, v, e.name) { return false; }
+      continue;
     }
-    lp := nodes[v[0].loop_sid];
-    if e.name == lp.name {
-      return lp.type == ETY_TID_INT && ECB_vs_decl_count(v, e.name) == 0 && !ECB_vs_is_assigned(v, e.name);
+    if e.kind == AG_TAG_EXPR_BINARY {
+      if e.op == ECB_TOK_SLASH {
+        if nodes[e.b].kind != AG_TAG_EXPR_INT || cast,trunc(s64)nodes[e.b].value <= 0 { return false; }
+        stk[sp] = ECB_AffItem.{id = e.a, cs = cs, dp = dp + 1}; sp += 1;
+        continue;
+      }
+      if e.op != ECB_TOK_PLUS && e.op != ECB_TOK_MINUS && e.op != ECB_TOK_STAR { return false; }
+      stk[sp] = ECB_AffItem.{id = e.b, cs = cs, dp = dp + 1}; sp += 1;
+      stk[sp] = ECB_AffItem.{id = e.a, cs = cs, dp = dp + 1}; sp += 1;
+      continue;
     }
-    csid := ECB_vs_counter(nodes, v, e.name, around);
-    if csid != 0 {
-      outer := ECB_vs_outer_slice(v, csid);
-      return ECB_vs_affine(types, nodes, nodes[csid].a, v, outer, depth + 1) &&
-             ECB_vs_affine(types, nodes, nodes[csid].b, v, outer, depth + 1);
+    if e.kind == AG_TAG_EXPR_FIELD {
+      if e.field_index != -2 || nodes[e.a].kind != AG_TAG_EXPR_IDENT || nodes[e.a].constant != 0 ||
+         types[nodes[e.a].type].kind != AG_KIND_VIEW || !ECB_vs_invariant(nodes, v, nodes[e.a].name) { return false; }
+      continue;
     }
-    return ECB_vs_invariant(nodes, v, e.name);
+    return false;
   }
-  if e.kind == AG_TAG_EXPR_BINARY {
-    if e.op == ECB_TOK_SLASH {
-      return nodes[e.b].kind == AG_TAG_EXPR_INT && cast,trunc(s64)nodes[e.b].value > 0 &&
-             ECB_vs_affine(types, nodes, e.a, v, around, depth + 1);
-    }
-    return (e.op == ECB_TOK_PLUS || e.op == ECB_TOK_MINUS || e.op == ECB_TOK_STAR) &&
-           ECB_vs_affine(types, nodes, e.a, v, around, depth + 1) &&
-           ECB_vs_affine(types, nodes, e.b, v, around, depth + 1);
-  }
-  if e.kind == AG_TAG_EXPR_FIELD {
-    return e.field_index == -2 && nodes[e.a].kind == AG_TAG_EXPR_IDENT && nodes[e.a].constant == 0 &&
-           types[nodes[e.a].type].kind == AG_KIND_VIEW && ECB_vs_invariant(nodes, v, nodes[e.a].name);
-  }
-  return false;
+  return true;
+}
+
+ECB_vs_affine_top :: (types: [] const AG_Type, nodes: [] const AG_Node, eid: int, v: [] const ECB_VScan, around: [] const int) -> bool #effects(reads, traps) {
+  return ECB_vs_affine(types, nodes, eid, v, around, 0);
 }
 
 ECB_const_int_lit_node :: (nodes: [] const AG_Node, eid_in: int) -> int #effects(reads, traps) {
@@ -1770,4 +1812,66 @@ ECB_emit_commit_mark :: (em: ECB_Emitter, types: [] const AG_Type, nodes: [] con
   ECB_emit_commit_mark(em_cb, ts[..], ns[..], 2, "r"); #assert st[0].out_len == 0;
   cov[1] = -1; ECB_emit_commit_mark(em_cb, ts[..], ns[..], 1, "r"); #assert st[0].out_len == 0;
   cov[1] = 0; ECB_emit_commit_mark(em_cb, ts[..], ns[..], 1, "r"); #assert st[0].out_len > 0;
+
+  // Iterative ECB_vs_push & ECB_vscan_expr exact 256/257 stack boundaries
+  pstk: [2]int; psp := [1]int.[0]; pvs: [1]ECB_VScan;
+  ECB_vs_push(pstk[..], psp[..], pvs[..], -1);
+  ECB_vs_push(pstk[..], psp[..], pvs[..], 0);
+  #assert psp[0] == 0 && !pvs[0].overflow;
+  pvs[0].overflow = true; ECB_vs_push(pstk[..], psp[..], pvs[..], 1);
+  #assert psp[0] == 0;
+  pvs[0].overflow = false;
+  ECB_vs_push(pstk[..], psp[..], pvs[..], 7);
+  ECB_vs_push(pstk[..], psp[..], pvs[..], 9);
+  #assert psp[0] == 2 && pstk[0] == 7 && pstk[1] == 9 && !pvs[0].overflow;
+  ECB_vs_push(pstk[..], psp[..], pvs[..], 11);
+  #assert psp[0] == 2 && pvs[0].overflow;
+
+  wns: [260]AG_Node;
+  wns[1] = AG_Node.{kind = AG_TAG_EXPR_CALL, head = 2};
+  wns[2] = AG_Node.{kind = AG_TAG_EXPR_INDEX, next = 3};
+  for wi: 3..<258 {
+    wns[wi] = AG_Node.{kind = AG_TAG_EXPR_INT, next = ifx wi < 257 then wi + 1 else 0};
+  }
+  pvs[0] = ECB_VScan.{};
+  ECB_vscan_expr(wns[..], 1, pvs[..]);
+  #assert !pvs[0].overflow && pvs[0].idx_cnt == 1 && pvs[0].idx_eids[0] == 2;
+  wns[257].next = 258;
+  wns[258] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  pvs[0] = ECB_VScan.{};
+  ECB_vscan_expr(wns[..], 1, pvs[..]);
+  #assert pvs[0].overflow && pvs[0].idx_cnt == 0;
+
+  // Iterative ECB_vs_affine_top exact 64 vs 65 depth boundary + cs==1 propagation across /, +, a, b + invariant ident w/ sibling
+  dns: [84]AG_Node;
+  dns[1] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  for di: 0..<65 {
+    prev := ifx di == 0 then 1 else 2 + di - 1;
+    dns[2 + di] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_PLUS, a = prev, b = 1, type = 11};
+  }
+  ar_empty: [1]int;
+  #assert !ECB_vs_affine(ts[..], dns[..], 1, pvs[..], ar_empty[0..<0], -1);
+  #assert ECB_vs_affine_top(ts[..], dns[..], 65, pvs[..], ar_empty[0..<0]);
+  #assert !ECB_vs_affine_top(ts[..], dns[..], 66, pvs[..], ar_empty[0..<0]);
+
+  ns[91] = AG_Node.{kind = AG_TAG_STMT_RANGE, name = "c_out91", type = 11, a = 51, b = 52};
+  ECB_vs_inc_decl(vs[..], "c_out91");
+  ECB_vs_set_counter(vs[..], "c_out91", 91);
+  vs[0].around_pool[2] = 91; // outer_slice(vs, 1) == [91]
+  ns[92] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "c_out91", type = 11};
+  ns[93] = AG_Node.{kind = AG_TAG_EXPR_INT, type = 11, value = 1};
+  ns[94] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_SLASH, a = 92, b = 93, type = 11};
+  ns[95] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_PLUS, a = 94, b = 92, type = 11};
+  ns[96] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_PLUS, a = 92, b = 92, type = 11};
+  ns[1].a = 95; ns[1].b = 96;
+  #assert ECB_vs_affine_top(ts[..], ns[..], 54, vs[..], ar1[..]);
+  #assert !ECB_vs_affine_top(ts[..], ns[..], 92, vs[..], ar1[..]);
+  ns[97] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "inv_v", type = 11};
+  ns[98] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "dc", type = 11};
+  ns[99] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_PLUS, a = 97, b = 55, type = 11};
+  ns[101] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_PLUS, a = 98, b = 51, type = 11};
+  ns[102] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_PLUS, a = 97, b = 51, type = 11};
+  #assert !ECB_vs_affine_top(ts[..], ns[..], 99, vs[..], ar1[..]);
+  #assert !ECB_vs_affine_top(ts[..], ns[..], 101, vs[..], ar1[..]);
+  #assert ECB_vs_affine_top(ts[..], ns[..], 102, vs[..], ar1[..]);
 }

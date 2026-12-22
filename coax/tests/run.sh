@@ -157,8 +157,10 @@ unit_systemone() {
      python3 tests/systemone-owner.py --compiler "$PWD/$COAX" --out "$systemone_output/owner" && \
      python3 tests/systemone-owned-process.py --generated-dir "$systemone_output/owner" --out "$systemone_output/owner-process" && \
      python3 tests/systemone-outcomes.py --compiler "$PWD/$COAX" --out "$systemone_output/outcomes" && \
-     python3 tests/lab-consumer.py --coax "$PWD/$COAX" --out "$systemone_output/lab" --emit-only && \
-     python3 tests/lab-consumer-process.py --generated-dir "$systemone_output/lab" --out "$systemone_output/lab-process"; then
+     { [[ ! -f ../coax-libs/agent/engine/lab.coax ]] || { \
+       python3 tests/lab-consumer.py --coax "$PWD/$COAX" --out "$systemone_output/lab" --emit-only && \
+       python3 tests/lab-consumer-process.py --generated-dir "$systemone_output/lab" --out "$systemone_output/lab-process"; \
+     }; }; then
     return 0
   fi
   echo "System One gate failed; evidence: $systemone_output" >&2
@@ -305,8 +307,12 @@ unit_ctir_tv() {
     "$COAX" test lib/compiler/ctir/driver.coax --library &&
     COAX_TEST_COMPILER="$PWD/$COAX" python3 tests/ctir_tv.py
 }
-unit_wire_checks() { "$COAX" test tests/proto/runtime.coax; }
-unit_generated_checks() { python3 tests/nostr/proto_wire_parity.py && "$COAX" test tests/nostr/proto_event_validation.coax && "$COAX" test tests/nostr/proto_fi_validation.coax; }
+unit_wire_checks() { [[ ! -f ../proto/descriptors/nostr-event.pb ]] || "$COAX" test tests/proto/runtime.coax; }
+unit_generated_checks() {
+  python3 tests/nostr/proto_wire_parity.py &&
+    { [[ ! -f ../proto/descriptors/nostr-event.pb ]] || "$COAX" test tests/nostr/proto_event_validation.coax; } &&
+    { [[ ! -f ../proto/descriptors/block-identity.pb ]] || "$COAX" test tests/nostr/proto_fi_validation.coax; }
+}
 unit_wire_core() { "$COAX" test lib/proto/wire.coax && "$COAX" mutate lib/proto/wire.coax; }
 unit_importer_checks() { "$COAX" test lib/proto/importer.coax; }
 unit_fingerprint_checks() {

@@ -147,30 +147,24 @@ class RunBudgetTests(unittest.TestCase):
             self.assertIn('aggregate storage limit exceeded', r.stderr)
 
     def test_allocator_ownership_and_partial_failure_under_sanitizers(self):
-        # The same implementation as the driver, linked to the checked-in
-        # stage-zero seeds. ASan/UBSan detect invalid lifetime accounting.
         directory = Path(self.tmp.name)
-        objects = []
-        for name in ('budget', 'check-domains', 'mutation-schedule', 'profiles', 'lexer', 'parser', 'checker', 'sources', 'errors-pass', 'verify-pass', 'jobs-pass', 'trap-elide', 'cli-args-pass', 'diagnostics-pass', 'emit-c-pass', 'eval-pass', 'manifest-pass'):
-            obj = directory / (name + '.o')
-            subprocess.run(['cc', '-std=c11', '-O1', '-g', '-fsanitize=address,undefined',
-                            '-c', str(ROOT / 'bootstrap' / (name + '.c')), '-o', str(obj)],
-                           check=True, capture_output=True, timeout=120)
-            objects.append(str(obj))
-        shim_obj = directory / 'host_shim.o'
-        subprocess.run(['cc', '-std=c11', '-O1', '-g', '-fsanitize=address,undefined',
-                        '-c', str(ROOT / 'src/host_shim.c'), '-o', str(shim_obj)],
-                       check=True, capture_output=True, timeout=120)
-        objects.append(str(shim_obj))
         exe = directory / 'storage-test'
-        built = subprocess.run(['c++', '-std=c++20', '-O1', '-g', '-fsanitize=address,undefined',
-                        '-DCOAX_BOOTSTRAP_IMPORTER', '-I', str(ROOT / 'bootstrap'),
-                        '-I', str(ROOT / 'bin'), str(ROOT / 'tests/ct_storage.cpp'),
-                        *objects, '-o', str(exe)], capture_output=True, text=True, timeout=900)   # the whole compiler under ASan/UBSan: minutes on a busy build host
+        cc = __import__('os').environ.get('CC', 'cc')
+        built = subprocess.run([cc, '-std=c11', '-O1', '-g', '-fsanitize=address,undefined',
+                        '-I', str(ROOT / 'bootstrap'), '-I', str(ROOT / 'tests'),
+                        str(ROOT / 'tests/ct_storage.c'), str(ROOT / 'bootstrap/eval-pass.c'), str(ROOT / 'bootstrap/budget.c'),
+                        '-lm', '-o', str(exe)], capture_output=True, text=True, timeout=180)
         self.assertEqual(built.returncode, 0, built.stderr)
         result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60,
                                 env={**__import__('os').environ, 'ASAN_OPTIONS':'detect_leaks=0'})
         self.assertEqual(result.returncode, 0, result.stderr)
+        for succeeds in (True, False):
+            r = self.invoke(
+                '#authority; answer :: ()->int #effects(all) {return 4;} '
+                '#test "large" {words:[1572865]u8; words[1572864]=7; '
+                f'#assert words[1572864]==7 && answer()=={4 if succeeds else 5};}} main :: () {{}}',
+                'check')
+            self.assertEqual(r.returncode == 0, succeeds, r.stderr)
 
     def test_timings_record_work_and_peaks(self):
         report = Path(self.tmp.name) / 'timings.json'

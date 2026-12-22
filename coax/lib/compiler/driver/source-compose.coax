@@ -1,0 +1,1543 @@
+// Pure #authority source-unit composition, directive blanking, product-vs-check
+// reachability, logical-module owner/alias resolution, protobuf source append,
+// coax.unit-tokens.v1 binary encoding, and coax.library-check.v2 key formatting (R25, #34).
+// Loads ONLY ../ast-graph.coax so coax test and coax mutate complete in ~2 seconds.
+#load "../ast-graph.coax";
+#authority;
+
+DSC_STAGE_SCAN    :: 1;
+DSC_STAGE_EXPORTS :: 2;
+DSC_STAGE_SCRIPT  :: 3;
+
+DSC_PROTO_GEN_BUDGET   :: 16777216;
+DSC_UNIT_TOKENS_HEADER :: "coax.unit-tokens.v1\n";
+DSC_LIB_CHECK_HEADER   :: "coax.library-check.v2\n";
+
+DSC_Buf :: struct {
+  buf: [] u8;
+  at: int;
+  overflow: bool;
+}
+
+DSC_DiagText :: struct {
+  code: string;
+  message: string;
+  fix: string;
+}
+
+DSC_Span :: struct {
+  from: int;
+  to: int;
+}
+
+DSC_ComposeResult :: struct {
+  ok: bool;
+  overflow: bool;
+  written: int;
+  final_line: int;
+}
+
+DSC_OwnerUnit :: struct {
+  path: string;
+  claimed_module: string;
+  claims: bool;
+  begin: int;
+  first_line: int = 1;
+  has_exports: bool;
+  first_export_loc: AG_Loc;
+}
+
+DSC_LoaderEdge :: struct {
+  loaded_unit: int;
+  from_unit: int;
+  directive_offset: int;
+}
+
+DSC_AliasEntry :: struct {
+  from_unit: int;
+  target_unit: int;
+  offset: int;
+  name: string;
+}
+
+DSC_OwnerResult :: struct {
+  ok: bool;
+  bad_input: bool;
+  overflow: bool;
+  diag_count: int;
+  bytes_used: int;
+}
+
+DSC_ProtoAppendResult :: struct {
+  ok: bool;
+  bad_input: bool;
+  overflow: bool;
+  err_index: int = -1;
+  written: int;
+}
+
+DSC_HashTok :: struct {
+  kind: u8;
+  float_width: u8;
+  text: string;
+  int_val: u64;
+  float_bits: u64;
+  str_val: string;
+}
+
+DSC_LibKeyOpts :: struct {
+  compiler: string;
+  native_key: string;
+  run_steps: u64;
+  check_slots: u64;
+  traversal_limit: u64;
+  profile_identity: int = -1;
+  run: bool;
+  development: bool = true;
+  wrapping: bool;
+  metal: bool;
+  cuda: bool;
+  metal_compute: bool;
+  quantity_device: bool;
+}
+
+DSC_b_byte :: (b: [] DSC_Buf, c: u8) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if b[0].at >= b[0].buf.count { b[0].overflow = true; return; }
+  b[0].buf[b[0].at] = c;
+  b[0].at += 1;
+}
+
+DSC_b_str :: (b: [] DSC_Buf, s: string) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if s.count > b[0].buf.count - b[0].at { b[0].overflow = true; return; }
+  for i: 0..<s.count {
+    b[0].buf[b[0].at + i] = s[i];
+  }
+  b[0].at += s.count;
+}
+
+DSC_b_bool01 :: (b: [] DSC_Buf, v: bool) #effects(reads, writes, traps) {
+  DSC_b_byte(b, ifx v then cast(u8)49 else cast(u8)48);
+}
+
+DSC_b_u64 :: (b: [] DSC_Buf, v: u64) #effects(reads, writes, traps) {
+  digits: [20]u8;
+  at := 20;
+  cur := v;
+  while true {
+    at -= 1;
+    digits[at] = cast,trunc(u8)(cur % 10) + 48;
+    cur = cur / 10;
+    if cur == 0 { break; }
+  }
+  DSC_b_str(b, cast(string)digits[at..<20]);
+}
+
+DSC_b_s64 :: (b: [] DSC_Buf, v: s64) #effects(reads, writes, traps) {
+  if v < 0 {
+    DSC_b_byte(b, 45);
+    DSC_b_u64(b, sub_wrap(cast(u64)0, cast,trunc(u64)v));
+  } else {
+    DSC_b_u64(b, cast(u64)v);
+  }
+}
+
+DSC_put_u32_le :: (b: [] DSC_Buf, v: u32) #effects(reads, writes, traps) {
+  DSC_b_byte(b, cast,trunc(u8)v);
+  DSC_b_byte(b, cast,trunc(u8)(v >> 8));
+  DSC_b_byte(b, cast,trunc(u8)(v >> 16));
+  DSC_b_byte(b, cast,trunc(u8)(v >> 24));
+}
+
+DSC_put_u64_le :: (b: [] DSC_Buf, v: u64) #effects(reads, writes, traps) {
+  DSC_put_u32_le(b, cast,trunc(u32)v);
+  DSC_put_u32_le(b, cast,trunc(u32)(v >> 32));
+}
+
+DSC_scan_error_diag :: (stage: int, err_code: int) -> DSC_DiagText #export_c #pure {
+  if stage == DSC_STAGE_SCAN {
+    if err_code == 1 {
+      return DSC_DiagText.{
+        code = "E0600",
+        message = "#load requires a top-level nonempty NUL-free string path followed by ';'",
+      };
+    }
+    if err_code == 2 {
+      return DSC_DiagText.{
+        code = "E0603",
+        message = "too many source loads in one unit",
+      };
+    }
+    if err_code == 3 {
+      return DSC_DiagText.{
+        code = "E0605",
+        message = "#module requires one top-level lowercase dotted ID string followed by ';'",
+        fix = "write #module \"engine.hud\"; once, at file scope",
+      };
+    }
+    if err_code == 4 {
+      return DSC_DiagText.{
+        code = "E0600",
+        message = "#load \"FILE.coax\" as NAME requires an identifier alias followed by ';'",
+        fix = "#load \"hud.coax\" as hud;",
+      };
+    }
+    if err_code == 5 {
+      return DSC_DiagText.{
+        code = "E0608",
+        message = "module parameters are not supported",
+        fix = "load the module as written: #load \"hud.coax\" as hud;",
+      };
+    }
+    if err_code == 6 {
+      return DSC_DiagText.{
+        code = "E0609",
+        message = "an aliased #load names a .coax file path; package search is not supported",
+        fix = "write the relative path: #load \"lib/hud.coax\" as hud;",
+      };
+    }
+    return DSC_DiagText.{};
+  }
+  if stage == DSC_STAGE_EXPORTS {
+    if err_code == 1 {
+      return DSC_DiagText.{
+        code = "E0613",
+        message = "#export requires file-scope identifiers separated by ',' and followed by ';'",
+        fix = "#export hud_slot, HudRect;",
+      };
+    }
+    if err_code == 2 {
+      return DSC_DiagText.{
+        code = "E0613",
+        message = "too many exported names in one unit",
+        fix = "#export hud_slot, HudRect;",
+      };
+    }
+    if err_code == 3 {
+      return DSC_DiagText.{
+        code = "E0614",
+        message = "an export list names this module's own declarations; reexports are not supported",
+        fix = "export the declaration from the module that declares it",
+      };
+    }
+    return DSC_DiagText.{};
+  }
+  if stage == DSC_STAGE_SCRIPT {
+    if err_code == 1 {
+      return DSC_DiagText.{
+        code = "E0980",
+        message = "#script requires a name string followed by ';', and #script_api only ';'",
+        fix = "#script \"patrol-in-pairs\";",
+      };
+    }
+    if err_code == 2 {
+      return DSC_DiagText.{
+        code = "E0980",
+        message = "a realm-script directive stands at file scope",
+        fix = "write #script \"name\"; once, outside every block",
+      };
+    }
+    if err_code == 3 {
+      return DSC_DiagText.{
+        code = "E0980",
+        message = "a unit has one realm-script directive",
+        fix = "keep one #script \"name\"; or one #script_api; a unit",
+      };
+    }
+    if err_code == 4 {
+      return DSC_DiagText.{
+        code = "E0980",
+        message = "a realm script's name is 1 to 48 lowercase letters, digits and hyphens, and starts with a letter",
+        fix = "#script \"patrol-in-pairs\";",
+      };
+    }
+    return DSC_DiagText.{};
+  }
+  return DSC_DiagText.{};
+}
+
+DSC_blank_spans :: (raw: string, spans: [] const DSC_Span, masked_out: [] u8) -> int #export_c #effects(reads, writes, traps) {
+  if masked_out.count < raw.count { return -1; }
+  for s: 0..<spans.count {
+    if spans[s].from < 0 || spans[s].to > raw.count || spans[s].from > spans[s].to {
+      return -1;
+    }
+  }
+  for i: 0..<raw.count {
+    masked_out[i] = raw[i];
+  }
+  for s: 0..<spans.count {
+    for b: spans[s].from..<spans[s].to {
+      c := masked_out[b];
+      if c != 10 && c != 13 {
+        masked_out[b] = 32;
+      }
+    }
+  }
+  return raw.count;
+}
+
+DSC_filter_syntax_tokens :: (
+  tok_kinds: [] const u32,
+  tok_offsets: [] const int,
+  spans: [] const DSC_Span,
+  kept_indices_out: [] int
+) -> int #export_c #effects(reads, writes, traps) {
+  if tok_kinds.count != tok_offsets.count { return -1; }
+  kept := 0;
+  for i: 0..<tok_kinds.count {
+    suppressed := false;
+    if tok_kinds[i] != 0 {
+      off := tok_offsets[i];
+      for s: 0..<spans.count {
+        if off >= spans[s].from && off < spans[s].to {
+          suppressed = true;
+          break;
+        }
+      }
+    }
+    if !suppressed {
+      if kept >= kept_indices_out.count { return -1; }
+      kept_indices_out[kept] = i;
+      kept += 1;
+    }
+  }
+  return kept;
+}
+
+DSC_product_units :: (
+  unit_count: int,
+  load_from: [] const int,
+  load_to: [] const int,
+  load_is_check: [] const bool,
+  work_buf: [] int,
+  check_unit_out: [] bool
+) -> bool #export_c #effects(reads, writes, traps) {
+  if unit_count < 0 || load_from.count != load_to.count || load_from.count != load_is_check.count || check_unit_out.count < unit_count {
+    return false;
+  }
+  for e: 0..<load_from.count {
+    if load_from[e] < 0 || load_from[e] >= unit_count || load_to[e] < 0 || load_to[e] >= unit_count {
+      return false;
+    }
+  }
+  if unit_count == 0 { return true; }
+  if work_buf.count < unit_count { return false; }
+  check_unit_out[0] = false;
+  for u: 1..<unit_count {
+    check_unit_out[u] = true;
+  }
+  work_buf[0] = 0;
+  head := 0;
+  tail := 1;
+  while head < tail {
+    cur := work_buf[head];
+    head += 1;
+    for e: 0..<load_from.count {
+      if load_from[e] == cur && !load_is_check[e] {
+        nxt := load_to[e];
+        if check_unit_out[nxt] {
+          check_unit_out[nxt] = false;
+          work_buf[tail] = nxt;
+          tail += 1;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+DSC_compose_texts :: (
+  masked_units: [] const string,
+  composition: bool,
+  out_bytes: [] u8,
+  unit_begins_out: [] int,
+  unit_ends_out: [] int,
+  unit_first_lines_out: [] int
+) -> DSC_ComposeResult #export_c #effects(reads, writes, traps) {
+  n := masked_units.count;
+  if unit_begins_out.count < n || unit_ends_out.count < n || unit_first_lines_out.count < n {
+    return DSC_ComposeResult.{overflow = true};
+  }
+  written := 0;
+  line := 1;
+  for u: 0..<n {
+    unit_begins_out[u] = written;
+    unit_first_lines_out[u] = line;
+    m := masked_units[u];
+    if m.count > out_bytes.count - written {
+      return DSC_ComposeResult.{overflow = true};
+    }
+    for i: 0..<m.count {
+      c := m[i];
+      out_bytes[written + i] = c;
+      if c == 10 { line += 1; }
+    }
+    written += m.count;
+    if composition && (written == 0 || out_bytes[written - 1] != 10) {
+      if written >= out_bytes.count {
+        return DSC_ComposeResult.{overflow = true};
+      }
+      out_bytes[written] = 10;
+      written += 1;
+      line += 1;
+    }
+    unit_ends_out[u] = written;
+  }
+  return DSC_ComposeResult.{ok = true, written = written, final_line = line};
+}
+
+DSC_offset_to_loc :: (composed_text: string, offset: int) -> AG_Loc #export_c #effects(reads, traps) {
+  lim := ifx offset < 0 then 0 else ifx offset > composed_text.count then composed_text.count else offset; // mutant: equivalent (boundary ties at 0 and count yield identical lim)
+  line := 1;
+  col := 1;
+  for i: 0..<lim {
+    if composed_text[i] == 10 {
+      line += 1;
+      col = 1;
+    } else {
+      col += 1;
+    }
+  }
+  return AG_Loc.{line = line, column = col, offset = lim};
+}
+
+DSC_owner_join :: (current: int, reaching: int) -> int #export_c #pure {
+  if current == -2 || reaching < 0 || current == reaching { return current; }
+  if current == -1 { return reaching; }
+  return -2;
+}
+
+DSC_fmt_parts :: (b: [] DSC_Buf, parts: [] const string) -> string #effects(reads, writes, traps) {
+  start := b[0].at;
+  for i: 0..<parts.count {
+    DSC_b_str(b, parts[i]);
+  }
+  if b[0].overflow { return ""; }
+  return cast(string)b[0].buf[start..<b[0].at];
+}
+
+DSC_push_diag :: (
+  b: [] DSC_Buf,
+  diags_out: [] AG_Diag,
+  diag_count: [] int,
+  loc: AG_Loc,
+  code: string,
+  msg_parts: [] const string,
+  fix_str: string
+) #effects(reads, writes, traps) {
+  msg := DSC_fmt_parts(b, msg_parts);
+  fix_arr := [1]string.[fix_str];
+  fix := DSC_fmt_parts(b, fix_arr[..]);
+  if b[0].overflow { return; }
+  if diag_count[0] >= diags_out.count {
+    b[0].overflow = true;
+    return;
+  }
+  diags_out[diag_count[0]] = AG_Diag.{loc = loc, code = code, message = msg, fix = fix};
+  diag_count[0] += 1;
+}
+
+DSC_unit_module :: (units: [] const DSC_OwnerUnit, owners: [] const int, u: int) -> string #effects(reads, traps) {
+  ow := owners[u];
+  if ow < 0 { return ""; }
+  return units[ow].claimed_module;
+}
+
+DSC_resolve_owners_and_aliases :: (
+  composed_text: string,
+  units: [] const DSC_OwnerUnit,
+  finished_order: [] const int,
+  loaders: [] const DSC_LoaderEdge,
+  aliases: [] const DSC_AliasEntry,
+  owners_out: [] int,
+  diags_out: [] AG_Diag,
+  text_buf: [] u8
+) -> DSC_OwnerResult #export_c #effects(reads, writes, traps) {
+  n := units.count;
+  if owners_out.count < n {
+    return DSC_OwnerResult.{overflow = true};
+  }
+  for i: 0..<finished_order.count {
+    if finished_order[i] < 0 || finished_order[i] >= n {
+      return DSC_OwnerResult.{bad_input = true};
+    }
+  }
+  for e: 0..<loaders.count {
+    if loaders[e].loaded_unit < 0 || loaders[e].loaded_unit >= n || loaders[e].from_unit < 0 || loaders[e].from_unit >= n {
+      return DSC_OwnerResult.{bad_input = true};
+    }
+  }
+  for a: 0..<aliases.count {
+    if aliases[a].from_unit < 0 || aliases[a].from_unit >= n || aliases[a].target_unit < 0 || aliases[a].target_unit >= n {
+      return DSC_OwnerResult.{bad_input = true};
+    }
+  }
+  for i: 0..<n {
+    owners_out[i] = -1;
+  }
+  b := [1]DSC_Buf.[DSC_Buf.{buf = text_buf}];
+  dc := [1]int.[0];
+  owned := true;
+  for step: 0..<finished_order.count {
+    u := finished_order[finished_order.count - 1 - step];
+    if units[u].claims {
+      owners_out[u] = u;
+    } else {
+      joined := -1;
+      for e: 0..<loaders.count {
+        if loaders[e].loaded_unit == u {
+          from_u := loaders[e].from_unit;
+          before := joined;
+          reach := owners_out[from_u];
+          joined = DSC_owner_join(joined, reach);
+          if joined == -2 {
+            at := DSC_offset_to_loc(composed_text, units[from_u].begin + loaders[e].directive_offset);
+            parts := [7]string.[
+              "source unit '",
+              units[u].path,
+              "' has no #module of its own and is loaded under two logical modules, '",
+              units[before].claimed_module,
+              "' and '",
+              units[reach].claimed_module,
+              "'",
+            ];
+            DSC_push_diag(
+              b[..],
+              diags_out,
+              dc[..],
+              at,
+              "E0607",
+              parts[..],
+              "give the shared unit its own #module, or load it under one module only"
+            );
+            owned = false;
+            joined = -1;
+            break;
+          }
+        }
+      }
+      owners_out[u] = joined;
+    }
+  }
+  if !owned {
+    return DSC_OwnerResult.{overflow = b[0].overflow, diag_count = dc[0], bytes_used = b[0].at};
+  }
+  homed := true;
+  for u: 0..<n {
+    mod_u := DSC_unit_module(units, owners_out[0..<n], u);
+    if units[u].has_exports && mod_u.count == 0 {
+      eloc := units[u].first_export_loc;
+      at := AG_Loc.{
+        line = units[u].first_line + eloc.line - 1,
+        column = eloc.column,
+        offset = units[u].begin + eloc.offset,
+      };
+      parts := [3]string.["#export in '", units[u].path, "', which belongs to no logical module"];
+      DSC_push_diag(
+        b[..],
+        diags_out,
+        dc[..],
+        at,
+        "E0615",
+        parts[..],
+        "claim one with #module \"some.id\"; or load this file from a unit that does"
+      );
+      homed = false;
+    }
+  }
+  if !homed {
+    return DSC_OwnerResult.{overflow = b[0].overflow, diag_count = dc[0], bytes_used = b[0].at};
+  }
+  aliased := true;
+  for i: 0..<aliases.count {
+    a := aliases[i];
+    target := units[a.target_unit];
+    at := DSC_offset_to_loc(composed_text, units[a.from_unit].begin + a.offset);
+    if !target.claims {
+      parts := [5]string.["alias '", a.name, "' names '", target.path, "', which has no #module of its own"];
+      DSC_push_diag(
+        b[..],
+        diags_out,
+        dc[..],
+        at,
+        "E0610",
+        parts[..],
+        "add #module \"some.id\"; to that file, or load it without an alias"
+      );
+      aliased = false;
+    } else {
+      cur_mod := DSC_unit_module(units, owners_out[0..<n], a.from_unit);
+      target_mod := DSC_unit_module(units, owners_out[0..<n], a.target_unit);
+      for prev: 0..<i {
+        pa := aliases[prev];
+        if units[pa.target_unit].claims && pa.name == a.name && DSC_unit_module(units, owners_out[0..<n], pa.from_unit) == cur_mod {
+          prev_target_mod := DSC_unit_module(units, owners_out[0..<n], pa.target_unit);
+          if prev_target_mod != target_mod {
+            parts := [5]string.["alias '", a.name, "' already names module '", prev_target_mod, "' here"];
+            DSC_push_diag(b[..], diags_out, dc[..], at, "E0611", parts[..], "pick another alias");
+            aliased = false;
+          }
+          break;
+        }
+      }
+    }
+  }
+  return DSC_OwnerResult.{ok = aliased, overflow = b[0].overflow, diag_count = dc[0], bytes_used = b[0].at};
+}
+
+DSC_append_proto_text :: (
+  orig_text: string,
+  req_starts: [] const int,
+  req_ends: [] const int,
+  gen_chunks: [] const string,
+  out_bytes: [] u8,
+  gen_starts_out: [] int,
+  gen_ends_out: [] int
+) -> DSC_ProtoAppendResult #export_c #effects(reads, writes, traps) {
+  m := gen_chunks.count;
+  if req_starts.count != m || req_ends.count != m {
+    return DSC_ProtoAppendResult.{bad_input = true};
+  }
+  for i: 0..<m {
+    if req_starts[i] < 0 || req_ends[i] > orig_text.count || req_starts[i] > req_ends[i] {
+      return DSC_ProtoAppendResult.{bad_input = true};
+    }
+  }
+  gen_len := 0;
+  for i: 0..<m {
+    c_len := gen_chunks[i].count;
+    if c_len >= DSC_PROTO_GEN_BUDGET - gen_len {
+      return DSC_ProtoAppendResult.{err_index = i};
+    }
+    gen_len += 1 + c_len;
+  }
+  if gen_starts_out.count < m || gen_ends_out.count < m || out_bytes.count < orig_text.count + gen_len {
+    return DSC_ProtoAppendResult.{overflow = true};
+  }
+  for i: 0..<orig_text.count {
+    out_bytes[i] = orig_text[i];
+  }
+  for i: 0..<m {
+    for b: req_starts[i]..<req_ends[i] {
+      if out_bytes[b] != 10 {
+        out_bytes[b] = 32;
+      }
+    }
+  }
+  at := orig_text.count;
+  for i: 0..<m {
+    out_bytes[at] = 10;
+    at += 1;
+    start := at;
+    chunk := gen_chunks[i];
+    for j: 0..<chunk.count {
+      out_bytes[at + j] = chunk[j];
+    }
+    at += chunk.count;
+    gen_starts_out[i] = start;
+    gen_ends_out[i] = at;
+  }
+  return DSC_ProtoAppendResult.{ok = true, written = at};
+}
+
+DSC_count_newlines :: (text: string, limit: int) -> int #export_c #effects(reads, traps) {
+  lim := ifx limit < 0 then 0 else ifx limit > text.count then text.count else limit; // mutant: equivalent (boundary ties at 0 and count yield identical lim)
+  n := 0;
+  for i: 0..<lim {
+    if text[i] == 10 { n += 1; }
+  }
+  return n;
+}
+
+DSC_put_hash_str :: (b: [] DSC_Buf, s: string) #effects(reads, writes, traps) {
+  DSC_put_u32_le(b, cast,trunc(u32)s.count);
+  DSC_b_str(b, s);
+}
+
+DSC_put_reuse_tok :: (b: [] DSC_Buf, tok: DSC_HashTok) #effects(reads, writes, traps) {
+  DSC_b_byte(b, tok.kind);
+  DSC_put_hash_str(b, tok.text);
+  if tok.kind == 3 || tok.kind == 4 || tok.kind == 5 {
+    DSC_put_u64_le(b, tok.int_val);
+    DSC_put_u64_le(b, tok.float_bits);
+    DSC_b_byte(b, tok.float_width);
+    DSC_put_hash_str(b, tok.str_val);
+  }
+}
+
+DSC_encode_reuse_token :: (tok: DSC_HashTok, out_bytes: [] u8, at: int) -> int #export_c #effects(reads, writes, traps) {
+  if at < 0 { return -1; }
+  b := [1]DSC_Buf.[DSC_Buf.{buf = out_bytes, at = at}];
+  DSC_put_reuse_tok(b[..], tok);
+  if b[0].overflow { return -1; }
+  return b[0].at;
+}
+
+DSC_encode_unit_tokens_v1 :: (toks: [] const DSC_HashTok, out_bytes: [] u8) -> int #export_c #effects(reads, writes, traps) {
+  b := [1]DSC_Buf.[DSC_Buf.{buf = out_bytes}];
+  DSC_b_str(b[..], DSC_UNIT_TOKENS_HEADER);
+  for i: 0..<toks.count {
+    if toks[i].kind != 0 {
+      DSC_put_reuse_tok(b[..], toks[i]);
+    }
+  }
+  if b[0].overflow { return -1; }
+  return b[0].at;
+}
+
+DSC_library_closure :: (
+  unit_count: int,
+  load_from: [] const int,
+  load_to: [] const int,
+  at: int,
+  closure_out: [] int
+) -> int #export_c #effects(reads, writes, traps) {
+  if at < 0 || at >= unit_count || load_from.count != load_to.count || closure_out.count < 1 {
+    return -1;
+  }
+  for e: 0..<load_from.count {
+    if load_from[e] < 0 || load_from[e] >= unit_count || load_to[e] < 0 || load_to[e] >= unit_count {
+      return -1;
+    }
+  }
+  closure_out[0] = at;
+  count := 1;
+  head := 0;
+  while head < count {
+    cur := closure_out[head];
+    head += 1;
+    for e: 0..<load_from.count {
+      if load_from[e] == cur {
+        nxt := load_to[e];
+        seen := false;
+        for k: 0..<count {
+          if closure_out[k] == nxt { seen = true; break; }
+        }
+        if !seen {
+          if count >= closure_out.count { return -1; }
+          closure_out[count] = nxt;
+          count += 1;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+DSC_library_postorder :: (
+  unit_count: int,
+  load_from: [] const int,
+  load_to: [] const int,
+  work_buf: [] int,
+  order_out: [] int
+) -> int #export_c #effects(reads, writes, traps) {
+  if unit_count <= 0 || load_from.count != load_to.count || order_out.count < unit_count || work_buf.count < 2 * unit_count {
+    return -1;
+  }
+  for e: 0..<load_from.count {
+    if load_from[e] < 0 || load_from[e] >= unit_count || load_to[e] < 0 || load_to[e] >= unit_count {
+      return -1;
+    }
+  }
+  work_buf[0] = 1;
+  for u: 1..<unit_count {
+    work_buf[u] = 0;
+  }
+  work_buf[unit_count] = 0;
+  depth := 1;
+  out_count := 0;
+  while depth > 0 {
+    u := work_buf[unit_count + depth - 1];
+    pushed := false;
+    for e: 0..<load_from.count {
+      if load_from[e] == u {
+        nxt := load_to[e];
+        if work_buf[nxt] != 1 {
+          work_buf[nxt] = 1;
+          work_buf[unit_count + depth] = nxt;
+          depth += 1;
+          pushed = true;
+          break;
+        }
+      }
+    }
+    if !pushed {
+      depth -= 1;
+      order_out[out_count] = u;
+      out_count += 1;
+    }
+  }
+  return out_count;
+}
+
+DSC_path_is_abs :: (p: string) -> bool #effects(reads, traps) {
+  return p.count > 0 && p[0] == 47;
+}
+
+DSC_base_dir :: (canonical: string) -> string #export_c #effects(reads, traps) {
+  for step: 0..<canonical.count {
+    i := canonical.count - 1 - step;
+    if canonical[i] == 47 {
+      return ifx i == 0 then "/" else canonical[0..<i];
+    }
+  }
+  return "";
+}
+
+DSC_split_rel_segs :: (p: string, out: [] string) -> int #effects(reads, writes, traps) {
+  n := 0;
+  i := 0;
+  while i < p.count {
+    if p[i] == 47 {
+      i += 1;
+    } else {
+      j := i + 1;
+      while j < p.count && p[j] != 47 { j += 1; }
+      seg := p[i..<j];
+      if seg != "." {
+        if n >= out.count { return -1; }
+        out[n] = seg;
+        n += 1;
+      }
+      i = j;
+    }
+  }
+  return n;
+}
+
+DSC_write_lex_rel :: (
+  canonical: string,
+  base_abs: bool,
+  b_segs: [] const string,
+  c_segs_scratch: [] string,
+  w: [] DSC_Buf
+) -> bool #effects(reads, writes, traps) {
+  if DSC_path_is_abs(canonical) != base_abs {
+    return true;
+  }
+  cn := DSC_split_rel_segs(canonical, c_segs_scratch);
+  if cn < 0 { return false; }
+  bn := b_segs.count;
+  k := 0;
+  while k < cn && k < bn && c_segs_scratch[k] == b_segs[k] {
+    k += 1;
+  }
+  up := 0;
+  for i: k..<bn {
+    if b_segs[i] == ".." { up -= 1; }
+    else { up += 1; }
+  }
+  if up < 0 { return true; }
+  if up == 0 && k == cn {
+    DSC_b_byte(w, 46);
+  } else {
+    has_any := false;
+    for _: 0..<up {
+      if has_any { DSC_b_byte(w, 47); }
+      DSC_b_str(w, "..");
+      has_any = true;
+    }
+    for i: k..<cn {
+      if has_any { DSC_b_byte(w, 47); }
+      DSC_b_str(w, c_segs_scratch[i]);
+      has_any = true;
+    }
+  }
+  return !w[0].overflow;
+}
+
+DSC_lexically_relative :: (
+  canonical: string,
+  base_dir: string,
+  c_segs_scratch: [] string,
+  b_segs_scratch: [] string,
+  out_bytes: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  bn := DSC_split_rel_segs(base_dir, b_segs_scratch);
+  if bn < 0 { return -1; }
+  w := [1]DSC_Buf.[DSC_Buf.{buf = out_bytes}];
+  if !DSC_write_lex_rel(canonical, DSC_path_is_abs(base_dir), b_segs_scratch[0..<bn], c_segs_scratch, w[..]) {
+    return -1;
+  }
+  return w[0].at;
+}
+
+DSC_format_library_key_input :: (
+  unit_canonicals: [] const string,
+  unit_sums: [] const string,
+  at: int,
+  closure: [] const int,
+  opts: DSC_LibKeyOpts,
+  c_segs_scratch: [] string,
+  b_segs_scratch: [] string,
+  out_bytes: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  n := unit_canonicals.count;
+  if unit_sums.count != n || at < 0 || at >= n || closure.count == 0 {
+    return -1;
+  }
+  for i: 0..<closure.count {
+    if closure[i] < 0 || closure[i] >= n {
+      return -1;
+    }
+  }
+  if opts.compiler.count == 0 {
+    return 0;
+  }
+  for i: 0..<closure.count {
+    if unit_sums[closure[i]].count == 0 {
+      return 0;
+    }
+  }
+  base := DSC_base_dir(unit_canonicals[at]);
+  bn := DSC_split_rel_segs(base, b_segs_scratch);
+  if bn < 0 { return -1; }
+  base_abs := DSC_path_is_abs(base);
+  w := [1]DSC_Buf.[DSC_Buf.{buf = out_bytes}];
+  DSC_b_str(w[..], DSC_LIB_CHECK_HEADER);
+  DSC_b_str(w[..], opts.compiler);
+  DSC_b_str(w[..], ifx opts.run then "\nrun\n" else "\ncheck\n");
+  DSC_b_str(w[..], "run_steps=");
+  DSC_b_u64(w[..], opts.run_steps);
+  DSC_b_str(w[..], " development=");
+  DSC_b_bool01(w[..], opts.development);
+  DSC_b_str(w[..], " wrapping=");
+  DSC_b_bool01(w[..], opts.wrapping);
+  DSC_b_str(w[..], " profile=");
+  DSC_b_s64(w[..], opts.profile_identity);
+  DSC_b_str(w[..], " metal=");
+  DSC_b_bool01(w[..], opts.metal);
+  DSC_b_str(w[..], " cuda=");
+  DSC_b_bool01(w[..], opts.cuda);
+  DSC_b_str(w[..], " metal_compute=");
+  DSC_b_bool01(w[..], opts.metal_compute);
+  DSC_b_str(w[..], " quantity_device=");
+  DSC_b_bool01(w[..], opts.quantity_device);
+  DSC_b_str(w[..], opts.native_key);
+  if opts.check_slots != 0 {
+    DSC_b_str(w[..], " check_slots=");
+    DSC_b_u64(w[..], opts.check_slots);
+  }
+  if opts.traversal_limit != 0 {
+    DSC_b_str(w[..], " traversal=");
+    DSC_b_u64(w[..], opts.traversal_limit);
+  }
+  DSC_b_byte(w[..], 10);
+  for i: 0..<closure.count {
+    u := closure[i];
+    if !DSC_write_lex_rel(unit_canonicals[u], base_abs, b_segs_scratch[0..<bn], c_segs_scratch, w[..]) {
+      return -1;
+    }
+    DSC_b_byte(w[..], 9);
+    DSC_b_str(w[..], unit_sums[u]);
+    DSC_b_byte(w[..], 10);
+  }
+  if w[0].overflow { return -1; }
+  return w[0].at;
+}
+
+#test "dsc_buf_primitives_and_le_codecs" {
+  raw_buf: [64]u8;
+  b0 := [1]DSC_Buf.[DSC_Buf.{buf = raw_buf[0..<2]}];
+  DSC_b_byte(b0[..], 65);
+  DSC_b_byte(b0[..], 66);
+  #assert !b0[0].overflow && b0[0].at == 2 && cast(string)raw_buf[0..<2] == "AB";
+  DSC_b_byte(b0[..], 67);
+  #assert b0[0].overflow && b0[0].at == 2;
+  DSC_b_byte(b0[..], 68);
+  DSC_b_str(b0[..], "Z");
+  #assert b0[0].overflow && b0[0].at == 2 && cast(string)raw_buf[0..<2] == "AB";
+
+  b1 := [1]DSC_Buf.[DSC_Buf.{buf = raw_buf[0..<5]}];
+  DSC_b_str(b1[..], "abcde");
+  #assert !b1[0].overflow && b1[0].at == 5 && cast(string)raw_buf[0..<5] == "abcde";
+  b2 := [1]DSC_Buf.[DSC_Buf.{buf = raw_buf[0..<5], at = 2}];
+  DSC_b_str(b2[..], "wxyz");
+  #assert b2[0].overflow && b2[0].at == 2;
+
+  b3 := [1]DSC_Buf.[DSC_Buf.{buf = raw_buf[..]}];
+  DSC_b_bool01(b3[..], true);
+  DSC_b_bool01(b3[..], false);
+  DSC_b_byte(b3[..], 58);
+  DSC_b_u64(b3[..], 0);
+  DSC_b_byte(b3[..], 44);
+  DSC_b_u64(b3[..], 18446744073709551615);
+  DSC_b_byte(b3[..], 44);
+  DSC_b_s64(b3[..], 0);
+  DSC_b_byte(b3[..], 44);
+  DSC_b_s64(b3[..], -1);
+  DSC_b_byte(b3[..], 44);
+  DSC_b_s64(b3[..], 42);
+  DSC_b_byte(b3[..], 44);
+  min_s64 := cast,trunc(s64)cast(u64)0x8000000000000000;
+  DSC_b_s64(b3[..], min_s64);
+  #assert !b3[0].overflow;
+  #assert cast(string)raw_buf[0..<b3[0].at] == "10:0,18446744073709551615,0,-1,42,-9223372036854775808";
+
+  le_buf: [12]u8;
+  ble := [1]DSC_Buf.[DSC_Buf.{buf = le_buf[..]}];
+  DSC_put_u32_le(ble[..], 0xA1B2C3D4);
+  DSC_put_u64_le(ble[..], 0xF1E2D3C4B5A69788);
+  #assert !ble[0].overflow && ble[0].at == 12;
+  #assert le_buf[0] == 0xD4 && le_buf[1] == 0xC3 && le_buf[2] == 0xB2 && le_buf[3] == 0xA1;
+  #assert le_buf[4] == 0x88 && le_buf[5] == 0x97 && le_buf[6] == 0xA6 && le_buf[7] == 0xB5;
+  #assert le_buf[8] == 0xC4 && le_buf[9] == 0xD3 && le_buf[10] == 0xE2 && le_buf[11] == 0xF1;
+}
+
+#test "dsc_scan_error_diag_parity" {
+  z0 := DSC_scan_error_diag(0, 1);
+  z4 := DSC_scan_error_diag(4, 1);
+  #assert z0.code == "" && z0.message == "" && z0.fix == "" && z4.code == "";
+  #assert DSC_scan_error_diag(1, 0).code == "" && DSC_scan_error_diag(1, -1).code == "" && DSC_scan_error_diag(1, 7).code == "";
+  #assert DSC_scan_error_diag(2, 0).code == "" && DSC_scan_error_diag(2, -1).code == "" && DSC_scan_error_diag(2, 4).code == "";
+  #assert DSC_scan_error_diag(3, 0).code == "" && DSC_scan_error_diag(3, -1).code == "" && DSC_scan_error_diag(3, 5).code == "";
+
+  s1_1 := DSC_scan_error_diag(DSC_STAGE_SCAN, 1);
+  #assert s1_1.code == "E0600" && s1_1.message == "#load requires a top-level nonempty NUL-free string path followed by ';'" && s1_1.fix == "";
+  s1_2 := DSC_scan_error_diag(DSC_STAGE_SCAN, 2);
+  #assert s1_2.code == "E0603" && s1_2.message == "too many source loads in one unit" && s1_2.fix == "";
+  s1_3 := DSC_scan_error_diag(DSC_STAGE_SCAN, 3);
+  #assert s1_3.code == "E0605" && s1_3.message == "#module requires one top-level lowercase dotted ID string followed by ';'" && s1_3.fix == "write #module \"engine.hud\"; once, at file scope";
+  s1_4 := DSC_scan_error_diag(DSC_STAGE_SCAN, 4);
+  #assert s1_4.code == "E0600" && s1_4.message == "#load \"FILE.coax\" as NAME requires an identifier alias followed by ';'" && s1_4.fix == "#load \"hud.coax\" as hud;";
+  s1_5 := DSC_scan_error_diag(DSC_STAGE_SCAN, 5);
+  #assert s1_5.code == "E0608" && s1_5.message == "module parameters are not supported" && s1_5.fix == "load the module as written: #load \"hud.coax\" as hud;";
+  s1_6 := DSC_scan_error_diag(DSC_STAGE_SCAN, 6);
+  #assert s1_6.code == "E0609" && s1_6.message == "an aliased #load names a .coax file path; package search is not supported" && s1_6.fix == "write the relative path: #load \"lib/hud.coax\" as hud;";
+
+  s2_1 := DSC_scan_error_diag(DSC_STAGE_EXPORTS, 1);
+  #assert s2_1.code == "E0613" && s2_1.message == "#export requires file-scope identifiers separated by ',' and followed by ';'" && s2_1.fix == "#export hud_slot, HudRect;";
+  s2_2 := DSC_scan_error_diag(DSC_STAGE_EXPORTS, 2);
+  #assert s2_2.code == "E0613" && s2_2.message == "too many exported names in one unit" && s2_2.fix == "#export hud_slot, HudRect;";
+  s2_3 := DSC_scan_error_diag(DSC_STAGE_EXPORTS, 3);
+  #assert s2_3.code == "E0614" && s2_3.message == "an export list names this module's own declarations; reexports are not supported" && s2_3.fix == "export the declaration from the module that declares it";
+
+  s3_1 := DSC_scan_error_diag(DSC_STAGE_SCRIPT, 1);
+  #assert s3_1.code == "E0980" && s3_1.message == "#script requires a name string followed by ';', and #script_api only ';'" && s3_1.fix == "#script \"patrol-in-pairs\";";
+  s3_2 := DSC_scan_error_diag(DSC_STAGE_SCRIPT, 2);
+  #assert s3_2.code == "E0980" && s3_2.message == "a realm-script directive stands at file scope" && s3_2.fix == "write #script \"name\"; once, outside every block";
+  s3_3 := DSC_scan_error_diag(DSC_STAGE_SCRIPT, 3);
+  #assert s3_3.code == "E0980" && s3_3.message == "a unit has one realm-script directive" && s3_3.fix == "keep one #script \"name\"; or one #script_api; a unit";
+  s3_4 := DSC_scan_error_diag(DSC_STAGE_SCRIPT, 4);
+  #assert s3_4.code == "E0980" && s3_4.message == "a realm script's name is 1 to 48 lowercase letters, digits and hyphens, and starts with a letter" && s3_4.fix == "#script \"patrol-in-pairs\";";
+}
+
+#test "dsc_blank_spans_and_filter_syntax_tokens" {
+  raw := "A#load\r\n\"x\";\tB";
+  out: [16]u8;
+  spans := [3]DSC_Span.[
+    DSC_Span.{from = 1, to = 12},
+    DSC_Span.{from = 12, to = 13},
+    DSC_Span.{from = 0, to = 0},
+  ];
+  #assert DSC_blank_spans(raw, spans[..], out[0..<13]) == -1;
+  bad_lo := [1]DSC_Span.[DSC_Span.{from = -1, to = 2}];
+  bad_hi := [1]DSC_Span.[DSC_Span.{from = 0, to = 15}];
+  bad_inv := [1]DSC_Span.[DSC_Span.{from = 4, to = 3}];
+  #assert DSC_blank_spans(raw, bad_lo[..], out[..]) == -1;
+  #assert DSC_blank_spans(raw, bad_hi[..], out[..]) == -1;
+  #assert DSC_blank_spans(raw, bad_inv[..], out[..]) == -1;
+
+  n := DSC_blank_spans(raw, spans[..], out[0..<14]);
+  #assert n == 14 && cast(string)out[0..<14] == "A     \r\n     B";
+  full_sp := [1]DSC_Span.[DSC_Span.{from = 0, to = 14}];
+  #assert DSC_blank_spans(raw, full_sp[..], out[0..<14]) == 14 && cast(string)out[0..<14] == "      \r\n      ";
+
+  kinds := [6]u32.[1, 6, 5, 1, 0, 1];
+  offs  := [6]int.[0, 1, 11, 12, 5, 13];
+  fsp   := [2]DSC_Span.[DSC_Span.{from = 1, to = 12}, DSC_Span.{from = 12, to = 12}];
+  kept: [6]int;
+  #assert DSC_filter_syntax_tokens(kinds[0..<5], offs[..], fsp[..], kept[..]) == -1;
+  #assert DSC_filter_syntax_tokens(kinds[..], offs[0..<5], fsp[..], kept[..]) == -1;
+  #assert DSC_filter_syntax_tokens(kinds[..], offs[..], fsp[..], kept[0..<3]) == -1;
+  kc := DSC_filter_syntax_tokens(kinds[..], offs[..], fsp[..], kept[0..<4]);
+  #assert kc == 4 && kept[0] == 0 && kept[1] == 3 && kept[2] == 4 && kept[3] == 5;
+}
+
+#test "dsc_product_units_compose_texts_and_offset_to_loc" {
+  empty_i: [1]int;
+  empty_b: [1]bool;
+  work: [8]int;
+  chk := [6]bool.[true, false, false, true, true, true];
+
+  #assert !DSC_product_units(-1, empty_i[0..<0], empty_i[0..<0], empty_b[0..<0], work[..], chk[..]);
+  #assert DSC_product_units(0, empty_i[0..<0], empty_i[0..<0], empty_b[0..<0], work[0..<0], chk[0..<0]);
+  lf := [7]int.[0, 1, 0, 3, 0, 3, 5];
+  lt := [7]int.[1, 2, 3, 4, 4, 5, 4];
+  lc := [7]bool.[true, false, false, true, true, false, false];
+  #assert !DSC_product_units(0, lf[0..<1], lt[0..<1], lc[0..<1], work[..], chk[..]);
+  #assert !DSC_product_units(6, lf[0..<6], lt[..], lc[..], work[..], chk[..]);
+  #assert !DSC_product_units(6, lf[..], lt[..], lc[0..<6], work[..], chk[..]);
+  #assert !DSC_product_units(6, lf[..], lt[..], lc[..], work[..], chk[0..<5]);
+  #assert !DSC_product_units(6, lf[..], lt[..], lc[..], work[0..<5], chk[..]);
+  bad_f1 := [1]int.[-1]; bad_f2 := [1]int.[6]; ok0 := [1]int.[0]; fc := [1]bool.[false];
+  #assert !DSC_product_units(6, bad_f1[..], ok0[..], fc[..], work[..], chk[..]);
+  #assert !DSC_product_units(6, bad_f2[..], ok0[..], fc[..], work[..], chk[..]);
+  #assert !DSC_product_units(6, ok0[..], bad_f1[..], fc[..], work[..], chk[..]);
+  #assert !DSC_product_units(6, ok0[..], bad_f2[..], fc[..], work[..], chk[..]);
+
+  #assert DSC_product_units(6, lf[..], lt[..], lc[..], work[0..<6], chk[0..<6]);
+  #assert !chk[0] && chk[1] && chk[2] && !chk[3] && !chk[4] && !chk[5];
+
+  mu := [4]string.["", "ab", "cd\n", ""];
+  cbuf: [16]u8;
+  beg: [4]int; end_o: [4]int; fl: [4]int;
+  #assert DSC_compose_texts(mu[0..<0], true, cbuf[0..<0], beg[0..<0], end_o[0..<0], fl[0..<0]).ok;
+  #assert DSC_compose_texts(mu[0..<0], true, cbuf[0..<0], beg[0..<0], end_o[0..<0], fl[0..<0]).final_line == 1;
+  #assert DSC_compose_texts(mu[..], true, cbuf[..], beg[0..<3], end_o[..], fl[..]).overflow;
+  #assert DSC_compose_texts(mu[..], true, cbuf[..], beg[..], end_o[0..<3], fl[..]).overflow;
+  #assert DSC_compose_texts(mu[..], true, cbuf[..], beg[..], end_o[..], fl[0..<3]).overflow;
+  #assert DSC_compose_texts(mu[0..<2], false, cbuf[0..<1], beg[..], end_o[..], fl[..]).overflow;
+  #assert DSC_compose_texts(mu[0..<2], true, cbuf[0..<3], beg[..], end_o[..], fl[..]).overflow;
+
+  cr_single := DSC_compose_texts(mu[1..<2], false, cbuf[0..<2], beg[0..<1], end_o[0..<1], fl[0..<1]);
+  #assert cr_single.ok && !cr_single.overflow && cr_single.written == 2 && cr_single.final_line == 1 && beg[0] == 0 && end_o[0] == 2 && fl[0] == 1;
+
+  cr := DSC_compose_texts(mu[..], true, cbuf[0..<7], beg[..], end_o[..], fl[..]);
+  #assert cr.ok && !cr.overflow && cr.written == 7 && cr.final_line == 4;
+  #assert cast(string)cbuf[0..<7] == "\nab\ncd\n";
+  #assert beg[0] == 0 && end_o[0] == 1 && fl[0] == 1;
+  #assert beg[1] == 1 && end_o[1] == 4 && fl[1] == 2;
+  #assert beg[2] == 4 && end_o[2] == 7 && fl[2] == 3;
+  #assert beg[3] == 7 && end_o[3] == 7 && fl[3] == 4;
+
+  l_neg := DSC_offset_to_loc("ab\ncd", -4);
+  l_0   := DSC_offset_to_loc("ab\ncd", 0);
+  l_nl  := DSC_offset_to_loc("ab\ncd", 2);
+  l_nx  := DSC_offset_to_loc("ab\ncd", 3);
+  l_end := DSC_offset_to_loc("ab\ncd", 5);
+  l_hi  := DSC_offset_to_loc("ab\ncd", 9);
+  #assert l_neg.line == 1 && l_neg.column == 1 && l_neg.offset == 0;
+  #assert l_0.line == 1 && l_0.column == 1 && l_0.offset == 0;
+  #assert l_nl.line == 1 && l_nl.column == 3 && l_nl.offset == 2;
+  #assert l_nx.line == 2 && l_nx.column == 1 && l_nx.offset == 3;
+  #assert l_end.line == 2 && l_end.column == 3 && l_end.offset == 5;
+  #assert l_hi.line == 2 && l_hi.column == 3 && l_hi.offset == 5;
+}
+
+#test "dsc_owner_join_and_resolve_owners_and_aliases" {
+  #assert DSC_owner_join(-1, -1) == -1 && DSC_owner_join(-1, 0) == 0 && DSC_owner_join(-1, 3) == 3;
+  #assert DSC_owner_join(0, 0) == 0 && DSC_owner_join(3, 3) == 3 && DSC_owner_join(3, -1) == 3 && DSC_owner_join(0, -2) == 0;
+  #assert DSC_owner_join(0, 1) == -2 && DSC_owner_join(3, 2) == -2;
+  #assert DSC_owner_join(-2, -1) == -2 && DSC_owner_join(-2, 0) == -2 && DSC_owner_join(-2, 3) == -2;
+
+  comp := "u0_l1\nu0_l2\nu1_l1\nu2_l1\nu3_l1\n";
+  units := [4]DSC_OwnerUnit.[
+    DSC_OwnerUnit.{path = "root.coax", claimed_module = "app.root", claims = true, begin = 0, first_line = 1, has_exports = true, first_export_loc = AG_Loc.{line = 1, column = 2, offset = 1}},
+    DSC_OwnerUnit.{path = "peer.coax", claimed_module = "app.peer", claims = true, begin = 12, first_line = 3},
+    DSC_OwnerUnit.{path = "part.coax", begin = 18, first_line = 4},
+    DSC_OwnerUnit.{path = "orphan.coax", begin = 24, first_line = 5},
+  ];
+  fin := [4]int.[3, 2, 1, 0];
+  lds := [2]DSC_LoaderEdge.[
+    DSC_LoaderEdge.{loaded_unit = 1, from_unit = 0, directive_offset = 1},
+    DSC_LoaderEdge.{loaded_unit = 2, from_unit = 0, directive_offset = 7},
+  ];
+  als := [2]DSC_AliasEntry.[
+    DSC_AliasEntry.{from_unit = 0, target_unit = 1, offset = 2, name = "peer"},
+    DSC_AliasEntry.{from_unit = 2, target_unit = 1, offset = 1, name = "peer"},
+  ];
+  owners := [4]int.[99, 99, 99, 99];
+  diags: [4]AG_Diag;
+  tbuf: [512]u8;
+
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], fin[..], lds[..], als[..], owners[0..<3], diags[..], tbuf[..]).overflow;
+  bad_fin_lo := [1]int.[-1]; bad_fin_hi := [1]int.[4];
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], bad_fin_lo[..], lds[..], als[..], owners[..], diags[..], tbuf[..]).bad_input;
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], bad_fin_hi[..], lds[..], als[..], owners[..], diags[..], tbuf[..]).bad_input;
+  bad_ld1 := [1]DSC_LoaderEdge.[DSC_LoaderEdge.{loaded_unit = -1, from_unit = 0}];
+  bad_ld2 := [1]DSC_LoaderEdge.[DSC_LoaderEdge.{loaded_unit = 4, from_unit = 0}];
+  bad_ld3 := [1]DSC_LoaderEdge.[DSC_LoaderEdge.{loaded_unit = 0, from_unit = -1}];
+  bad_ld4 := [1]DSC_LoaderEdge.[DSC_LoaderEdge.{loaded_unit = 0, from_unit = 4}];
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], fin[..], bad_ld1[..], als[..], owners[..], diags[..], tbuf[..]).bad_input;
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], fin[..], bad_ld2[..], als[..], owners[..], diags[..], tbuf[..]).bad_input;
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], fin[..], bad_ld3[..], als[..], owners[..], diags[..], tbuf[..]).bad_input;
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], fin[..], bad_ld4[..], als[..], owners[..], diags[..], tbuf[..]).bad_input;
+  bad_al1 := [1]DSC_AliasEntry.[DSC_AliasEntry.{from_unit = -1, target_unit = 0}];
+  bad_al2 := [1]DSC_AliasEntry.[DSC_AliasEntry.{from_unit = 4, target_unit = 0}];
+  bad_al3 := [1]DSC_AliasEntry.[DSC_AliasEntry.{from_unit = 0, target_unit = -1}];
+  bad_al4 := [1]DSC_AliasEntry.[DSC_AliasEntry.{from_unit = 0, target_unit = 4}];
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], fin[..], lds[..], bad_al1[..], owners[..], diags[..], tbuf[..]).bad_input;
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], fin[..], lds[..], bad_al2[..], owners[..], diags[..], tbuf[..]).bad_input;
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], fin[..], lds[..], bad_al3[..], owners[..], diags[..], tbuf[..]).bad_input;
+  #assert DSC_resolve_owners_and_aliases(comp, units[..], fin[..], lds[..], bad_al4[..], owners[..], diags[..], tbuf[..]).bad_input;
+
+  ok_r := DSC_resolve_owners_and_aliases(comp, units[..], fin[..], lds[..], als[..], owners[..], diags[..], tbuf[..]);
+  #assert ok_r.ok && !ok_r.overflow && !ok_r.bad_input && ok_r.diag_count == 0 && ok_r.bytes_used == 0;
+  #assert owners[0] == 0 && owners[1] == 1 && owners[2] == 0 && owners[3] == -1;
+
+  clash_lds := [3]DSC_LoaderEdge.[
+    DSC_LoaderEdge.{loaded_unit = 2, from_unit = 0, directive_offset = 7},
+    DSC_LoaderEdge.{loaded_unit = 2, from_unit = 1, directive_offset = 2},
+    DSC_LoaderEdge.{loaded_unit = 3, from_unit = 2, directive_offset = 0},
+  ];
+  u_clash := units;
+  u_clash[3].has_exports = true;
+  r607 := DSC_resolve_owners_and_aliases(comp, u_clash[..], fin[..], clash_lds[..], als[..], owners[..], diags[..], tbuf[..]);
+  #assert !r607.ok && !r607.overflow && r607.diag_count == 1 && owners[2] == -1 && owners[3] == -1;
+  #assert diags[0].code == "E0607" && diags[0].loc.line == 3 && diags[0].loc.column == 3 && diags[0].loc.offset == 14;
+  #assert diags[0].message == "source unit 'part.coax' has no #module of its own and is loaded under two logical modules, 'app.root' and 'app.peer'";
+  #assert diags[0].fix == "give the shared unit its own #module, or load it under one module only";
+  #assert DSC_resolve_owners_and_aliases(comp, u_clash[..], fin[..], clash_lds[..], als[..], owners[..], diags[0..<0], tbuf[..]).overflow;
+  #assert DSC_resolve_owners_and_aliases(comp, u_clash[..], fin[..], clash_lds[..], als[..], owners[..], diags[..], tbuf[0..<r607.bytes_used - 1]).overflow;
+  #assert !DSC_resolve_owners_and_aliases(comp, u_clash[..], fin[..], clash_lds[..], als[..], owners[..], diags[..], tbuf[0..<r607.bytes_used]).overflow;
+
+  u615 := units;
+  u615[3].has_exports = true;
+  u615[3].first_export_loc = AG_Loc.{line = 2, column = 4, offset = 5};
+  bad_al_too := [1]DSC_AliasEntry.[DSC_AliasEntry.{from_unit = 0, target_unit = 2, offset = 0, name = "p"}];
+  r615 := DSC_resolve_owners_and_aliases(comp, u615[..], fin[..], lds[..], bad_al_too[..], owners[..], diags[..], tbuf[..]);
+  #assert !r615.ok && !r615.overflow && r615.diag_count == 1;
+  #assert diags[0].code == "E0615" && diags[0].loc.line == 6 && diags[0].loc.column == 4 && diags[0].loc.offset == 29;
+  #assert diags[0].message == "#export in 'orphan.coax', which belongs to no logical module";
+  #assert diags[0].fix == "claim one with #module \"some.id\"; or load this file from a unit that does";
+
+  u_al := [5]DSC_OwnerUnit.[
+    DSC_OwnerUnit.{path = "root.coax", claimed_module = "app.root", claims = true, begin = 0, first_line = 1},
+    DSC_OwnerUnit.{path = "m1.coax", claimed_module = "mod.one", claims = true, begin = 6, first_line = 2},
+    DSC_OwnerUnit.{path = "m2.coax", claimed_module = "mod.two", claims = true, begin = 12, first_line = 3},
+    DSC_OwnerUnit.{path = "m3.coax", claimed_module = "mod.three", claims = true, begin = 18, first_line = 4},
+    DSC_OwnerUnit.{path = "noclaim.coax", begin = 24, first_line = 5},
+  ];
+  fin5 := [5]int.[4, 3, 2, 1, 0];
+  emp_ld: [1]DSC_LoaderEdge;
+  als5 := [6]DSC_AliasEntry.[
+    DSC_AliasEntry.{from_unit = 0, target_unit = 4, offset = 1, name = "nc"},
+    DSC_AliasEntry.{from_unit = 0, target_unit = 1, offset = 2, name = "x"},
+    DSC_AliasEntry.{from_unit = 0, target_unit = 2, offset = 3, name = "x"},
+    DSC_AliasEntry.{from_unit = 0, target_unit = 1, offset = 4, name = "x"},
+    DSC_AliasEntry.{from_unit = 0, target_unit = 3, offset = 7, name = "x"},
+    DSC_AliasEntry.{from_unit = 2, target_unit = 3, offset = 1, name = "x"},
+  ];
+  own5: [5]int;
+  r_al := DSC_resolve_owners_and_aliases(comp, u_al[..], fin5[..], emp_ld[0..<0], als5[..], own5[..], diags[..], tbuf[..]);
+  #assert !r_al.ok && !r_al.overflow && r_al.diag_count == 3;
+  #assert diags[0].code == "E0610" && diags[0].loc.line == 1 && diags[0].loc.column == 2 && diags[0].loc.offset == 1;
+  #assert diags[0].message == "alias 'nc' names 'noclaim.coax', which has no #module of its own";
+  #assert diags[0].fix == "add #module \"some.id\"; to that file, or load it without an alias";
+  #assert diags[1].code == "E0611" && diags[1].loc.offset == 3 && diags[1].message == "alias 'x' already names module 'mod.one' here" && diags[1].fix == "pick another alias";
+  #assert diags[2].code == "E0611" && diags[2].loc.line == 2 && diags[2].loc.column == 2 && diags[2].loc.offset == 7 && diags[2].message == "alias 'x' already names module 'mod.one' here";
+}
+
+#test "dsc_append_proto_text_and_count_newlines" #steps 20000000 {
+  #assert DSC_count_newlines("a\nb\nc", -2) == 0 && DSC_count_newlines("a\nb\nc", 0) == 0;
+  #assert DSC_count_newlines("a\nb\nc", 1) == 0 && DSC_count_newlines("a\nb\nc", 2) == 1;
+  #assert DSC_count_newlines("a\nb\nc", 5) == 2 && DSC_count_newlines("a\nb\nc", 9) == 2;
+
+  orig := "X#import\r\n_p;Y";
+  rs := [2]int.[1, 13];
+  re := [2]int.[13, 13];
+  gc := [2]string.["G1 :: 1;", "G2 :: 22;"];
+  ob: [64]u8;
+  gs: [2]int;
+  ge: [2]int;
+
+  #assert DSC_append_proto_text(orig, rs[0..<1], re[..], gc[..], ob[..], gs[..], ge[..]).bad_input;
+  #assert DSC_append_proto_text(orig, rs[..], re[0..<1], gc[..], ob[..], gs[..], ge[..]).bad_input;
+  bad_s := [2]int.[-1, 0]; ok_e := [2]int.[0, 0];
+  #assert DSC_append_proto_text(orig, bad_s[..], ok_e[..], gc[..], ob[..], gs[..], ge[..]).bad_input;
+  bad_e := [2]int.[0, 15];
+  #assert DSC_append_proto_text(orig, ok_e[..], bad_e[..], gc[..], ob[..], gs[..], ge[..]).bad_input;
+  inv_s := [2]int.[5, 0]; inv_e := [2]int.[4, 0];
+  #assert DSC_append_proto_text(orig, inv_s[..], inv_e[..], gc[..], ob[..], gs[..], ge[..]).bad_input;
+
+  #assert DSC_append_proto_text(orig, rs[..], re[..], gc[..], ob[..], gs[0..<1], ge[..]).overflow;
+  #assert DSC_append_proto_text(orig, rs[..], re[..], gc[..], ob[..], gs[..], ge[0..<1]).overflow;
+  #assert DSC_append_proto_text(orig, rs[..], re[..], gc[..], ob[0..<32], gs[..], ge[..]).overflow;
+
+  pr := DSC_append_proto_text(orig, rs[..], re[..], gc[..], ob[0..<33], gs[..], ge[..]);
+  #assert pr.ok && !pr.overflow && !pr.bad_input && pr.err_index == -1 && pr.written == 33;
+  #assert cast(string)ob[0..<33] == "X        \n   Y\nG1 :: 1;\nG2 :: 22;";
+  #assert gs[0] == 15 && ge[0] == 23 && gs[1] == 24 && ge[1] == 33;
+
+  k32: [32768]u8;
+  big_rs: [512]int;
+  big_re: [512]int;
+  big_gc: [512]string;
+  s_fit := cast(string)k32[0..<32767];
+  for i: 0..<512 { big_gc[i] = s_fit; }
+  fit_r := DSC_append_proto_text("", big_rs[..], big_re[..], big_gc[..], ob[0..<0], big_rs[..], big_re[..]);
+  #assert !fit_r.ok && fit_r.overflow && !fit_r.bad_input && fit_r.err_index == -1;
+  big_gc[511] = cast(string)k32[..];
+  over_r := DSC_append_proto_text("", big_rs[..], big_re[..], big_gc[..], ob[0..<0], big_rs[..], big_re[..]);
+  #assert !over_r.ok && !over_r.overflow && !over_r.bad_input && over_r.err_index == 511;
+}
+
+#test "dsc_encode_unit_tokens_v1_and_reuse_token" {
+  rbuf: [256]u8;
+  eof_tok := DSC_HashTok.{kind = 0, text = ""};
+  #assert DSC_encode_reuse_token(eof_tok, rbuf[..], -1) == -1;
+  #assert DSC_encode_reuse_token(eof_tok, rbuf[0..<4], 5) == -1;
+  #assert DSC_encode_reuse_token(eof_tok, rbuf[0..<4], 0) == -1;
+  n_eof := DSC_encode_reuse_token(eof_tok, rbuf[0..<5], 0);
+  #assert n_eof == 5 && rbuf[0] == 0 && rbuf[1] == 0 && rbuf[2] == 0 && rbuf[3] == 0 && rbuf[4] == 0;
+
+  emp_toks: [1]DSC_HashTok;
+  #assert DSC_encode_unit_tokens_v1(emp_toks[0..<0], rbuf[0..<19]) == -1;
+  n_hdr := DSC_encode_unit_tokens_v1(emp_toks[0..<0], rbuf[0..<20]);
+  #assert n_hdr == 20 && cast(string)rbuf[0..<20] == "coax.unit-tokens.v1\n";
+
+  toks := [6]DSC_HashTok.[
+    DSC_HashTok.{kind = 0, text = "ignored"},
+    DSC_HashTok.{kind = 2, text = "if", int_val = 999},
+    DSC_HashTok.{kind = 3, text = "9", int_val = 0x0102030405060708},
+    DSC_HashTok.{kind = 4, text = "1.5f32", float_bits = 0x3FF8000000000001, float_width = 32},
+    DSC_HashTok.{kind = 5, text = "\"a\\nb\"", str_val = "a\nb"},
+    DSC_HashTok.{kind = 6, text = "load", int_val = 777},
+  ];
+  #assert DSC_encode_unit_tokens_v1(toks[..], rbuf[0..<129]) == -1;
+  nt := DSC_encode_unit_tokens_v1(toks[..], rbuf[0..<130]);
+  #assert nt == 130 && cast(string)rbuf[0..<20] == "coax.unit-tokens.v1\n";
+  // kind=2 ("if"): 20..<27
+  #assert rbuf[20] == 2 && rbuf[21] == 2 && rbuf[22] == 0 && rbuf[25] == 105 && rbuf[26] == 102;
+  // kind=3 ("9", int_val=0x0102030405060708): 27..<54
+  #assert rbuf[27] == 3 && rbuf[28] == 1 && rbuf[32] == 57;
+  #assert rbuf[33] == 8 && rbuf[34] == 7 && rbuf[35] == 6 && rbuf[36] == 5;
+  #assert rbuf[37] == 4 && rbuf[38] == 3 && rbuf[39] == 2 && rbuf[40] == 1;
+  // kind=4 ("1.5f32", float_bits=0x3FF8000000000001, float_width=32): 54..<86
+  #assert rbuf[54] == 4 && rbuf[55] == 6 && rbuf[73] == 1 && rbuf[79] == 0xF8 && rbuf[80] == 0x3F && rbuf[81] == 32;
+  // kind=5 ("\"a\\nb\"", str_val="a\nb"): 86..<121
+  #assert rbuf[86] == 5 && rbuf[87] == 6 && rbuf[114] == 3 && rbuf[118] == 97 && rbuf[119] == 10 && rbuf[120] == 98;
+  // kind=6 ("load", non-literal): 121..<130
+  #assert rbuf[121] == 6 && rbuf[122] == 4 && cast(string)rbuf[126..<130] == "load";
+}
+
+#test "dsc_library_closure_postorder_and_key_input" {
+  lf := [6]int.[0, 0, 1, 1, 2, 2];
+  lt := [6]int.[1, 2, 2, 3, 0, 3];
+  cl: [6]int;
+  wb: [16]int;
+  ord: [6]int;
+
+  #assert DSC_library_closure(0, lf[0..<0], lt[0..<0], 0, cl[..]) == -1;
+  #assert DSC_library_closure(-1, lf[0..<0], lt[0..<0], 0, cl[..]) == -1;
+  #assert DSC_library_closure(5, lf[..], lt[..], -1, cl[..]) == -1;
+  #assert DSC_library_closure(5, lf[..], lt[..], 5, cl[..]) == -1;
+  #assert DSC_library_closure(5, lf[0..<5], lt[..], 0, cl[..]) == -1;
+  #assert DSC_library_closure(5, lf[..], lt[..], 0, cl[0..<0]) == -1;
+  bad_m1 := [1]int.[-1]; bad_5 := [1]int.[5]; ok_0 := [1]int.[0];
+  #assert DSC_library_closure(5, bad_m1[..], ok_0[..], 0, cl[..]) == -1;
+  #assert DSC_library_closure(5, bad_5[..], ok_0[..], 0, cl[..]) == -1;
+  #assert DSC_library_closure(5, ok_0[..], bad_m1[..], 0, cl[..]) == -1;
+  #assert DSC_library_closure(5, ok_0[..], bad_5[..], 0, cl[..]) == -1;
+  #assert DSC_library_closure(5, lf[..], lt[..], 0, cl[0..<3]) == -1;
+
+  cn0 := DSC_library_closure(5, lf[..], lt[..], 0, cl[0..<4]);
+  #assert cn0 == 4 && cl[0] == 0 && cl[1] == 1 && cl[2] == 2 && cl[3] == 3;
+  cn4 := DSC_library_closure(5, lf[..], lt[..], 4, cl[0..<1]);
+  #assert cn4 == 1 && cl[0] == 4;
+
+  #assert DSC_library_postorder(0, lf[0..<0], lt[0..<0], wb[..], ord[..]) == -1;
+  #assert DSC_library_postorder(-1, lf[0..<0], lt[0..<0], wb[..], ord[..]) == -1;
+  #assert DSC_library_postorder(5, lf[0..<5], lt[..], wb[..], ord[..]) == -1;
+  #assert DSC_library_postorder(5, lf[..], lt[..], wb[..], ord[0..<4]) == -1;
+  #assert DSC_library_postorder(5, lf[..], lt[..], wb[0..<9], ord[..]) == -1;
+  #assert DSC_library_postorder(5, bad_m1[..], ok_0[..], wb[..], ord[..]) == -1;
+  #assert DSC_library_postorder(5, bad_5[..], ok_0[..], wb[..], ord[..]) == -1;
+  #assert DSC_library_postorder(5, ok_0[..], bad_m1[..], wb[..], ord[..]) == -1;
+  #assert DSC_library_postorder(5, ok_0[..], bad_5[..], wb[..], ord[..]) == -1;
+
+  pn := DSC_library_postorder(5, lf[..], lt[..], wb[0..<10], ord[0..<5]);
+  #assert pn == 4 && ord[0] == 3 && ord[1] == 2 && ord[2] == 1 && ord[3] == 0;
+
+  #assert DSC_base_dir("") == "" && DSC_base_dir("a.coax") == "" && DSC_base_dir("/a.coax") == "/" && DSC_base_dir("/w/d/a.coax") == "/w/d";
+
+  cs: [8]string;
+  bs: [8]string;
+  pbuf: [64]u8;
+  #assert DSC_lexically_relative("/a/b", "a/b", cs[..], bs[..], pbuf[..]) == 0;
+  #assert DSC_lexically_relative("/a/b", "/a/b", cs[..], bs[..], pbuf[..]) == 1 && cast(string)pbuf[0..<1] == ".";
+  lr1 := DSC_lexically_relative("/w/./lib//sub/x.coax", "/w/app/src", cs[..], bs[..], pbuf[..]);
+  #assert lr1 == 20 && cast(string)pbuf[0..<20] == "../../lib/sub/x.coax";
+  #assert DSC_lexically_relative("a", "a/..", cs[..], bs[..], pbuf[..]) == 0;
+  lr2 := DSC_lexically_relative("a/b", "a/c/..", cs[..], bs[..], pbuf[..]);
+  #assert lr2 == 1 && cast(string)pbuf[0..<1] == "b";
+  #assert DSC_lexically_relative("/a/b", "/a/c/d", cs[..], bs[0..<2], pbuf[..]) == -1;
+  #assert DSC_lexically_relative("/a/c/d", "/a/b", cs[0..<2], bs[..], pbuf[..]) == -1;
+  #assert DSC_lexically_relative("/a/bcde", "/a", cs[..], bs[..], pbuf[0..<3]) == -1;
+
+  canons := [4]string.["/repo/pkg/entry.coax", "/repo/pkg/sub/a.coax", "/repo/shared/b.coax", "/repo/unused.coax"];
+  sums   := [4]string.["sha_entry", "sha_a", "sha_b", ""];
+  clos3  := [3]int.[0, 1, 2];
+  opts := DSC_LibKeyOpts.{
+    compiler = "comp_sha",
+    native_key = " native=auto:1000",
+    run_steps = 5000000,
+    profile_identity = -1,
+    development = true,
+  };
+  kbuf: [512]u8;
+
+  #assert DSC_format_library_key_input(canons[..], sums[0..<3], 0, clos3[..], opts, cs[..], bs[..], kbuf[..]) == -1;
+  #assert DSC_format_library_key_input(canons[..], sums[..], -1, clos3[..], opts, cs[..], bs[..], kbuf[..]) == -1;
+  #assert DSC_format_library_key_input(canons[..], sums[..], 4, clos3[..], opts, cs[..], bs[..], kbuf[..]) == -1;
+  #assert DSC_format_library_key_input(canons[..], sums[..], 0, clos3[0..<0], opts, cs[..], bs[..], kbuf[..]) == -1;
+  bad_cl1 := [1]int.[-1]; bad_cl2 := [1]int.[4]; cl_miss := [2]int.[0, 3];
+  #assert DSC_format_library_key_input(canons[..], sums[..], 0, bad_cl1[..], opts, cs[..], bs[..], kbuf[..]) == -1;
+  #assert DSC_format_library_key_input(canons[..], sums[..], 0, bad_cl2[..], opts, cs[..], bs[..], kbuf[..]) == -1;
+
+  no_comp := opts;
+  no_comp.compiler = "";
+  #assert DSC_format_library_key_input(canons[..], sums[..], 0, clos3[..], no_comp, cs[..], bs[..], kbuf[..]) == 0;
+  #assert DSC_format_library_key_input(canons[..], sums[..], 0, cl_miss[..], opts, cs[..], bs[..], kbuf[..]) == 0;
+  #assert DSC_format_library_key_input(canons[..], sums[..], 0, clos3[..], opts, cs[..], bs[0..<1], kbuf[..]) == -1;
+  #assert DSC_format_library_key_input(canons[..], sums[..], 0, clos3[..], opts, cs[0..<2], bs[..], kbuf[..]) == -1;
+
+  kn := DSC_format_library_key_input(canons[..], sums[..], 0, clos3[..], opts, cs[..], bs[..], kbuf[..]);
+  want_chk := "coax.library-check.v2\ncomp_sha\ncheck\nrun_steps=5000000 development=1 wrapping=0 profile=-1 metal=0 cuda=0 metal_compute=0 quantity_device=0 native=auto:1000\nentry.coax\tsha_entry\nsub/a.coax\tsha_a\n../shared/b.coax\tsha_b\n";
+  #assert kn == want_chk.count && cast(string)kbuf[0..<kn] == want_chk;
+  #assert DSC_format_library_key_input(canons[..], sums[..], 0, clos3[..], opts, cs[..], bs[..], kbuf[0..<kn - 1]) == -1;
+  #assert DSC_format_library_key_input(canons[..], sums[..], 0, clos3[..], opts, cs[..], bs[..], kbuf[0..<kn]) == kn;
+
+  opts2 := DSC_LibKeyOpts.{
+    compiler = "c2",
+    native_key = "",
+    run_steps = 99,
+    check_slots = 4096,
+    traversal_limit = 8192,
+    profile_identity = 7,
+    run = true,
+    development = false,
+    wrapping = true,
+    metal = true,
+    cuda = true,
+    metal_compute = true,
+    quantity_device = true,
+  };
+  kn2 := DSC_format_library_key_input(canons[..], sums[..], 1, clos3[1..<2], opts2, cs[..], bs[..], kbuf[..]);
+  want_run := "coax.library-check.v2\nc2\nrun\nrun_steps=99 development=0 wrapping=1 profile=7 metal=1 cuda=1 metal_compute=1 quantity_device=1 check_slots=4096 traversal=8192\na.coax\tsha_a\n";
+  #assert kn2 == want_run.count && cast(string)kbuf[0..<kn2] == want_run;
+}
+
+#test "dsc_zero_survivor_boundary_sweeps" {
+  // 1. DSC_product_units: dirty work_buf, edge 0 crucial product load, load_to == 0 back-edge, exact tail work_buf.
+  work3 := [3]int.[99, 99, 99];
+  chk3 := [3]bool.[true, false, true];
+  lf3 := [3]int.[0, 2, 0];
+  lt3 := [3]int.[2, 0, 1];
+  lc3 := [3]bool.[false, false, true];
+  #assert DSC_product_units(3, lf3[..], lt3[..], lc3[..], work3[0..<3], chk3[0..<3]);
+  #assert !chk3[0] && chk3[1] && !chk3[2];
+  // Pre-fill work_buf with check-only unit 1 (which loads 2): catches tail := 1 -> 2 and head < tail -> <=.
+  work_poison := [3]int.[1, 1, 1];
+  chk_p := [3]bool.[true, false, false];
+  lf_p := [2]int.[0, 1];
+  lt_p := [2]int.[1, 2];
+  lc_p := [2]bool.[true, false];
+  #assert DSC_product_units(3, lf_p[..], lt_p[..], lc_p[..], work_poison[0..<3], chk_p[0..<3]);
+  #assert !chk_p[0] && chk_p[1] && chk_p[2];
+
+  // 2. DSC_compose_texts: overflow on second non-empty unit when written > 0 (catches out.count - written -> +).
+  two_u := [2]string.["ab", "cd"];
+  cb3: [3]u8;
+  b2: [2]int; e2: [2]int; f2: [2]int;
+  #assert DSC_compose_texts(two_u[..], false, cb3[..], b2[..], e2[..], f2[..]).overflow;
+
+  // 3. DSC_resolve_owners_and_aliases: partial finished_order leaves owners_out[0] == -1,
+  // loaded_unit == 0, target_unit == 0, E0615 at u == 0, isolated E0610, isolated E0611,
+  // prev == 0 alias, and unclaimed prev with same alias name.
+  u2 := [2]DSC_OwnerUnit.[
+    DSC_OwnerUnit.{path = "u0.coax", has_exports = true, first_export_loc = AG_Loc.{line = 1, column = 1, offset = 0}},
+    DSC_OwnerUnit.{path = "u1.coax", claimed_module = "m.one", claims = true, begin = 4, first_line = 2},
+  ];
+  emp_fin: [1]int;
+  emp_ld: [1]DSC_LoaderEdge;
+  emp_al: [1]DSC_AliasEntry;
+  own2 := [2]int.[77, 88];
+  diags: [4]AG_Diag;
+  tbuf: [512]u8;
+
+  r_u0_615 := DSC_resolve_owners_and_aliases("x\n\n\ny\n", u2[..], emp_fin[0..<0], emp_ld[0..<0], emp_al[0..<0], own2[..], diags[..], tbuf[..]);
+  #assert !r_u0_615.ok && own2[0] == -1 && own2[1] == -1 && r_u0_615.diag_count == 1 && diags[0].code == "E0615";
+
+  u2_load0 := [2]DSC_OwnerUnit.[
+    DSC_OwnerUnit.{path = "part0.coax"},
+    DSC_OwnerUnit.{path = "root1.coax", claimed_module = "m.one", claims = true, begin = 4, first_line = 2},
+  ];
+  fin01 := [2]int.[0, 1];
+  ld_to0 := [1]DSC_LoaderEdge.[DSC_LoaderEdge.{loaded_unit = 0, from_unit = 1, directive_offset = 0}];
+  al_to1 := [1]DSC_AliasEntry.[DSC_AliasEntry.{from_unit = 0, target_unit = 1, offset = 0, name = "r"}];
+  own_l0 := [2]int.[55, 55];
+  r_l0 := DSC_resolve_owners_and_aliases("x\n\n\ny\n", u2_load0[..], fin01[..], ld_to0[..], al_to1[..], own_l0[..], diags[..], tbuf[..]);
+  #assert r_l0.ok && own_l0[0] == 1 && own_l0[1] == 1;
+
+  u_iso := [3]DSC_OwnerUnit.[
+    DSC_OwnerUnit.{path = "a.coax", claimed_module = "m.a", claims = true},
+    DSC_OwnerUnit.{path = "b.coax", claimed_module = "m.b", claims = true},
+    DSC_OwnerUnit.{path = "u.coax"},
+  ];
+  fin3 := [3]int.[2, 1, 0];
+  own3: [3]int;
+  only_610 := [1]DSC_AliasEntry.[DSC_AliasEntry.{from_unit = 0, target_unit = 2, offset = 0, name = "x"}];
+  r_only_610 := DSC_resolve_owners_and_aliases("abc", u_iso[..], fin3[..], emp_ld[0..<0], only_610[..], own3[..], diags[..], tbuf[..]);
+  #assert !r_only_610.ok && r_only_610.diag_count == 1 && diags[0].code == "E0610";
+
+  only_611 := [2]DSC_AliasEntry.[
+    DSC_AliasEntry.{from_unit = 0, target_unit = 0, offset = 0, name = "x"},
+    DSC_AliasEntry.{from_unit = 0, target_unit = 1, offset = 1, name = "x"},
+  ];
+  r_only_611 := DSC_resolve_owners_and_aliases("abc", u_iso[..], fin3[..], emp_ld[0..<0], only_611[..], own3[..], diags[..], tbuf[..]);
+  #assert !r_only_611.ok && r_only_611.diag_count == 1 && diags[0].code == "E0611";
+
+  unclaimed_first := [2]DSC_AliasEntry.[
+    DSC_AliasEntry.{from_unit = 0, target_unit = 2, offset = 0, name = "x"},
+    DSC_AliasEntry.{from_unit = 0, target_unit = 1, offset = 1, name = "x"},
+  ];
+  r_uf := DSC_resolve_owners_and_aliases("abc", u_iso[..], fin3[..], emp_ld[0..<0], unclaimed_first[..], own3[..], diags[..], tbuf[..]);
+  #assert !r_uf.ok && r_uf.diag_count == 1 && diags[0].code == "E0610";
+
+  // 4. DSC_count_newlines at index 0 & DSC_encode_unit_tokens_v1 non-eof at index 0.
+  #assert DSC_count_newlines("\nab", 3) == 1;
+  t_first := [2]DSC_HashTok.[DSC_HashTok.{kind = 1, text = "z"}, DSC_HashTok.{kind = 0}];
+  ebuf: [32]u8;
+  #assert DSC_encode_unit_tokens_v1(t_first[..], ebuf[..]) == 26 && ebuf[20] == 1 && ebuf[25] == 122;
+
+  // 5. DSC_library_closure & DSC_library_postorder: unit_count == 1, multi-hop unique BFS path,
+  // dirty work_buf, second root child after deep chain.
+  cl5: [5]int;
+  #assert DSC_library_closure(1, emp_fin[0..<0], emp_fin[0..<0], 0, cl5[0..<1]) == 1 && cl5[0] == 0;
+  c_lf := [4]int.[0, 0, 1, 3];
+  c_lt := [4]int.[1, 2, 3, 4];
+  #assert DSC_library_closure(5, c_lf[..], c_lt[..], 0, cl5[..]) == 5 && cl5[3] == 3 && cl5[4] == 4;
+
+  wb1 := [2]int.[99, 99];
+  ord5: [5]int;
+  #assert DSC_library_postorder(1, emp_fin[0..<0], emp_fin[0..<0], wb1[..], ord5[0..<1]) == 1 && ord5[0] == 0;
+  wb10: [10]int;
+  for k: 0..<10 { wb10[k] = 1; }
+  p_lf := [4]int.[1, 0, 0, 2];
+  p_lt := [4]int.[2, 1, 4, 3];
+  pn5 := DSC_library_postorder(5, p_lf[..], p_lt[..], wb10[..], ord5[..]);
+  #assert pn5 == 5 && ord5[0] == 3 && ord5[1] == 2 && ord5[2] == 1 && ord5[3] == 4 && ord5[4] == 0;
+
+  // 6. DSC_base_dir trailing slash, DSC_lexically_relative & DSC_format_library_key_input boundary paths.
+  #assert DSC_base_dir("/w/d/") == "/w/d";
+  cs := [8]string.["BAD_C", "SAME", "SAME", "SAME", "SAME", "SAME", "SAME", "SAME"];
+  bs := [8]string.["BAD_B", "SAME", "SAME", "SAME", "SAME", "SAME", "SAME", "SAME"];
+  pbuf: [64]u8;
+  #assert DSC_lexically_relative("/", "/a", cs[..], bs[..], pbuf[..]) == 2 && cast(string)pbuf[0..<2] == "..";
+  #assert DSC_lexically_relative("/a", "/", cs[..], bs[..], pbuf[..]) == 1 && cast(string)pbuf[0..<1] == "a";
+  #assert DSC_lexically_relative("", "a", cs[..], bs[..], pbuf[..]) == 2 && cast(string)pbuf[0..<2] == "..";
+  #assert DSC_lexically_relative("x", "/a", cs[..], bs[..], pbuf[..]) == 0;
+  #assert DSC_lexically_relative("ab/cd", "ab/ef", cs[..], bs[..], pbuf[..]) == 5 && cast(string)pbuf[0..<5] == "../cd";
+  #assert DSC_lexically_relative("/x/a.coax", "/y/b", cs[..], bs[..], pbuf[..]) == 14 && cast(string)pbuf[0..<14] == "../../x/a.coax";
+  #assert DSC_lexically_relative("/a", "/a/b", cs[..], bs[..], pbuf[..]) == 2 && cast(string)pbuf[0..<2] == "..";
+
+  can_root := [3]string.["/entry.coax", "/a/mid.coax", "/"];
+  sums_r   := [3]string.["s0", "s1", ""];
+  cl_01    := [2]int.[0, 1];
+  cl_only2 := [1]int.[2];
+  opts := DSC_LibKeyOpts.{compiler = "c", run_steps = 1};
+  kbuf: [256]u8;
+  #assert DSC_format_library_key_input(can_root[..], sums_r[..], 2, cl_only2[..], opts, cs[..], bs[..], kbuf[..]) == 0;
+  kr0 := DSC_format_library_key_input(can_root[..], sums_r[..], 0, cl_01[..], opts, cs[..], bs[..], kbuf[..]);
+  #assert kr0 > 0;
+  kr1 := DSC_format_library_key_input(can_root[..], sums_r[..], 1, cl_01[..], opts, cs[..], bs[..], kbuf[..]);
+  #assert kr1 > 0;
+  sums_all := [3]string.["s0", "s1", "s2"];
+  cl_2 := [1]int.[2];
+  kr2 := DSC_format_library_key_input(can_root[..], sums_all[..], 0, cl_2[..], opts, cs[..], bs[..], kbuf[..]);
+  #assert kr2 > 0;
+}

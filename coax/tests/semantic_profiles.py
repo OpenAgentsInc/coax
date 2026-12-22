@@ -374,9 +374,17 @@ adjust :: (value:int)->int #export_c #effects(all) {return value+1;}
         self.assertIn("E0502", result.stderr)
         self.assertFalse(report.exists(), "an incomplete input graph must not publish a report into an unadmitted destination")
 
+    def descriptor_bytes(self):
+        for candidate in (ROOT.parent / "proto/descriptors/ios-home.pb",
+                          ROOT.parent / "books/coax/examples/ios-home.pb",
+                          ROOT / "tests/proto/types.pb"):
+            if candidate.is_file():
+                return candidate.read_bytes()
+        self.fail("missing protobuf descriptor fixture")
+
     def test_profile_report_hashes_consumed_descriptor_bytes(self):
         descriptor = self.dir / "profile.pb"
-        descriptor.write_bytes((ROOT.parent / "proto/descriptors/ios-home.pb").read_bytes())
+        descriptor.write_bytes(self.descriptor_bytes())
         source = self.source('#import_proto "profile.pb" as P;\nmain :: () {}\n')
         result, data = self.report("c", source)
         row = next(row for row in data["descriptors"] if Path(row["path"]).resolve() == descriptor.resolve())
@@ -404,7 +412,7 @@ adjust :: (value:int)->int #export_c #effects(all) {return value+1;}
                 for path, contents in expected.items():
                     self.assertEqual(path.read_bytes(), contents, str(path))
         descriptor = self.dir / "profile.pb"
-        descriptor.write_bytes((ROOT.parent / "proto/descriptors/ios-home.pb").read_bytes())
+        descriptor.write_bytes(self.descriptor_bytes())
         original = descriptor.read_bytes()
         source = self.source('#import_proto "profile.pb" as P;\nmain :: () {}\n', "descriptor.coax")
         result = self.call("c", source, "--profile-report", descriptor)

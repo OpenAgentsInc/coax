@@ -3,77 +3,89 @@
 set -euo pipefail
 export LC_ALL=C
 fail() { echo "coax provenance: $*" >&2; exit 1; }
-sha() {
-  if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'
-  elif command -v sha256sum >/dev/null 2>&1; then sha256sum | awk '{print $1}'
-  else fail 'SHA-256 tool unavailable'; fi
-}
-file_hash() { [[ -f "$1" && ! -L "$1" ]] || fail "not a regular file: $1"; sha < "$1"; }
-fingerprint() (
-  local root="$1" dir path relative cc cxx cc_path cxx_path cc_version cxx_version sdk_path sdk_version digest listing links
-  listing="$(mktemp "${TMPDIR:-/tmp}/coax-inputs.XXXXXXXX")"
-  links="$(mktemp "${TMPDIR:-/tmp}/coax-input-links.XXXXXXXX")"
-  trap 'rm -f "$listing" "$links"' EXIT
-  root="$(cd "$root" && pwd -P)"
+if command -v shasum >/dev/null 2>&1; then sha_cmd=(shasum -a 256)
+elif command -v sha256sum >/dev/null 2>&1; then sha_cmd=(sha256sum)
+else fail 'SHA-256 tool unavailable'; fi
+sha() { "${sha_cmd[@]}" | awk '{print $1}'; }
+file_hash() { [[ -f "$1" && ! -L "$1" ]] || fail "not a regular file: $1"; "${sha_cmd[@]}" < "$1" | awk '{print $1}'; }
+fixed_inputs=(
+  coax/build.sh coax/bootstrap-build.sh coax/bootstrap-mutation-shards.sh
+  coax/mutation-gate.sh coax/check-proto-cap.sh coax/provenance.sh
+  coax/provenance-bridge.c coax/release.coax coax/release-model.coax
+  coax/changelog.coax coax/changelog-model.coax coax/changelog-bridge.c
+  coax/lib/crypto/sha256-kernel.coax scripts/coax-release.sh
+)
+emit_input_digests() {
+  local root="$1" listing="$2" links="$3" digests="$4" names="$5" dir path
   for dir in coax coax/lib scripts coax/src coax/bootstrap coax/lib/compiler coax/lib/proto; do
     [[ -d "$root/$dir" && ! -L "$root/$dir" ]] || fail "missing or linked input directory: $dir"
   done
-  for dir in coax/src coax/bootstrap coax/lib/compiler coax/lib/proto; do
-    find "$root/$dir" -type l -print -quit > "$links" || fail "cannot inspect $dir"
-    [[ ! -s "$links" ]] || fail "linked compiler input under $dir"
+  find "$root/coax/src" "$root/coax/bootstrap" "$root/coax/lib/compiler" "$root/coax/lib/proto" \( -type l -o -name $'*\n*' \) -print -quit > "$links" || fail 'cannot inspect compiler inputs'
+  [[ ! -s "$links" ]] || fail 'linked compiler input'
+  for path in "${fixed_inputs[@]}"; do
+    [[ -f "$root/$path" && ! -L "$root/$path" ]] || fail "not a regular file: $root/$path"
   done
-  find "$root/coax/src" "$root/coax/bootstrap" "$root/coax/lib/compiler" "$root/coax/lib/proto" -type f -print0 | sort -z > "$listing" || fail 'cannot inventory compiler inputs' 
-  cc="${CC:-cc}"; cxx="${CXX:-c++}"
+  {
+    for path in "${fixed_inputs[@]}"; do printf '%s/%s\0' "$root" "$path"; done
+    find "$root/coax/src" "$root/coax/bootstrap" "$root/coax/lib/compiler" "$root/coax/lib/proto" -type f -print0 | sort -z
+  } > "$listing" || fail 'cannot inventory compiler inputs'
+  xargs -0 "${sha_cmd[@]}" < "$listing" > "$digests" || fail 'cannot hash compiler inputs'
+  tr '\0' '\n' < "$listing" > "$names"
+  PREFIX="$root/" awk '
+    BEGIN { plen = length(ENVIRON["PREFIX"]) }
+    NR == FNR { sub(/^\\/, "", $1); d[NR] = $1; n_d = NR; next }
+    {
+      rel = substr($0, plen + 1)
+      if (!(FNR in d) || length(d[FNR]) != 64) exit 1
+      printf "%s%c%s%c", rel, 0, d[FNR], 0
+    }
+    END { if (FNR != n_d) exit 1 }
+  ' "$digests" "$names" || fail 'cannot format compiler input digests'
+}
+fingerprint() (
+  local root="$1" os cc cc_path cc_version sdk_path sdk_version path listing links digests names
+  listing="$(mktemp "${TMPDIR:-/tmp}/coax-inputs.XXXXXXXX")"
+  links="$(mktemp "${TMPDIR:-/tmp}/coax-input-links.XXXXXXXX")"
+  digests="$(mktemp "${TMPDIR:-/tmp}/coax-input-digests.XXXXXXXX")"
+  names="$(mktemp "${TMPDIR:-/tmp}/coax-input-names.XXXXXXXX")"
+  trap 'rm -f "$listing" "$links" "$digests" "$names"' EXIT
+  root="$(cd "$root" && pwd -P)"
+  os="$(uname -s)"
+  cc="${CC:-cc}"
   cc_path="$(command -v "$cc")" || fail 'C compiler unavailable'
-  cxx_path="$(command -v "$cxx")" || fail 'C++ compiler unavailable'
   cc_version="$("$cc" --version)" || fail 'cannot identify C compiler'
-  cxx_version="$("$cxx" --version)" || fail 'cannot identify C++ compiler'
-  if [[ "$(uname -s)" == Darwin ]]; then
+  if [[ "$os" == Darwin ]]; then
     sdk_path="$(xcrun --show-sdk-path)" || fail 'cannot identify default SDK'
     sdk_version="$(xcrun --show-sdk-version)" || fail 'cannot identify default SDK version'
   fi
   {
     printf 'coax-input-v1\0'
-    for path in coax/build.sh coax/bootstrap-build.sh coax/bootstrap-mutation-shards.sh coax/mutation-gate.sh coax/check-proto-cap.sh coax/provenance.sh coax/provenance-bridge.c coax/release.coax coax/release-model.coax coax/changelog.coax coax/changelog-model.coax coax/changelog-bridge.c coax/lib/crypto/sha256-kernel.coax scripts/coax-release.sh; do
-      digest="$(file_hash "$root/$path")" || exit 1
-      printf '%s\0%s\0' "$path" "$digest"
-    done
-    while IFS= read -r -d '' path; do
-      relative="${path#"$root"/}"
-      digest="$(file_hash "$path")" || exit 1
-      printf '%s\0%s\0' "$relative" "$digest"
-    done < "$listing"
-    printf 'os\0%s\0architecture\0%s\0' "$(uname -s)" "$(uname -m)"
-    printf 'cc\0%s\0%s\0cxx\0%s\0%s\0' "$cc_path" "$cc_version" "$cxx_path" "$cxx_version"
-    if [[ "$(uname -s)" == Darwin ]]; then
+    emit_input_digests "$root" "$listing" "$links" "$digests" "$names"
+    printf 'os\0%s\0architecture\0%s\0' "$os" "$(uname -m)"
+    printf 'cc\0%s\0%s\0' "$cc_path" "$cc_version"
+    if [[ "$os" == Darwin ]]; then
       printf 'default-sdk\0%s\0%s\0' "$sdk_path" "$sdk_version"
     fi
-    for path in COAX_LDFLAGS COAX_HOST_TARGET SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET DEVELOPER_DIR CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH; do
+    for path in COAX_LDFLAGS COAX_HOST_TARGET SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET DEVELOPER_DIR CPATH C_INCLUDE_PATH LIBRARY_PATH; do
       printf '%s\0%s\0' "$path" "${!path-}"
     done
   } | sha
 )
 # The compiler's sources alone, and the platform they are built for: what a
 # published build is named by (coax/published.sh). The same input files as
-# fingerprint(), without the local compilers, SDK or environment, so every
+# fingerprint(), without the local compiler, SDK or environment, so every
 # machine of a platform computes the same name for the same sources.
 source_fingerprint() (
-  local root="$1" path relative digest listing
+  local root="$1" listing links digests names
   listing="$(mktemp "${TMPDIR:-/tmp}/coax-source-inputs.XXXXXXXX")"
-  trap 'rm -f "$listing"' EXIT
+  links="$(mktemp "${TMPDIR:-/tmp}/coax-source-links.XXXXXXXX")"
+  digests="$(mktemp "${TMPDIR:-/tmp}/coax-source-digests.XXXXXXXX")"
+  names="$(mktemp "${TMPDIR:-/tmp}/coax-source-names.XXXXXXXX")"
+  trap 'rm -f "$listing" "$links" "$digests" "$names"' EXIT
   root="$(cd "$root" && pwd -P)"
-  find "$root/coax/src" "$root/coax/bootstrap" "$root/coax/lib/compiler" "$root/coax/lib/proto" -type f -print0 | sort -z > "$listing" || fail 'cannot inventory compiler inputs'
   {
     printf 'coax-source-v1\0'
-    for path in coax/build.sh coax/bootstrap-build.sh coax/bootstrap-mutation-shards.sh coax/mutation-gate.sh coax/check-proto-cap.sh coax/provenance.sh coax/provenance-bridge.c coax/release.coax coax/release-model.coax coax/changelog.coax coax/changelog-model.coax coax/changelog-bridge.c coax/lib/crypto/sha256-kernel.coax scripts/coax-release.sh; do
-      digest="$(file_hash "$root/$path")" || exit 1
-      printf '%s\0%s\0' "$path" "$digest"
-    done
-    while IFS= read -r -d '' path; do
-      relative="${path#"$root"/}"
-      digest="$(file_hash "$path")" || exit 1
-      printf '%s\0%s\0' "$relative" "$digest"
-    done < "$listing"
+    emit_input_digests "$root" "$listing" "$links" "$digests" "$names"
     printf 'os\0%s\0architecture\0%s\0' "$(uname -s)" "$(uname -m)"
   } | sha
 )

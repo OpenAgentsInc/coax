@@ -1,2 +1,3 @@
 lib/compiler/budget.coax:N:10: #test "published defaults and storage limits are exact"
 lib/compiler/native-execution.coax:N:197: proc EP_baseline
+lib/compiler/eval/memory.coax:N:32: #test "published limits, near_pct wide limbs, snapshot_threshold, and admits_quietly"

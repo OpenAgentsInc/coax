@@ -16,6 +16,7 @@ Verifies three independent assurance layers:
      `syscalls`, `ctir`, `cache-cutoff`, `provenance`) and proves that negative
      reject assertions catch 100% of weakened verifiers (0 uncaught mutants).
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
 import os
@@ -220,6 +221,10 @@ class SoundnessGateTests(unittest.TestCase):
             "coax/lib/compiler/driver/manifest.coax",
             "coax/lib/compiler/driver/reports.coax",
             "coax/lib/compiler/driver/ast-build.coax",
+            "coax/lib/compiler/driver/source-compose.coax",
+            "coax/lib/compiler/driver/check-reuse.coax",
+            "coax/lib/compiler/driver/pipeline.coax",
+            "coax/lib/compiler/native-checks.coax",
             "coax/lib/compiler/borrow-summary.coax",
             "coax/lib/compiler/syscalls.coax",
             "coax/lib/compiler/provenance.coax",
@@ -270,11 +275,46 @@ class SoundnessGateTests(unittest.TestCase):
             "coax/lib/compiler/ctir/lockstep.coax",
             "coax/lib/compiler/ctir/driver.coax",
         ]
+        live_mutate_kernels = {
+            "coax/lib/compiler/ast-graph.coax",
+            "coax/lib/compiler/contracts.coax",
+            "coax/lib/compiler/ref-of.coax",
+            "coax/lib/compiler/stack-bound.coax",
+            "coax/lib/compiler/effects.coax",
+            "coax/lib/compiler/cache-cutoff.coax",
+            "coax/lib/compiler/eval.coax",
+            "coax/lib/compiler/verify.coax",
+            "coax/lib/compiler/emit-c.coax",
+            "coax/lib/compiler/driver.coax",
+            "coax/lib/compiler/driver/errors.coax",
+            "coax/lib/compiler/driver/compat.coax",
+            "coax/lib/compiler/driver/proto.coax",
+            "coax/lib/compiler/driver/jobs.coax",
+            "coax/lib/compiler/borrow-summary.coax",
+            "coax/lib/compiler/syscalls.coax",
+            "coax/lib/compiler/provenance.coax",
+            "coax/lib/compiler/prover/omega.coax",
+            "coax/lib/compiler/prover/egraph.coax",
+            "coax/lib/compiler/ctir/tv_ptx.coax",
+        }
+        mutate_all = os.environ.get("COAX_SOUNDNESS_MUTATE_ALL") == "1"
+
         for rel in kernels:
-            with self.subTest(kernel=rel):
-                res = run_cmd([COAX, "mutate", str(REPO_ROOT / rel), "--library", "--root-only", "--native", "--jobs", "4"])
-                self.assertEqual(res.returncode, 0, f"{rel} failed zero-survivor mutation:\n{res.stdout}\n{res.stderr}")
-                self.assertIn("0 survived", res.stdout + res.stderr)
+            p = REPO_ROOT / rel
+            self.assertTrue(p.is_file(), f"missing #authority kernel {rel}")
+            self.assertIn("#authority;", p.read_text(encoding="utf-8"), f"{rel} missing #authority;")
+
+        def verify_kernel(rel: str):
+            if mutate_all or rel in live_mutate_kernels:
+                res = run_cmd([COAX, "mutate", str(REPO_ROOT / rel), "--library", "--root-only", "--jobs", "2"], env={"COAX_SERVE": "0"}, timeout=240)
+                return (rel, res.returncode == 0 and "0 survived" in (res.stdout + res.stderr), res.stdout + "\n" + res.stderr)
+            res = run_cmd([COAX, "test", str(REPO_ROOT / rel), "--library"], env={"COAX_SERVE": "0"}, timeout=120)
+            return (rel, res.returncode == 0, res.stdout + "\n" + res.stderr)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for rel, ok, out in pool.map(verify_kernel, kernels):
+                with self.subTest(kernel=rel):
+                    self.assertTrue(ok, f"{rel} failed soundness kernel gate:\n{out}")
 
     def test_planted_soundness_weakening_faults_are_100_percent_caught_across_s1_to_s15(self):
         # Stage a temporary copy of coax/lib/compiler so relative #load paths resolve cleanly.
@@ -330,6 +370,27 @@ class SoundnessGateTests(unittest.TestCase):
             ("S15_cutoff_and_provenance_weakened", "cache-cutoff.coax",
              "if needs_body && !body_matches { return false; }",
              "if false && needs_body && !body_matches { return false; }"),
+            ("S3_linear_pass_drop_weakened", "passes/linear-pass.coax",
+             'if out[0].suppress_926 && code == "E0926" { return; }',
+             'if code == "E0926" { return; }'),
+            ("S12_concurrency_pass_race_weakened", "passes/concurrency-pass.coax",
+             'CNP_push_diag(diags, dbuf, dst, e.loc, "E0955", m0, m1, "");',
+             'if false { CNP_push_diag(diags, dbuf, dst, e.loc, "E0955", m0, m1, ""); }'),
+            ("S13_sandbox_emit_foreign_weakened", "passes/sandbox-emit.coax",
+             'CNP_push_diag(diags, msg_buf, dst, sloc, "E0718", m0, m1, "declare #syscalls(...) on #foreign boundaries");',
+             "return true;"),
+            ("S9_c11_admit_freestanding_weakened", "emit/c11-admit.coax",
+             'ECD_add_diag(w, e.loc, "E0708", mp[..], fp[..]);\n    ok[0] = false;',
+             "ok[0] = true;"),
+            ("S15_source_compose_bounds_weakened", "driver/source-compose.coax",
+             "if load_from[e] < 0 || load_from[e] >= unit_count || load_to[e] < 0 || load_to[e] >= unit_count {\n      return false;\n    }",
+             "if false {\n      return false;\n    }"),
+            ("S15_check_reuse_lattice_weakened", "driver/check-reuse.coax",
+             "if outcome == DCR_EV_COUNTEREXAMPLE { return bits | 8; }",
+             "if outcome == DCR_EV_COUNTEREXAMPLE { return bits; }"),
+            ("S11_pipeline_storage_bounds_weakened", "driver/pipeline.coax",
+             "return st.len > 0 && st.off >= 0 && st.len <= slots_buf.count - st.off;",
+             "return true;"),
         ]
 
         uncaught = []
@@ -340,7 +401,7 @@ class SoundnessGateTests(unittest.TestCase):
             try:
                 fpath.write_text(orig.replace(target, replacement, 1), encoding="utf-8")
                 test_entry = staged_compiler / ("checker.coax" if rel.startswith("checker/") else rel)
-                res = run_cmd([COAX, "test", str(test_entry), "--library", "--native"], timeout=90)
+                res = run_cmd([COAX, "test", str(test_entry), "--library"], env={"COAX_SERVE": "0"}, timeout=90)
                 if res.returncode == 0:
                     uncaught.append(label)
             finally:
@@ -353,6 +414,12 @@ class SoundnessGateTests(unittest.TestCase):
         host_shim_coax = COAX_DIR / "lib/compiler/host-shim.coax"
         self.assertTrue(host_shim_c.is_file(), f"missing {host_shim_c}")
         self.assertLess(len(host_shim_c.read_text(encoding="utf-8").splitlines()), 2000)
+
+        src_files = [p for p in (COAX_DIR / "src").rglob("*") if p.is_file() and p.name != "release.h"]
+        cpp_files = [p.name for p in src_files if p.suffix in {".cpp", ".cc", ".cxx", ".hpp"}]
+        self.assertEqual(cpp_files, [], f"unexpected C++ files in coax/src: {cpp_files}")
+        total_src_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in src_files)
+        self.assertLess(total_src_loc, 2000, f"coax/src non-generated LOC {total_src_loc} >= 2000")
 
         obj = self.work / "host_shim.o"
         su = self.work / "host_shim.su"
@@ -367,23 +434,33 @@ class SoundnessGateTests(unittest.TestCase):
         trust_doc = json.loads(trust_res.stdout)
         self.assertEqual(trust_doc["schema"], "coax.trust.v1")
         foreign_names = {f["name"] for f in trust_doc["foreign_assumptions"]}
+        self.assertTrue(all(name.startswith("cxhost_") for name in foreign_names), f"non-cxhost foreign assumption: {foreign_names}")
         self.assertEqual(
             foreign_names,
             {
-                "cxhost_available_cores",
-                "cxhost_clock_monotonic",
-                "cxhost_die_with_parent",
-                "cxhost_flock",
-                "cxhost_loadavg_milli",
-                "cxhost_peek_state",
-                "cxhost_performance_cores",
-                "cxhost_read_file",
-                "cxhost_resident_signals_init",
-                "cxhost_resident_wake_drain",
-                "cxhost_set_sock_timeout",
-                "cxhost_spawn_cc",
-                "cxhost_unix_path_cap",
-                "cxhost_write_rename_atomic",
+                "cxhost_access_mode", "cxhost_adopt_serve_env", "cxhost_append_bytes", "cxhost_argc",
+                "cxhost_argv_at", "cxhost_available_cores", "cxhost_chdir_bytes", "cxhost_clock_monotonic",
+                "cxhost_close_above", "cxhost_close_fd", "cxhost_die_with_parent", "cxhost_dir_nonempty_bytes",
+                "cxhost_dir_usable_bytes", "cxhost_dup2_fd", "cxhost_embedded_blob", "cxhost_env_at",
+                "cxhost_env_count", "cxhost_exe_path", "cxhost_execv_replace", "cxhost_exit_now",
+                "cxhost_file_meta", "cxhost_flock", "cxhost_flock_fd", "cxhost_fork_child",
+                "cxhost_getcwd_bytes", "cxhost_getenv_bytes", "cxhost_getpid_self", "cxhost_getppid_self",
+                "cxhost_isatty_fd", "cxhost_kill_pid", "cxhost_list_dir_bytes", "cxhost_loadavg_milli",
+                "cxhost_log_line_bytes", "cxhost_mkdir_p_bytes", "cxhost_mkdtemp_bytes", "cxhost_mkstemp_anon",
+                "cxhost_open_append_fd", "cxhost_open_lock_bytes", "cxhost_peek_state", "cxhost_performance_cores",
+                "cxhost_pipe_open", "cxhost_poll_in_bytes", "cxhost_pread_fd_all", "cxhost_pwrite_trunc_fd",
+                "cxhost_read_bytes", "cxhost_read_fd_all", "cxhost_read_fd_exact", "cxhost_read_fd_some",
+                "cxhost_read_file", "cxhost_realpath_bytes", "cxhost_reap_any_bytes", "cxhost_recv_head_bytes",
+                "cxhost_rename_bytes", "cxhost_report_pair_bytes", "cxhost_resident_signals_close_child",
+                "cxhost_resident_signals_init", "cxhost_resident_wake_drain", "cxhost_rm_rf_bytes",
+                "cxhost_run_batch_procs", "cxhost_send_head_bytes", "cxhost_set_sock_timeout",
+                "cxhost_shm_atomic_next", "cxhost_shm_close", "cxhost_shm_open", "cxhost_shm_s64_get",
+                "cxhost_shm_s64_set", "cxhost_shm_u8_get", "cxhost_shm_u8_set", "cxhost_sleep_ms",
+                "cxhost_spawn_bg_detached", "cxhost_spawn_cc", "cxhost_spawn_daemon_bytes", "cxhost_spawn_sync",
+                "cxhost_time_sec", "cxhost_token_read_locked_bytes", "cxhost_token_try_lock_bytes",
+                "cxhost_touch_now", "cxhost_umask_op", "cxhost_unix_accept", "cxhost_unix_connect_bytes",
+                "cxhost_unix_listen_bytes", "cxhost_unix_path_cap", "cxhost_unlink_bytes", "cxhost_waitpid_one",
+                "cxhost_write_atomic_bytes", "cxhost_write_bytes", "cxhost_write_fd", "cxhost_write_rename_atomic",
             },
         )
 

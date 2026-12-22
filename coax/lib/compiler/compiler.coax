@@ -67,7 +67,10 @@
 #load "driver/diagnostics.coax";
 #load "driver/manifest.coax";
 #load "driver/reports.coax";
+#load "driver/source-compose.coax";
+#load "driver/check-reuse.coax";
 #load "driver/ast-build.coax";
+#load "driver/pipeline.coax";
 #load "passes/concurrency-pass.coax";
 #load "passes/effects-facts.coax";
 #load "passes/effects-render.coax";

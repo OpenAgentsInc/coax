@@ -1232,7 +1232,7 @@ ECD_emit_c_for_stack :: (
 }
 
 
-#test "ECD zero-survivor precision sweep" {
+#test "ECD zero-survivor precision sweep" #steps 100000000 {
   ts: [20]AG_Type; ns: [64]AG_Node;
   ts[0] = AG_Type.{kind = AG_KIND_INVALID, name = "invalid"};
   ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};

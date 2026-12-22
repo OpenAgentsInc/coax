@@ -101,7 +101,7 @@ pack() {
     echo "platform $(platform)"
     echo "commit $commit"
     echo "version $("$bin/coax" version 2>/dev/null | head -n 1 | tr ' ' '_')"
-    echo "cxx $("${CXX:-c++}" --version | head -n 1 | tr ' ' '_')"
+    echo "cc $("${CC:-cc}" --version | head -n 1 | tr ' ' '_')"
     echo "ldflags ${COAX_LDFLAGS:-none}"
     echo "made $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     for n in "${files[@]}"; do

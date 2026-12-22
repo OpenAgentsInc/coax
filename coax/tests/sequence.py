@@ -69,9 +69,11 @@ def main():
     compiler_sha = digest(coax)
     toolchain = run(cc + ["--version"], "native-compiler-version").stdout.splitlines()[0]
     sources = {
-        "sequence": ROOT / "coax/tests/sequence/fixture.coax",
-        "verse": ROOT / "metaverse/worlds/gpu/everglade-pass.coax",
-        "psionic": ROOT / "psionic/lib/serve-engine.coax",
+        name: path for name, path in {
+            "sequence": ROOT / "coax/tests/sequence/fixture.coax",
+            "verse": ROOT / "metaverse/worlds/gpu/everglade-pass.coax",
+            "psionic": ROOT / "psionic/lib/serve-engine.coax",
+        }.items() if path.is_file()
     }
     generated = {}
     for name, source in sources.items():
@@ -158,7 +160,7 @@ def main():
 
     api = {}
     for name in ("verse", "psionic"):
-        if "before" in generated[name]:
+        if name in generated and "before" in generated[name]:
             before, after = generated[name]["before"]["header"], generated[name]["after"]["header"]
             assert before.read_bytes() == after.read_bytes(), name
             api[name] = {"public_header_bytes_identical": True, "sha256": digest(after)}

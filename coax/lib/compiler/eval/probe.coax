@@ -534,8 +534,8 @@ EVE_shrink_ref_of_call :: (
   cex_len := bs[0].pos - cex_off;
 
   rep_off := bs[0].pos;
-  setup_buf: [2048]u8;
-  args_buf: [2048]u8;
+  setup_buf: [16384]u8;
+  args_buf: [16384]u8;
   EVS_build_ref_of_repro(st[0].text_buf, bs[..], setup_buf[..], args_buf[..], nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, called, cur_vals[0..<pcnt]);
   st[0].text_pos = bs[0].pos;
   rep_len := bs[0].pos - rep_off;

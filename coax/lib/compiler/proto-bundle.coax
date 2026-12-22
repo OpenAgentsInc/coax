@@ -1,0 +1,3 @@
+// Standalone C11 emission bundle for native checker & protobuf importer tests (R25, #34).
+#load "checker.coax";
+#load "driver/proto.coax";

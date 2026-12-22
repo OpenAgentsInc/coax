@@ -702,3 +702,6 @@ su_mutate_only :: (suites: [] Suite) -> int {
   one: [1] Suite; one[0].authority = true;
   #assert su_mutate_only(one[..]) == 1 && one[0].mutate;
 }
+#test "pure-C11 host shim and driver seed paths are compiler suite inputs" {
+  #assert su_input("coax/src/host_shim.c") && su_input("coax/bootstrap/coax-driver.c") && su_web_input("coax/src/host_shim.c", true);
+}

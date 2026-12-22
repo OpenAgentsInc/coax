@@ -1504,11 +1504,10 @@ EVE_stmt_tx :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State, si
   if !st[0].failed {
     flow = EVE_stmt(nodes, types, st, s.c, frame, returned);
   }
-  if !st[0].failed {
+  if !st[0].failed && flow == EVE_FLOW_RET {
     rk := ifx returned[0].type >= 1 then types[returned[0].type].kind else AG_KIND_VOID;
     cat := ifx rk == AG_KIND_RESULT then 1 else ifx rk == AG_KIND_OPTIONAL then 2 else 0;
-    ok_sum := cat == 0 || EVE_valid_sum(nodes, types, st, returned[0], s.loc);
-    if ok_sum && EVL_tx_abort(cat, returned[0].sum_tag, flow == EVE_FLOW_RET) {
+    if cat != 0 && EVE_valid_sum(nodes, types, st, returned[0], s.loc) && EVL_tx_abort(cat, returned[0].sum_tag, true) {
       log_cnt := st[0].tx_log_top - log_mark;
       for step_l: 0..<log_cnt {
         lg := st[0].tx_logs[st[0].tx_log_top - 1 - step_l];
@@ -7271,6 +7270,12 @@ EVE_stmt_loops :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_State,
   locs[4] = EVE_Local.{}; EVE_pop_locals(st[..], txf[..], 2);
   // Overlapping views v0=[0..2], v1=[1..3] rolled back via return null on ts_t[1] = int? (type == 1 -> kills L1484 >= -> > and 1->2)!
   ts_t := ts; ts_t[1] = AG_Type.{kind = AG_KIND_OPTIONAL, elem = 11, sum_default = 0};
+  ret_opt := [1]EVM_Val.[EVM_Val.{type = 1, sum_tag = 2}];
+  #assert EVE_stmt(ns[..], ts_t[..], st[..], 9, txf[..], ret_opt[..]) == EVE_FLOW_NORMAL && !st[0].failed;
+  ns[18] = AG_Node.{kind = AG_TAG_STMT_RETURN, a = 2};
+  ns[9].c = 18;
+  #assert EVE_stmt(ns[..], ts_t[..], st[..], 9, txf[..], ret_v[..]) == EVE_FLOW_RET && !st[0].failed;
+  ret_v[0] = EVM_Val.{};
   txs := EVE_storage(st[..], AG_Loc.{});
   for i: 0..<3 { _ = EVE_push_owned(st[..], txs, EVM_Val.{type = 11, bits = cast(u64)(10 + i)}); }
   EVM_inc_storage(sts[..], txs); _ = EVE_push_local(st[..], txf[..], "v0", EVM_Val.{type = 15, agg_id = txs, offset = 0, count = 2}, true, false);

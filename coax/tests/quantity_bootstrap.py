@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # Firm reason: 2 (independent compiler, ABI, diagnostic and native/Wasm-effect oracles; no product implementation)
-"""Reconstruct the quantity compiler privately from checked-in normal seeds.
+"""Reconstruct the quantity compiler privately from checked-in pure-C11 seeds.
 
-This optional developer tool runs the focused seed -> graph -> compiler ->
-graph C/header fixed point. It does not run the complete bootstrap release
-suite, qualify a cache/provenance record, install a compiler, or write sources.
+This optional developer tool runs the focused seed -> driver -> rebuilt driver
+C/header fixed point using only a C11 host compiler. It does not run the
+complete bootstrap release suite, qualify a cache/provenance record, install a
+compiler, or write sources.
 
 --plan reads files and Git metadata only: no subprocesses or filesystem writes.
 --verify-receipt checks the normalized command plan and selected source/seed
@@ -24,7 +25,8 @@ import time
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WALL_BUDGET_SECONDS = 840
-AUTHORED = ("compiler", "parser", "checker", "quantity")
+AUTHORED = ("coax-driver", "compiler", "parser", "checker", "quantity")
+SEEDS = ("coax-driver", "parser", "checker")
 
 
 class BootstrapError(Exception):
@@ -95,6 +97,15 @@ def private_output(root, requested, plan_only):
     return output
 
 
+def encode_c11_array(symbol, raw_bytes):
+    out = [f"static const char {symbol}[] = {{\n"]
+    for offset in range(0, len(raw_bytes), 24):
+        chunk = raw_bytes[offset:offset + 24]
+        out.append("".join(f"(char){b}," if b > 127 else f"{b}," for b in chunk) + "\n")
+    out.append("0};\n")
+    return "".join(out).encode("ascii")
+
+
 def plan_for(root, work, source_commit):
     coax = root / "coax"
     recipe_path = coax / "bootstrap-build.sh"
@@ -102,27 +113,20 @@ def plan_for(root, work, source_commit):
         raise BootstrapError("--root must contain coax/bootstrap-build.sh")
     recipe = recipe_path.read_text(encoding="utf-8")
     required = (
-        "host_flags=(-std=c++20 -O1 -g -Wall -Wextra -Wno-missing-field-initializers)",
-        "c_flags=(-std=c11 -O1 -g)",
+        "c_flags=(-std=c11 -O1 -g -ffp-contract=off)",
+        "-DCOAX_PURE_C11_DRIVER",
+        "bootstrap/coax-driver.c",
     )
-    if any(line not in recipe for line in required):
-        raise BootstrapError("normal bootstrap compiler flags changed; review this focused recipe")
-    seeds = re.findall(r'-c bootstrap/([a-z0-9-]+)\.c -o "\$work/seed-[a-z0-9-]+\.o"', recipe)
-    lines = [line for line in recipe.splitlines() if "-DCOAX_BOOTSTRAP_IMPORTER" in line and "seed-" in line]
-    if len(lines) != 1:
-        raise BootstrapError("normal stage0 link recipe was not recognized")
-    link_seeds = re.findall(r"\$work/seed-([a-z0-9-]+)\.o", lines[0])
-    if not seeds or len(seeds) != len(set(seeds)) or len(link_seeds) != len(seeds) or set(seeds) != set(link_seeds):
-        raise BootstrapError("normal stage0 seed compile/link lists disagree")
-    if '-I bootstrap -I "$work"' not in lines[0]:
-        raise BootstrapError("normal checked-in-header include priority changed")
-    cc, cxx = os.environ.get("CC", "cc"), os.environ.get("CXX", "c++")
-    cflags = ["-std=c11", "-O1", "-g"]
-    cppflags = ["-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Wno-missing-field-initializers"]
+    if any(marker not in recipe for marker in required):
+        raise BootstrapError("normal pure-C11 bootstrap recipe changed; review this focused recipe")
+    if "-std=c++" in recipe:
+        raise BootstrapError("bootstrap-build.sh still references C++ flags")
+    cc = os.environ.get("CC", "cc")
+    cflags = ["-std=c11", "-O1", "-g", "-ffp-contract=off"]
     if os.environ.get("COAX_HOST_TARGET"):
-        target = ["-target", os.environ["COAX_HOST_TARGET"]]
-        cflags += target
-        cppflags += target
+        cflags += ["-target", os.environ["COAX_HOST_TARGET"]]
+    link_libs = ["-lm"] if sys.platform == "darwin" else ["-lm", "-pthread"]
+    seeds = list(SEEDS)
     commands = []
 
     def add(name, arguments, output=None):
@@ -133,43 +137,54 @@ def plan_for(root, work, source_commit):
         })
 
     add("fingerprint-before", ["./provenance.sh", "fingerprint", root])
-    for name in seeds:
-        add("seed-" + name, [cc, *cflags, "-c", f"bootstrap/{name}.c", "-o", work / f"seed-{name}.o"])
-    add("stage0-cxx", [cxx, *cppflags, "-DCOAX_BOOTSTRAP_IMPORTER", "-I", "bootstrap", "-I", work,
-                       "-o", work / "stage0", "src/main.cpp", *[work / f"seed-{name}.o" for name in link_seeds]])
-    add("stage0-graph", [work / "stage0", "c", "lib/compiler/compiler.coax", "--library", "--header", work / "proto_importer.h"], work / "proto_importer.c")
-    add("graph-object", [cc, *cflags, "-c", work / "proto_importer.c", "-o", work / "proto_importer.o"])
-    add("final-cxx", [cxx, *cppflags, "-I", work, "-o", work / "coax", "src/main.cpp", work / "proto_importer.o"])
+    add("stage0-driver", [cc, *cflags, "-w", "-c", "bootstrap/coax-driver.c", "-o", work / "stage0-driver.o"])
+    add("stage0-shim", [cc, *cflags, "-O2", "-DCOAX_PURE_C11_DRIVER", "-I", "bootstrap", "-I", "src",
+                        "-c", "src/host_shim.c", "-o", work / "stage0-shim.o"])
+    add("stage0-cc", [cc, *cflags, "-o", work / "stage0", work / "stage0-shim.o", work / "stage0-driver.o", *link_libs])
+    for mod in ("skeleton", "manifest", "reports", "source-compose", "check-reuse", "pipeline"):
+        add(f"stage0-warm-{mod}", [work / "stage0", "test", f"lib/compiler/driver/{mod}.coax", "--library", "--release"])
+    add("stage0-driver-emit", [work / "stage0", "c", "lib/compiler/coax-driver.coax", "--library", "--release",
+                               "--header", work / "coax-driver.h"], work / "coax-driver.c")
+    add("driver-object", [cc, *cflags, "-w", "-c", work / "coax-driver.c", "-o", work / "coax-driver.o"])
+    add("final-shim", [cc, *cflags, "-O2", "-DCOAX_PURE_C11_DRIVER", "-DCOAX_HAS_PROTO_RUNTIME",
+                       "-I", work, "-I", "src", "-c", "src/host_shim.c", "-o", work / "host_shim.o"])
+    add("final-cc", [cc, *cflags, "-o", work / "coax", work / "host_shim.o", work / "coax-driver.o", *link_libs])
     add("final-version", [work / "coax", "version"])
-    add("final-graph", [work / "coax", "c", "lib/compiler/compiler.coax", "--library", "--header", work / "rebuilt.h"], work / "rebuilt.c")
-    add("graph-c-fixedpoint", ["cmp", work / "proto_importer.c", work / "rebuilt.c"])
-    add("graph-header-fixedpoint", ["cmp", work / "proto_importer.h", work / "rebuilt.h"])
+    for mod in ("skeleton", "manifest", "reports", "source-compose", "check-reuse", "pipeline"):
+        add(f"final-warm-{mod}", [work / "coax", "test", f"lib/compiler/driver/{mod}.coax", "--library", "--release"])
+    add("final-driver-emit", [work / "coax", "c", "lib/compiler/coax-driver.coax", "--library", "--release",
+                              "--header", work / "rebuilt.h"], work / "rebuilt.c")
+    add("driver-c-fixedpoint", ["cmp", work / "coax-driver.c", work / "rebuilt.c"])
+    add("driver-header-fixedpoint", ["cmp", work / "coax-driver.h", work / "rebuilt.h"])
     for name in ("parser", "checker"):
-        add("final-seed-" + name, [work / "coax", "c", f"lib/compiler/{name}.coax", "--library", "--header", work / f"{name}-final.h"], work / f"{name}-final.c")
+        add("final-seed-" + name, [work / "coax", "c", f"lib/compiler/{name}.coax", "--library",
+                                   "--header", work / f"{name}-final.h"], work / f"{name}-final.c")
         add(name + "-seed-c-match", ["cmp", f"bootstrap/{name}.c", work / f"{name}-final.c"])
         add(name + "-seed-header-match", ["cmp", f"bootstrap/{name}.h", work / f"{name}-final.h"])
     add("fingerprint-after", ["./provenance.sh", "fingerprint", root])
+
     protocol = b""
-    for name, relative, tag in (("CORE", "wire", "COAX_CORE"), ("MEMORY", "memory", "COAX_MEMORY"),
-                                ("IMPORTER", "importer", "COAX_IMPORTER"), ("FINGERPRINT", "fingerprint", "COAX_FP")):
-        protocol += f'static constexpr char PROTO_{name}_SOURCE[] = R"{tag}('.encode()
-        if relative == "fingerprint":  # the fingerprint source is the SHA-256 kernel, then fingerprint.coax
-            protocol += (coax / "lib/crypto/sha256-kernel.coax").read_bytes()
-        protocol += (coax / f"lib/proto/{relative}.coax").read_bytes()
-        protocol += f'){tag}";\n'.encode()
+    for name, relative in (("CORE", "wire"), ("MEMORY", "memory"), ("IMPORTER", "importer"), ("FINGERPRINT", "fingerprint")):
+        blob = b""
+        if relative == "fingerprint":
+            blob += (coax / "lib/crypto/sha256-kernel.coax").read_bytes()
+        blob += (coax / f"lib/proto/{relative}.coax").read_bytes()
+        protocol += encode_c11_array(f"PROTO_{name}_SOURCE", blob)
+
     plan = {
         "schema": "coax.quantity.bootstrap.plan.v1", "root": str(root), "working_directory": str(coax),
         "output_directory": str(work), "source_commit": source_commit,
         "source_commit_limit": "HEAD is a label, not a clean-tree assertion; source hashes and normal fingerprints bind actual inputs.",
         "normal_bootstrap_recipe_sha256": sha(recipe_path),
-        "normal_seed_compile_order": seeds, "normal_seed_link_order": link_seeds,
+        "normal_seed_compile_order": seeds, "normal_seed_link_order": ["coax-driver"],
         "seed_sha256": {f"coax/bootstrap/{name}.{ext}": sha(coax / f"bootstrap/{name}.{ext}") for name in seeds for ext in ("c", "h")},
         "authored_source_sha256": {f"coax/lib/compiler/{name}.coax": sha(coax / f"lib/compiler/{name}.coax") for name in AUTHORED},
         "embedded_protocol_sources_sha256": hashlib.sha256(protocol).hexdigest(),
-        "preparation": {"generated_file": str(work / "proto_runtime.inc"), "source": "Four exact source literals (lib/proto, with lib/crypto/sha256-kernel.coax before fingerprint.coax), with the normal raw-string delimiters."},
+        "preparation": {"generated_file": str(work / "proto_runtime.inc"),
+                        "source": "Four pure-C11 byte-array literals (lib/proto, with lib/crypto/sha256-kernel.coax before fingerprint.coax)."},
         "commands": commands, "command_count": len(commands), "shared_wall_budget_seconds": WALL_BUDGET_SECONDS,
         "normal_rebuild_command": "coax/build.sh", "normal_rebuild_executed": False,
-        "scope": "Focused checked-in-seed reconstruction and C/header fixed point, not the complete normal release/cache/provenance qualification.",
+        "scope": "Focused checked-in pure-C11 seed reconstruction and C/header fixed point, not the complete normal release/cache/provenance qualification.",
         "source_writes": False, "cache_or_installed_release_published": False,
     }
     return plan, protocol
@@ -235,8 +250,6 @@ def stop_process(process):
         return
     try:
         if os.name == "posix":
-            # The driver may already have exited while its compiler children
-            # remain in the new session's process group.
             os.killpg(process.pid, signal.SIGKILL)
         elif process.poll() is None:
             process.kill()
@@ -256,7 +269,7 @@ def execute(plan, protocol, started):
     write_record(work, record)
     (work / "proto_runtime.inc").write_bytes(protocol)
     deadline = started + WALL_BUDGET_SECONDS
-    environment = dict(os.environ)
+    environment = {**os.environ, "COAX_SERVE": "0"}
     try:
         for command in plan["commands"]:
             remaining = deadline - time.monotonic()
@@ -298,10 +311,10 @@ def execute(plan, protocol, started):
         if record["input_fingerprint_before"] != record["input_fingerprint_after"]:
             raise BootstrapError("compiler source inputs changed during reconstruction")
         record["compiler_version"] = (work / "final-version.stdout").read_text().strip()
-        record["artifacts"] = {name: sha(work / name) for name in ("stage0", "proto_importer.c", "proto_importer.h",
-                                "proto_importer.o", "coax", "rebuilt.c", "rebuilt.h")}
+        record["artifacts"] = {name: sha(work / name) for name in ("stage0", "coax-driver.c", "coax-driver.h",
+                                "coax-driver.o", "coax", "rebuilt.c", "rebuilt.h")}
         record["compiler_binary_path"] = str(work / "coax")
-        record["fixed_points"] = {"compiler_graph_c": True, "compiler_graph_header": True,
+        record["fixed_points"] = {"compiler_driver_c": True, "compiler_driver_header": True,
                                   "checked_in_parser_seed_c_and_header": True, "checked_in_checker_seed_c_and_header": True}
         record["passed"] = True
     except BaseException as error:

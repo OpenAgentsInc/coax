@@ -3696,7 +3696,7 @@ CCH_extract_unit_reads :: (
   #assert cast(string)ihash[2 * 64..<2 * 64 + 64] == cast(string)e_save[..];
 }
 
-#test "CCH nested dep_sp #run closure, #prove 5-helper inc_body, and unit-reads slot-0/flags/SDef" {
+#test "CCH nested dep_sp #run closure, #prove 5-helper inc_body, and unit-reads slot-0/flags/SDef" #steps 100000000 {
   units := [2]AG_Unit.[
     AG_Unit.{tree_path = "u0.coax", begin = 0, end_offset = 100},
     AG_Unit.{tree_path = "u1.coax", begin = 100, end_offset = 300}

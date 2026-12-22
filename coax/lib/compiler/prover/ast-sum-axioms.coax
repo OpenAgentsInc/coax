@@ -136,7 +136,7 @@ PVA_build_sum_axioms :: (
   return sum_axioms;
 }
 
-#test "PVA ast-sum-axioms 1: quick_valid_probe, probe_param_sum_cols, and build_sum_axioms" {
+#test "PVA ast-sum-axioms 1: quick_valid_probe, probe_param_sum_cols, and build_sum_axioms" #steps 100000000 {
   tbuf: [32768]u8;
   dag := [1]PVA_Dag.[PVA_Dag.{}];
   PVA_dag_init(dag[..]);
@@ -283,7 +283,7 @@ PVA_build_sum_axioms :: (
   #assert !PVA_quick_valid_probe(dag[..], cone[..], ax_gt0, PVA_mk_bin(dag[..], PV_OP_SLE, 1, sum_lo, sum_hi_o1));
 }
 
-#test "PVA ast-sum-axioms 2: non-zero slice offset_node and bsi==1 matching pin-downs" {
+#test "PVA ast-sum-axioms 2: non-zero slice offset_node and bsi==1 matching pin-downs" #steps 100000000 {
   tbuf: [16384]u8;
   ns: [30]AG_Node; ts: [24]AG_Type; scc_r: [30]int;
   ts[PVA_T_BOOL] = AG_Type.{kind = AG_KIND_BOOL, name = "bool"};

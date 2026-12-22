@@ -2,6 +2,7 @@
 # Coax owns metadata/validation/rendering. This adapter compiles it, transports
 # its fixed output bundle and compares/writes files. No Python build dependency.
 set -euo pipefail
+export LC_ALL=C
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 mode=${1:---check}; [[ $mode == --check || $mode == --write ]] || { echo 'usage: scripts/coax-release.sh --check|--write [--binary FILE]' >&2; exit 2; }
@@ -9,31 +10,90 @@ shift || true
 binary=""
 if [[ $# != 0 ]]; then [[ $# == 2 && $1 == --binary ]] || exit 2; binary=$2; fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/coax-release.XXXXXX")
-trap 'find "$work" -depth -delete' EXIT
+trap 'rc=$?; find "$work" -depth -delete; exit "$rc"' EXIT
+sha() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'
+  else sha256sum | awk '{print $1}'; fi
+}
 compiler=${COAX_RELEASE_COMPILER:-$root/coax/bin/coax}
 # This executable runs during Xcode builds too. The generated catalogue is a
 # host tool, never an iPhone/Simulator binary, even under an inherited SDKROOT.
 host_flags=()
+sys_libs=(-lm -pthread)
 if [[ $(uname -s) == Darwin ]]; then
   export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
   unset IPHONEOS_DEPLOYMENT_TARGET
   host_flags=(-target "${COAX_HOST_TARGET:-$(uname -m)-apple-macosx11.0}")
+  sys_libs=(-lm)
 elif [[ -n ${COAX_HOST_TARGET:-} ]]; then host_flags=(-target "$COAX_HOST_TARGET"); fi
 if [[ ! -x $compiler ]]; then
-  # Bootstrap only a temporary generator frontend, never publish an unchecked
-  # compiler. The checked-in header is the release seed for this first stage.
-  mkdir -p "$work/seed"
-  for part in budget check-domains profiles mutation-schedule lexer parser checker sources errors-pass verify-pass jobs-pass trap-elide cli-args-pass diagnostics-pass emit-c-pass eval-pass manifest-pass; do
-    "${CC:-cc}" -std=c11 -O1 "${host_flags[@]}" -c "coax/bootstrap/$part.c" -o "$work/seed/$part.o"
-  done
-  "${CC:-cc}" -std=c11 -O1 "${host_flags[@]}" -c "coax/src/host_shim.c" -o "$work/seed/host_shim.o"
-  : > "$work/proto_runtime.inc"
-  "${CXX:-c++}" -std=c++20 -O1 "${host_flags[@]}" -DCOAX_BOOTSTRAP_IMPORTER -I coax/bootstrap -I "$work" coax/src/main.cpp "$work/seed/host_shim.o" "$work/seed/check-domains.o" "$work/seed/mutation-schedule.o" "$work/seed/budget.o" "$work/seed/profiles.o" "$work/seed/lexer.o" "$work/seed/parser.o" "$work/seed/checker.o" "$work/seed/sources.o" "$work/seed/errors-pass.o" "$work/seed/verify-pass.o" "$work/seed/jobs-pass.o" "$work/seed/trap-elide.o" "$work/seed/cli-args-pass.o" "$work/seed/diagnostics-pass.o" "$work/seed/emit-c-pass.o" "$work/seed/eval-pass.o" "$work/seed/manifest-pass.o" -o "$work/stage0"
+  # Bootstrap only a temporary pure-C11 generator frontend, never publish an
+  # unchecked compiler. The checked-in header is the release seed for stage0.
+  mkdir -p "$work/seed/parts"
+  ids="$(awk -v dir="$work/seed/parts" -v base="driver" '
+    /^\/\* coax-unit [A-Za-z0-9]+ \*\/$/ { if (f) close(f); f = dir "/" base ".u" $3 ".c"; print "#include \"" base ".prelude.h\"" > f; print $3; next }
+    { if (f) print > f; else print > (dir "/" base ".prelude.h") }' "coax/bootstrap/coax-driver.c")"
+  seed_objs=()
+  seed_pids=()
+  if [[ -z "$ids" ]]; then
+    "${CC:-cc}" -std=c11 -O1 -w -ffp-contract=off "${host_flags[@]}" -c "coax/bootstrap/coax-driver.c" -o "$work/seed/coax-driver.o" &
+    seed_pids+=("$!")
+    seed_objs+=("$work/seed/coax-driver.o")
+  else
+    for id in $ids; do
+      "${CC:-cc}" -std=c11 -O1 -w -ffp-contract=off "${host_flags[@]}" -I "$work/seed/parts" -c "$work/seed/parts/driver.u$id.c" -o "$work/seed/driver.u$id.o" &
+      seed_pids+=("$!")
+      seed_objs+=("$work/seed/driver.u$id.o")
+    done
+  fi
+  "${CC:-cc}" -std=c11 -O1 "${host_flags[@]}" -DCOAX_PURE_C11_DRIVER -I coax/bootstrap -I coax/src -c "coax/src/host_shim.c" -o "$work/seed/host_shim.o" &
+  seed_pids+=("$!")
+  for pid in "${seed_pids[@]}"; do wait "$pid"; done
+  "${CC:-cc}" -std=c11 -O1 "${host_flags[@]}" "$work/seed/host_shim.o" "${seed_objs[@]}" "${sys_libs[@]}" -o "$work/stage0"
   compiler=$work/stage0
 fi
-"$compiler" c "$root/coax/release.coax" > "$work/catalogue.c"
-"${CC:-cc}" -std=c11 -O1 -w -ffp-contract=off "${host_flags[@]}" "$work/catalogue.c" -lm -o "$work/catalogue"
-"$work/catalogue" > "$work/bundle"
+
+# Cache the compiled catalogue and changelog C11 binaries by exact SHA-256 of
+# the compiler, their Coax/C sources, and target flags; both still run fresh
+# against the working tree's markdown and Git history on every invocation.
+tool_cache="${COAX_RELEASE_TOOL_CACHE:-${HOME:-/tmp}/.cache/coax-release-tools}"
+mkdir -p "$tool_cache" 2>/dev/null || tool_cache=""
+compiler_ver="$("$compiler" version 2>/dev/null || true)"
+tool_key=""
+if [[ -n "$tool_cache" ]]; then
+  tool_key="$({
+    printf 'coax-release-tools-v1\0%s\0%s\0%s\0' "$(sha < "$compiler")" "$compiler_ver" "${host_flags[*]}"
+    printf '%s\0' "$("${CC:-cc}" --version)"
+    for f in coax/release.coax coax/release-model.coax coax/changelog.coax coax/changelog-model.coax coax/changelog-bridge.c; do
+      printf '%s\0%s\0' "$f" "$(sha < "$root/$f")"
+    done
+  } | sha)"
+fi
+cat_bin="$work/catalogue"
+chg_bin="$work/changelog"
+if [[ -n "$tool_key" && -x "$tool_cache/$tool_key.catalogue" && -x "$tool_cache/$tool_key.changelog" ]]; then
+  cat_bin="$tool_cache/$tool_key.catalogue"
+  chg_bin="$tool_cache/$tool_key.changelog"
+else
+  (
+    COAX_SERVE=0 "$compiler" c "$root/coax/release.coax" > "$work/catalogue.c"
+    "${CC:-cc}" -std=c11 -O1 -w -ffp-contract=off "${host_flags[@]}" "$work/catalogue.c" -lm -o "$work/catalogue"
+  ) &
+  pid_cat=$!
+  (
+    COAX_SERVE=0 "$compiler" c "$root/coax/changelog.coax" --library --header "$work/changelog.h" > "$work/changelog.c"
+    "${CC:-cc}" -std=c11 -O1 -w -ffp-contract=off "${host_flags[@]}" -I "$work" "$work/changelog.c" "$root/coax/changelog-bridge.c" -lm -o "$work/changelog"
+  ) &
+  pid_chg=$!
+  wait "$pid_cat"
+  wait "$pid_chg"
+  if [[ -n "$tool_key" ]]; then
+    cp "$work/catalogue" "$tool_cache/.$tool_key.cat.$$" 2>/dev/null && mv "$tool_cache/.$tool_key.cat.$$" "$tool_cache/$tool_key.catalogue" 2>/dev/null || true
+    cp "$work/changelog" "$tool_cache/.$tool_key.chg.$$" 2>/dev/null && mv "$tool_cache/.$tool_key.chg.$$" "$tool_cache/$tool_key.changelog" 2>/dev/null || true
+  fi
+fi
+
+"$cat_bin" > "$work/bundle"
 mkdir -p "$work/outputs"
 awk -v dest="$work/outputs" '
 BEGIN {
@@ -82,9 +142,7 @@ if [[ $(git rev-parse --show-toplevel 2>/dev/null || true) == "$root" ]]; then
     [[ $observed != "$version" ]] || release_commit=$candidate
   fi
 fi
-"$compiler" c "$root/coax/changelog.coax" --library --header "$work/changelog.h" > "$work/changelog.c"
-"${CC:-cc}" -std=c11 -O1 -w -ffp-contract=off "${host_flags[@]}" -I "$work" "$work/changelog.c" "$root/coax/changelog-bridge.c" -lm -o "$work/changelog"
-"$work/changelog" "$root/coax/CHANGELOG.md" "$version" "$release_commit" "$mode" > "$work/outputs/coax_CHANGELOG.md"
+"$chg_bin" "$root/coax/CHANGELOG.md" "$version" "$release_commit" "$mode" > "$work/outputs/coax_CHANGELOG.md"
 files+=(coax/CHANGELOG.md)
 if [[ -n $binary ]]; then
   "$binary" status --json > "$work/binary.json"

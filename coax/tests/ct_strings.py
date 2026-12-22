@@ -98,17 +98,12 @@ class StringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='coax-strings-asan-') as d:
             directory = Path(d)
             exe = directory / 'strings-test'
-            runtime = os.environ.get('COAX_TEST_RUNTIME_DIR', str(ROOT / 'bin'))
-            # The whole compiler under ASan/UBSan is minutes on a busy build host:
-            # each unit's object is kept by what it is made from, and the units
-            # compile side by side (sanitized_build.py, #13145).
+            cc = os.environ.get('CC', 'cc')
             flags = ['-O1', '-g', '-fsanitize=address,undefined']
-            units = [('cc', ['-std=c11', *flags], ROOT / 'bootstrap' / (name + '.c'))
-                     for name in ('budget', 'check-domains', 'profiles', 'mutation-schedule', 'lexer', 'parser', 'checker', 'sources', 'errors-pass', 'verify-pass', 'jobs-pass', 'trap-elide', 'cli-args-pass', 'diagnostics-pass', 'emit-c-pass', 'eval-pass', 'manifest-pass')]
-            units.append(('cc', ['-std=c11', *flags], ROOT / 'src/host_shim.c'))
-            units.insert(0, ('c++', ['-std=c++20', *flags, '-DCOAX_BOOTSTRAP_IMPORTER', '-I', ROOT / 'bootstrap', '-I', runtime],
-                             ROOT / 'tests/ct_strings.cpp'))
-            SB.link('c++', flags, SB.objects(units), exe)
+            units = [(cc, ['-std=c11', *flags, '-I', ROOT / 'bootstrap', '-I', ROOT / 'tests'], ROOT / 'tests/ct_strings.c'),
+                     (cc, ['-std=c11', *flags], ROOT / 'bootstrap/eval-pass.c'),
+                     (cc, ['-std=c11', *flags], ROOT / 'bootstrap/budget.c')]
+            SB.link(cc, [*flags, '-lm'], SB.objects(units), exe)
             result = SB.run([exe], 180, check=False, text=True, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
             self.assertEqual(result.returncode, 0, result.stderr)
 

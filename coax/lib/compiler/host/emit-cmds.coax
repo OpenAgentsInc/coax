@@ -1,0 +1,3608 @@
+// Pure-Coax host emission, inspection, translation-validation, native build/run,
+// and JSON/table report orchestration for the Coax CLI driver (R25, #34).
+
+HEM_is_meta_struct :: (nd: AG_Node) -> bool #effects(reads, traps) {
+  if nd.origin != 0 || nd.end_offset != 0 { return false; }
+  return nd.name == "CoaxU64Product" || nd.name == "CoaxTypeInfo" ||
+         nd.name == "CoaxFieldInfo" || nd.name == "CoaxEnumInfo";
+}
+
+HEM_say_errors :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState) #effects(foreign, io, reads, writes, traps) {
+  if ds[0].error_count <= 0 || ds[0].json_errors || ds[0].quiet { return; }
+  cnt_s := HIO_u64_str(mem, ar, cast(u64)ds[0].error_count);
+  suf := ifx ds[0].error_count == 1 then " error\n" else " errors\n";
+  HIO_err(mem, ar, HIO_cat2(mem, ar, cnt_s, suf));
+}
+
+HEM_prepend_provenance :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, body: string) -> string #effects(reads, writes, traps) {
+  if src.prov_count <= 0 { return body; }
+  tot := body.count;
+  for i: 0..<src.prov_count { tot += src.provenance[i].count + 1; }
+  dst := HIO_bytes(mem, ar, tot);
+  if ar[0].need_grow { return ""; }
+  pos := 0;
+  for i: 0..<src.prov_count {
+    ln := src.provenance[i];
+    for k: 0..<ln.count { dst[pos + k] = ln[k]; }
+    pos += ln.count;
+    dst[pos] = '\n';
+    pos += 1;
+  }
+  for k: 0..<body.count { dst[pos + k] = body[k]; }
+  return cast(string)dst[0..<tot];
+}
+
+HEM_write_or_stdout :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, out_path: string, data: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  if out_path.count == 0 {
+    if data.count > 0 { _ = HIO_out_bytes(HIO_str_to_bytes(mem, ar, data)); }
+    return !ar[0].need_grow;
+  }
+  if HIO_write_file(mem, ar, out_path, data, 420) { return true; }
+  if !ar[0].need_grow { HIO_err_ln3(mem, ar, "coax: cannot write '", out_path, "'"); }
+  return false;
+}
+
+HEM_paths_alias :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, a: string, b: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  if a.count == 0 || b.count == 0 { return false; }
+  if a == b { return true; }
+  ra := HIO_realpath(mem, ar, a, true);
+  rb := HIO_realpath(mem, ar, b, true);
+  if ar[0].need_grow { return false; }
+  if ra.ok && rb.ok && ra.val == rb.val { return true; }
+  ab := HIO_str_to_bytes(mem, ar, a);
+  bb := HIO_str_to_bytes(mem, ar, b);
+  if ar[0].need_grow { return false; }
+  ma: [7] s64;
+  mb: [7] s64;
+  if cxhost_file_meta(ab, 1, ma[..]) == 0 && cxhost_file_meta(bb, 1, mb[..]) == 0 {
+    return ma[4] == mb[4] && ma[5] == mb[5];
+  }
+  return false;
+}
+
+HEM_make_mkdtemp :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, prefix_leaf: string) -> string #effects(foreign, io, reads, writes, traps) {
+  td := HIO_getenv_or(mem, ar, "TMPDIR", "/tmp");
+  sep := ifx td.count > 0 && td[td.count - 1] == '/' then "" else "/";
+  pfx := HIO_cat3(mem, ar, td, sep, prefix_leaf);
+  pb := HIO_str_to_bytes(mem, ar, pfx);
+  dst := HIO_bytes(mem, ar, pfx.count + 16);
+  if ar[0].need_grow { return ""; }
+  n := cxhost_mkdtemp_bytes(pb, dst);
+  if n <= 0 { return ""; }
+  return cast(string)dst[0..<cast(int)n];
+}
+
+HEM_rm_rf :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, dir: string) #effects(foreign, io, reads, writes, traps) {
+  if dir.count == 0 { return; }
+  db := HIO_str_to_bytes(mem, ar, dir);
+  if !ar[0].need_grow { _ = cxhost_rm_rf_bytes(db); }
+}
+
+HEM_collect_emitted_procs :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts) -> [] int #effects(foreign, io, reads, writes, traps) {
+  env := HFE_build_ecd_env(mem, ar, ds, src, f, opts, false, "");
+  pids := HIO_ints(mem, ar, ifx f[0].procs.count > 0 then f[0].procs.count else 1);
+  if ar[0].need_grow { return pids[0..<0]; }
+  st: [1] ECD_State;
+  em_st: [1] ECB_State;
+  scale := 1;
+  b_mark := ar[0].byte_pos; i_mark := ar[0].int_pos; bl_mark := ar[0].bool_pos; s_mark := ar[0].str_pos;
+  while scale <= 64 {
+    ar[0].byte_pos = b_mark; ar[0].int_pos = i_mark; ar[0].bool_pos = bl_mark; ar[0].str_pos = s_mark;
+    w := HFE_make_ecd_work(mem, ar, src, env, st[..], em_st[..], scale);
+    if ar[0].need_grow { return pids[0..<0]; }
+    ECD_compute_emitted(env, w, env.opts, w.bool_c);
+    if !st[0].overflow {
+      cnt := 0;
+      for pid: f[0].procs {
+        if pid > 0 && pid < w.bool_c.count && w.bool_c[pid] {
+          pids[cnt] = pid;
+          cnt += 1;
+        }
+      }
+      return pids[0..<cnt];
+    }
+    scale *= 2;
+  }
+  return pids[0..<0];
+}
+
+HEM_freestanding_admit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts) -> bool #effects(foreign, io, reads, writes, traps) {
+  pin: [1] HFE_PassInput;
+  if !HFE_build_pass_input(mem, ar, src, f, false, pin[..]) { return false; }
+  active := HEM_collect_emitted_procs(mem, ar, ds, src, f, opts);
+  tvis := HIO_bools(mem, ar, ifx f[0].ag_type_cnt > 0 then f[0].ag_type_cnt else 1);
+  if ar[0].need_grow { return false; }
+  dcap := 64;
+  dbcap := 8192;
+  for _att: 0..<10 {
+    if !HIO_require(ar, CDRV_F_CNP_DIAGS, mem.cnp_diags.count, dcap) { return false; }
+    dbuf := HIO_bytes(mem, ar, dbcap);
+    if ar[0].need_grow { return false; }
+    for i: 0..<tvis.count { tvis[i] = false; }
+    res := EFF_freestanding_admit(
+      mem.ag_types[0..<f[0].ag_type_cnt], mem.ag_nodes[0..<f[0].ag_node_cnt],
+      pin[0].units, pin[0].gens, f[0].structs, f[0].unions, f[0].constants,
+      active, opts.no_float, tvis, mem.cnp_diags[0..<dcap], dbuf
+    );
+    if !res.overflow {
+      if res.diag_count > 0 { HFE_emit_cnp_diags(mem, ar, ds, src, mem.cnp_diags[0..<dcap], res.diag_count, dbuf); }
+      return res.ok;
+    }
+    dcap *= 2;
+    dbcap *= 2;
+  }
+  return false;
+}
+
+HEM_bpf_admit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts) -> bool #effects(foreign, io, reads, writes, traps) {
+  pin: [1] HFE_PassInput;
+  if !HFE_build_pass_input(mem, ar, src, f, false, pin[..]) { return false; }
+  active := HEM_collect_emitted_procs(mem, ar, ds, src, f, opts);
+  ncnt := f[0].ag_node_cnt;
+  np := ifx active.count > 0 then active.count else 1;
+  iblk := HIO_ints(mem, ar, ncnt + np * 2 + 4);
+  tvis := HIO_bools(mem, ar, ifx f[0].ag_type_cnt > 0 then f[0].ag_type_cnt else 1);
+  if ar[0].need_grow { return false; }
+  ecap := ifx np * 8 > 256 then np * 8 else 256;
+  dcap := 64;
+  dbcap := 8192;
+  for _att: 0..<10 {
+    if !HIO_require(ar, CDRV_F_EF_EDGES, mem.ef_edges.count, ecap) ||
+       !HIO_require(ar, CDRV_F_AG_LOCS, mem.ag_locs.count, pin[0].units.count + ecap) ||
+       !HIO_require(ar, CDRV_F_CNP_DIAGS, mem.cnp_diags.count, dcap) {
+      return false;
+    }
+    bblk := HIO_bytes(mem, ar, np + dbcap);
+    if ar[0].need_grow { return false; }
+    for i: 0..<tvis.count { tvis[i] = false; }
+    for i: 0..<np { bblk[i] = 0; }
+    elocs := mem.ag_locs[pin[0].units.count ..< pin[0].units.count + ecap];
+    res := EFF_bpf_admit(
+      mem.ag_types[0..<f[0].ag_type_cnt], mem.ag_nodes[0..<ncnt],
+      pin[0].units, pin[0].gens, f[0].structs, f[0].unions, f[0].constants,
+      active, iblk[0..<ncnt], tvis, mem.ef_edges[0..<ecap], elocs,
+      iblk[ncnt ..< ncnt + np], iblk[ncnt + np ..< ncnt + np * 2],
+      bblk[0..<np], mem.cnp_diags[0..<dcap], bblk[np ..< np + dbcap]
+    );
+    if !res.overflow {
+      if res.diag_count > 0 { HFE_emit_cnp_diags(mem, ar, ds, src, mem.cnp_diags[0..<dcap], res.diag_count, bblk[np ..< np + dbcap]); }
+      return res.ok;
+    }
+    ecap *= 2;
+    dcap *= 2;
+    dbcap *= 2;
+  }
+  return false;
+}
+
+HEM_sandbox_stem :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, input_path: string, out_path: string) -> string #effects(reads, writes, traps) {
+  return HIO_dup_str(mem, ar, DPL_sandbox_stem(input_path, out_path));
+}
+
+HEM_report_inv_err :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, label: string, noun: string, selected: string, status: int, code_val: int) #effects(foreign, io, reads, writes, traps) {
+  if status == 2 {
+    p0 := HIO_cat4(mem, ar, "coax: ", label, " procedure '", selected);
+    HIO_err(mem, ar, HIO_cat2(mem, ar, p0, "' was not found\n"));
+    return;
+  }
+  vs := HIO_u64_str(mem, ar, cast(u64)(ifx code_val >= 0 then code_val else 0 - code_val));
+  msg := HIO_cat4(mem, ar, "coax: ", noun, " refused graph/capacity status ", ifx code_val < 0 then HIO_cat2(mem, ar, "-", vs) else vs);
+  HIO_err_ln2(mem, ar, msg, "");
+}
+
+HEM_effects_report :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, selected: string, out_text: [] string) -> bool #effects(foreign, io, reads, writes, traps) {
+  pin: [1] HFE_PassInput;
+  facts: [1] HFE_PassFacts;
+  if !HFE_build_pass_input(mem, ar, src, f, true, pin[..]) || !HFE_collect_pass_facts(mem, ar, f, pin[0], false, facts[..]) { return false; }
+  scnt := [1] int.[0];
+  ivcnt := [1] int.[0];
+  _ = HFE_run_cnp(mem, ar, ds, src, f, pin[0], opts, false, scnt[..], ivcnt[..]);
+  n := ifx facts[0].procs.count > 0 then facts[0].procs.count else 1;
+  iblk := HIO_ints(mem, ar, n * 5 + 9);
+  if ar[0].need_grow { return false; }
+  cap := 65536;
+  while cap <= 268435456 {
+    obuf := HIO_bytes(mem, ar, cap);
+    if ar[0].need_grow { return false; }
+    rr := EFR_render_effects(
+      mem.ag_nodes[0..<f[0].ag_node_cnt], pin[0].units, pin[0].unit_shas,
+      pin[0].first_lines, pin[0].gens, f[0].procs, f[0].generics,
+      facts[0].procs, facts[0].edges, facts[0].edge_locs, facts[0].sites, facts[0].site_locs,
+      mem.cnp_sums[0..<scnt[0]], mem.cnp_intervals[0..<ivcnt[0]],
+      opts.wrapping, selected, iblk[0..<n], iblk[n ..< n * 2], iblk[n * 2 ..< n * 3],
+      iblk[n * 3 ..< n * 4], iblk[n * 4 ..< n * 5], iblk[n * 5 ..< n * 5 + 9], obuf
+    );
+    if rr.status == 0 {
+      if out_text.count > 0 { out_text[0] = cast(string)obuf[0..<rr.byte_len]; }
+      return true;
+    }
+    if rr.status != 1 {
+      HEM_report_inv_err(mem, ar, "effects", "effects inventory", selected, rr.status, rr.byte_len);
+      return false;
+    }
+    cap *= 2;
+  }
+  return false;
+}
+
+HEM_prep_trust_grants :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, ver_out: [] string) -> [] string #effects(foreign, reads, writes, traps) {
+  ver_out[0] = HIO_embedded(mem, ar, 0);
+  upkgs := HIO_strs(mem, ar, ifx src.unit_count > 0 then src.unit_count else 1);
+  if ar[0].need_grow || !HIO_require(ar, CDRV_F_EFR_GRANTS, mem.efr_grants.count, src.pkg_count + 1) {
+    return upkgs[0..<0];
+  }
+  for u: 0..<src.unit_count {
+    hu := src.units[u];
+    upkgs[u] = ifx hu.pkg_cnt > 0 then src.unit_pkgs[hu.pkg_off] else "";
+  }
+  for p: 0..<src.pkg_count {
+    pe := src.pkgs[p];
+    mem.efr_grants[p] = EFR_PkgGrant.{
+      name = pe.name, path = pe.dir, allow_foreign = pe.allow_foreign,
+      has_foreign_symbols = pe.has_foreign_symbols, sym_offset = pe.sym_offset, sym_count = pe.sym_count
+    };
+  }
+  return upkgs[0..<src.unit_count];
+}
+
+HEM_call_efr_trust :: (
+  types: [] const AG_Type, nodes: [] const AG_Node, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts,
+  pin: HFE_PassInput, facts: HFE_PassFacts, isc: [] const bool, upkgs: [] const string,
+  grants: [] const EFR_PkgGrant, sums: [] const CNP_ProcSummary,
+  selected: string, ver: string, comp_sha: string,
+  n: int, nu: int, pcap: int, scap: int, sigcap: int, ocap: int,
+  iblk: [] int, bblk: [] bool, sblk: [] string, b2: [] u8,
+  spans: [] EFR_Span, eqs: [] EFR_EqMutant
+) -> EFR_RenderResult #effects(reads, writes, traps) {
+  fw_off := n * 9 + 9 + nu;
+  return EFR_render_trust_with_packages(
+    types, nodes, pin.units, pin.unit_texts, pin.unit_shas, upkgs,
+    grants, src.pkg_syms[0..<src.pkg_sym_count],
+    pin.first_lines, pin.gens, facts.procs, isc, facts.edges, facts.sites,
+    sums, f[0].library, opts.wrapping, selected, ver, comp_sha,
+    iblk[0..<n], iblk[n ..< n * 2], iblk[n * 2 ..< n * 3], iblk[n * 3 ..< n * 4],
+    iblk[n * 4 ..< n * 5], iblk[n * 5 ..< n * 5 + 9], bblk[0..<n],
+    iblk[n * 5 + 9 ..< n * 6 + 9], bblk[n ..< n * 2],
+    iblk[n * 6 + 9 ..< n * 7 + 9], iblk[n * 7 + 9 ..< n * 8 + 9], iblk[fw_off ..< fw_off + pcap],
+    iblk[n * 8 + 9 ..< n * 9 + 9], iblk[n * 9 + 9 ..< fw_off],
+    sblk[0..<scap], sblk[scap ..< scap * 2], b2[0..<sigcap],
+    spans, eqs, b2[sigcap ..< sigcap + ocap]
+  );
+}
+
+HEM_alloc_trust_scratch :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ilen: int, blen: int, slen: int, ylen: int,
+  i_out: [] [] int, b_out: [] [] bool, s_out: [] [] string, y_out: [] [] u8
+) -> bool #effects(reads, writes, traps) {
+  i_out[0] = HIO_ints(mem, ar, ilen);
+  b_out[0] = HIO_bools(mem, ar, blen);
+  s_out[0] = HIO_strs(mem, ar, slen);
+  y_out[0] = HIO_bytes(mem, ar, ylen);
+  if ar[0].need_grow { return false; }
+  for i: 0..<blen { b_out[0][i] = false; }
+  return true;
+}
+
+HEM_trust_attempt :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts,
+  pin: HFE_PassInput, facts: HFE_PassFacts, isc: [] const bool, sum_cnt: int, upkgs: [] const string,
+  selected: string, ver: string, comp_sha: string,
+  n: int, nu: int, pcap: int, scap: int, spcap: int, eqcap: int, sigcap: int, ocap: int,
+  err_code_out: [] int, out_text: [] string
+) -> int #effects(reads, writes, traps) {
+  if !HIO_require(ar, CDRV_F_EFR_SPANS, mem.efr_spans.count, spcap) ||
+     !HIO_require(ar, CDRV_F_EFR_EQS, mem.efr_eqs.count, eqcap) {
+    return -1;
+  }
+  io: [1] [] int; bo: [1] [] bool; so: [1] [] string; yo: [1] [] u8;
+  if !HEM_alloc_trust_scratch(mem, ar, n * 9 + 9 + nu + pcap, n * 2, scap * 2, sigcap + ocap, io[..], bo[..], so[..], yo[..]) {
+    return -1;
+  }
+  rr := HEM_call_efr_trust(
+    mem.ag_types[0..<f[0].ag_type_cnt], mem.ag_nodes[0..<f[0].ag_node_cnt], src, f, opts,
+    pin, facts, isc, upkgs, mem.efr_grants[0..<src.pkg_count], mem.cnp_sums[0..<sum_cnt],
+    selected, ver, comp_sha, n, nu, pcap, scap, sigcap, ocap,
+    io[0], bo[0], so[0], yo[0], mem.efr_spans[0..<spcap], mem.efr_eqs[0..<eqcap]
+  );
+  if rr.status == 0 {
+    if out_text.count > 0 { out_text[0] = cast(string)yo[0][sigcap ..< sigcap + rr.byte_len]; }
+    return 0;
+  }
+  if rr.status != 1 {
+    err_code_out[0] = rr.byte_len;
+    return -2 - rr.status;
+  }
+  return 1;
+}
+
+HEM_trust_loop :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts,
+  pin: HFE_PassInput, facts: HFE_PassFacts, isc: [] const bool, sum_cnt: int, upkgs: [] const string,
+  selected: string, ver: string, comp_sha: string, out_text: [] string
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  n := ifx facts.procs.count > 0 then facts.procs.count else 1;
+  nu := ifx pin.units.count > 0 then pin.units.count else 1;
+  pcap := ifx n * 8 > 256 then n * 8 else 256;
+  scap := ifx n * 2 > 256 then n * 2 else 256;
+  spcap := ifx n > 64 then n else 64;
+  eqcap := 256;
+  sigcap := 4096;
+  ocap := 65536;
+  ecode := [1] int.[0];
+  for _att: 0..<12 {
+    st := HEM_trust_attempt(mem, ar, src, f, opts, pin, facts, isc, sum_cnt, upkgs, selected, ver, comp_sha, n, nu, pcap, scap, spcap, eqcap, sigcap, ocap, ecode[..], out_text);
+    if st == 0 { return true; }
+    if st == -1 { return false; }
+    if st <= -2 {
+      HEM_report_inv_err(mem, ar, "trust", "trust manifest", selected, -2 - st, ecode[0]);
+      return false;
+    }
+    pcap *= 2; scap *= 2; spcap *= 2; eqcap *= 2; sigcap *= 2; ocap *= 2;
+  }
+  return false;
+}
+
+HEM_trust_report :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, selected: string, out_text: [] string) -> bool #effects(foreign, io, reads, writes, traps) {
+  pin: [1] HFE_PassInput;
+  facts: [1] HFE_PassFacts;
+  if !HFE_build_pass_input(mem, ar, src, f, true, pin[..]) || !HFE_collect_pass_facts(mem, ar, f, pin[0], false, facts[..]) { return false; }
+  isc := HFE_mark_check_nodes(mem, ar, f);
+  scnt := [1] int.[0];
+  empty_i: [1] int;
+  _ = HFE_run_cnp(mem, ar, ds, src, f, pin[0], opts, false, scnt[..], empty_i[0..<0]);
+  comp_sha := HCC_compiler_hash(mem, ar, cc_st);
+  ver: [1] string;
+  upkgs := HEM_prep_trust_grants(mem, ar, src, ver[..]);
+  if ar[0].need_grow { return false; }
+  return HEM_trust_loop(mem, ar, src, f, opts, pin[0], facts[0], isc, scnt[0], upkgs, selected, ver[0], comp_sha, out_text);
+}
+
+HEM_sandbox_loop :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, f: [] HFE_File, opts: HFE_EmitOpts,
+  pin: HFE_PassInput, facts: HFE_PassFacts, isc: [] const bool,
+  stem: string, ver: string, comp_sha: string, trust_json: string, out3: [] string
+) -> bool #effects(reads, writes, traps) {
+  n := ifx facts.procs.count > 0 then facts.procs.count else 1;
+  iblk := HIO_ints(mem, ar, n * 9 + 9);
+  bblk := HIO_bools(mem, ar, n * 2);
+  if ar[0].need_grow { return false; }
+  sym_scr: [256] SBE_SymInsn;
+  bpf_scr: [256] SBE_BpfInsn;
+  ecnt := facts.edges.count;
+  scnt := facts.sites.count;
+  pcap := ifx n * 8 > 256 then n * 8 else 256;
+  stcap := 256;
+  jcap := 32768;
+  hcap := 131072;
+  sbcap := 8192;
+  for _att: 0..<10 {
+    if !HIO_require(ar, CDRV_F_EF_EDGES, mem.ef_edges.count, ecnt * 2 + 4) ||
+       !HIO_require(ar, CDRV_F_EF_SITES, mem.ef_sites.count, scnt * 2 + 4) {
+      return false;
+    }
+    fw_pool := HIO_ints(mem, ar, pcap);
+    sblk := HIO_strs(mem, ar, stcap * 2);
+    b2 := HIO_bytes(mem, ar, jcap + hcap + sbcap);
+    if ar[0].need_grow { return false; }
+    for i: 0 ..< n * 2 { bblk[i] = false; }
+    ecopy := mem.ef_edges[ecnt ..< ecnt * 2];
+    scopy := mem.ef_sites[scnt ..< scnt * 2];
+    for i: 0..<ecnt { ecopy[i] = facts.edges[i]; }
+    for i: 0..<scnt { scopy[i] = facts.sites[i]; }
+    res := SBE_synthesize_artifacts(
+      mem.ag_nodes[0..<f[0].ag_node_cnt], pin.units, pin.first_lines, pin.gens,
+      isc, facts.procs, ecopy, scopy, f[0].library, opts.wrapping,
+      stem, ver, comp_sha, trust_json,
+      iblk[0..<n], iblk[n ..< n * 2], iblk[n * 2 ..< n * 3], iblk[n * 3 ..< n * 4],
+      iblk[n * 4 ..< n * 5], iblk[n * 5 ..< n * 5 + 9], bblk[0..<n],
+      iblk[n * 5 + 9 ..< n * 6 + 9], bblk[n ..< n * 2],
+      iblk[n * 6 + 9 ..< n * 7 + 9], iblk[n * 7 + 9 ..< n * 8 + 9], fw_pool,
+      iblk[n * 8 + 9 ..< n * 9 + 9], sblk[0..<stcap], sblk[stcap ..< stcap * 2],
+      sym_scr[..], bpf_scr[..], b2[0..<jcap], b2[jcap ..< jcap + hcap], b2[jcap + hcap ..< jcap + hcap + sbcap]
+    );
+    if res.status == 0 {
+      out3[0] = cast(string)b2[0..<res.json_len];
+      out3[1] = cast(string)b2[jcap ..< jcap + res.header_len];
+      out3[2] = cast(string)b2[jcap + hcap ..< jcap + hcap + res.seatbelt_len];
+      return true;
+    }
+    if res.status != 1 { return false; }
+    pcap *= 2; stcap *= 2; jcap *= 2; hcap *= 2; sbcap *= 2;
+  }
+  return false;
+}
+
+HEM_synthesize_sandbox :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, stem: string, out3: [] string) -> bool #effects(foreign, io, reads, writes, traps) {
+  trust_s: [1] string;
+  if !HEM_trust_report(mem, ar, cc_st, ds, src, f, opts, "", trust_s[..]) { return false; }
+  pin: [1] HFE_PassInput;
+  facts: [1] HFE_PassFacts;
+  if !HFE_build_pass_input(mem, ar, src, f, false, pin[..]) || !HFE_collect_pass_facts(mem, ar, f, pin[0], false, facts[..]) { return false; }
+  isc := HFE_mark_check_nodes(mem, ar, f);
+  comp_sha := HCC_compiler_hash(mem, ar, cc_st);
+  ver := HIO_embedded(mem, ar, 0);
+  if ar[0].need_grow { return false; }
+  return HEM_sandbox_loop(mem, ar, f, opts, pin[0], facts[0], isc, stem, ver, comp_sha, trust_s[0], out3);
+}
+
+HEM_write_sb_artifact :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, dir: string, stem: string, ext: string, data: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  dst := HIO_cat4(mem, ar, dir, "/", stem, ext);
+  if ar[0].need_grow { return false; }
+  return HEM_write_or_stdout(mem, ar, dst, data);
+}
+
+HEM_emit_sandbox_files :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, stem: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  if opts.emit_sandbox_dir.count == 0 { return true; }
+  out3: [3] string;
+  if !HEM_synthesize_sandbox(mem, ar, cc_st, ds, src, f, opts, stem, out3[..]) { return false; }
+  db := HIO_str_to_bytes(mem, ar, opts.emit_sandbox_dir);
+  if ar[0].need_grow { return false; }
+  if cxhost_mkdir_p_bytes(db, 493) != 0 {
+    HIO_err_ln3(mem, ar, "coax: cannot create sandbox output directory '", opts.emit_sandbox_dir, "'");
+    return false;
+  }
+  return HEM_write_sb_artifact(mem, ar, opts.emit_sandbox_dir, stem, ".sandbox.json", out3[0]) &&
+         HEM_write_sb_artifact(mem, ar, opts.emit_sandbox_dir, stem, ".seccomp.h", out3[1]) &&
+         HEM_write_sb_artifact(mem, ar, opts.emit_sandbox_dir, stem, ".sb", out3[2]);
+}
+
+HEM_node_elided_counts :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, f: [] HFE_File) -> [] int #effects(reads, writes, traps) {
+  ncnt := ifx f[0].ag_node_cnt > 0 then f[0].ag_node_cnt else 1;
+  out := HIO_ints(mem, ar, ncnt);
+  if ar[0].need_grow { return out; }
+  for i: 0..<ncnt { out[i] = 0; }
+  lim := ifx f[0].procs.count <= f[0].elided_counts.count then f[0].procs.count else f[0].elided_counts.count;
+  for i: 0..<lim {
+    pid := f[0].procs[i];
+    if pid > 0 && pid < ncnt { out[pid] = f[0].elided_counts[i]; }
+  }
+  return out;
+}
+
+HEM_emit_header :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, hdr_out: [] string) -> bool #effects(foreign, io, reads, writes, traps) {
+  def_opts := HFE_EmitOpts.{};
+  env := HFE_build_ecd_env(mem, ar, ds, src, f, def_opts, false, "");
+  if ar[0].need_grow { return false; }
+  st: [1] ECD_State;
+  em_st: [1] ECB_State;
+  scale := 1;
+  b_mark := ar[0].byte_pos; i_mark := ar[0].int_pos; bl_mark := ar[0].bool_pos; s_mark := ar[0].str_pos;
+  while scale <= 64 {
+    ar[0].byte_pos = b_mark; ar[0].int_pos = i_mark; ar[0].bool_pos = bl_mark; ar[0].str_pos = s_mark;
+    w := HFE_make_ecd_work(mem, ar, src, env, st[..], em_st[..], scale);
+    if ar[0].need_grow { return false; }
+    sp := ECD_emit_header(env, w);
+    if !st[0].overflow && sp.len >= 0 {
+      raw := cast(string)w.out_bytes[sp.off ..< sp.off + sp.len];
+      full := HEM_prepend_provenance(mem, ar, src, raw);
+      if ar[0].need_grow { return false; }
+      hdr_sha := HIO_sha256_hex(mem, ar, full);
+      if !ar[0].need_grow { HEM_meta_put(mem, ar, f, "#hem_header_emitted:", hdr_sha); }
+      if hdr_out.count > 0 { hdr_out[0] = full; }
+      return !ar[0].need_grow;
+    }
+    scale *= 2;
+  }
+  return false;
+}
+
+HEM_emit_debug_map :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, map_path: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  if map_path.count == 0 { return true; }
+  env := HFE_build_ecd_env(mem, ar, ds, src, f, opts, true, "");
+  if ar[0].need_grow { return false; }
+  st: [1] ECD_State;
+  em_st: [1] ECB_State;
+  scale := 1;
+  b_mark := ar[0].byte_pos; i_mark := ar[0].int_pos; bl_mark := ar[0].bool_pos; s_mark := ar[0].str_pos;
+  while scale <= 64 {
+    ar[0].byte_pos = b_mark; ar[0].int_pos = i_mark; ar[0].bool_pos = bl_mark; ar[0].str_pos = s_mark;
+    w := HFE_make_ecd_work(mem, ar, src, env, st[..], em_st[..], scale);
+    if ar[0].need_grow { return false; }
+    sp := ECD_emit_debug_map(env, w);
+    if !st[0].overflow && sp.len >= 0 {
+      txt := cast(string)w.out_bytes[sp.off ..< sp.off + sp.len];
+      if HIO_write_file(mem, ar, map_path, txt, 420) { return true; }
+      if !ar[0].need_grow { HIO_err_ln3(mem, ar, "coax: cannot write source map '", map_path, "'"); }
+      return false;
+    }
+    scale *= 2;
+  }
+  return false;
+}
+
+HEM_layout_report :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, json_mode: bool, out_text: [] string) -> bool #effects(all) {
+  _ = json_mode;
+  tgt := CK_target(opts.target_name);
+  if !tgt.supported {
+    HIO_err(mem, ar, HIO_cat4(mem, ar, "coax: error[E0612]: layout target '", opts.target_name, "' is unsupported: ", HIO_cat2(mem, ar, tgt.reason, "\n")));
+    return false;
+  }
+  env := HFE_build_ecd_env(mem, ar, ds, src, f, opts, false, "");
+  if ar[0].need_grow { return false; }
+  st: [1] ECD_State;
+  em_st: [1] ECB_State;
+  scale := 1;
+  b_mark := ar[0].byte_pos; i_mark := ar[0].int_pos; bl_mark := ar[0].bool_pos; s_mark := ar[0].str_pos;
+  while scale <= 64 {
+    ar[0].byte_pos = b_mark; ar[0].int_pos = i_mark; ar[0].bool_pos = bl_mark; ar[0].str_pos = s_mark;
+    w := HFE_make_ecd_work(mem, ar, src, env, st[..], em_st[..], scale);
+    if ar[0].need_grow { return false; }
+    sp := ECD_layout_report(env, w);
+    if !st[0].overflow && sp.len >= 0 {
+      ltxt := cast(string)w.out_bytes[sp.off ..< sp.off + sp.len];
+      HEM_record_emitted(mem, ar, f, ltxt);
+      if out_text.count > 0 { out_text[0] = ltxt; }
+      return !ar[0].need_grow;
+    }
+    scale *= 2;
+  }
+  return false;
+}
+
+HEM_record_c_bytes :: (nodes: [] const AG_Node, dcosts: [] DDG_DeclCost, proc_c_bytes: [] const int) #effects(reads, writes, traps) {
+  for oid: 1..<proc_c_bytes.count {
+    cb := proc_c_bytes[oid];
+    if cb <= 0 || oid >= nodes.count { continue; }
+    nm := nodes[oid].name;
+    for k: 0..<dcosts.count {
+      if dcosts[k].kind == "procedure" && dcosts[k].name == nm {
+        dcosts[k].c_bytes += cast(u64)cb;
+        break;
+      }
+    }
+  }
+}
+
+HEM_emit_c_loop :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, env: ECD_Env, raw_out: [] string, inst_bytes_out: [] u64) -> bool #effects(foreign, io, reads, writes, traps) {
+  st: [1] ECD_State;
+  em_st: [1] ECB_State;
+  pbytes := HIO_ints(mem, ar, env.nodes.count + 2);
+  if ar[0].need_grow { return false; }
+  scale := 1;
+  b_mark := ar[0].byte_pos; i_mark := ar[0].int_pos; bl_mark := ar[0].bool_pos; s_mark := ar[0].str_pos;
+  while scale <= 64 {
+    ar[0].byte_pos = b_mark; ar[0].int_pos = i_mark; ar[0].bool_pos = bl_mark; ar[0].str_pos = s_mark;
+    w := HFE_make_ecd_work(mem, ar, src, env, st[..], em_st[..], scale);
+    if ar[0].need_grow { return false; }
+    for i: 0..<pbytes.count { pbytes[i] = 0; }
+    res := ECD_emit_c(env, w, pbytes);
+    if res.ok && !st[0].overflow {
+      if inst_bytes_out.count > 0 { inst_bytes_out[0] = cast(u64)res.instance_c_bytes; }
+      HEM_record_c_bytes(env.nodes, mem.ddg_dcosts, pbytes);
+      HFE_emit_ecd_notes(mem, ar, ds, src, f, w, res.note_count);
+      raw_out[0] = cast(string)w.out_bytes[res.c_src.off ..< res.c_src.off + res.c_src.len];
+      return true;
+    }
+    scale *= 2;
+  }
+  return false;
+}
+
+HEM_emit_c_gpu_branch :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, c_out: [] string, inst_bytes_out: [] u64) -> bool #effects(foreign, io, reads, writes, traps) {
+  gtxt: [1] string;
+  if !HEM_emit_gpu_raw(mem, ar, ds, src, f, opts, opts.metal_compute, gtxt[..]) { return false; }
+  full_g := HEM_prepend_provenance(mem, ar, src, gtxt[0]);
+  HEM_record_emitted(mem, ar, f, full_g);
+  if ar[0].need_grow { return false; }
+  if c_out.count > 0 { c_out[0] = full_g; }
+  if inst_bytes_out.count > 0 { inst_bytes_out[0] = 0; }
+  return true;
+}
+
+HEM_emit_c :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, input_path: string, out_path: string, c_out: [] string, inst_bytes_out: [] u64) -> bool #effects(all) {
+  if opts.cuda || opts.metal_compute {
+    return HEM_emit_c_gpu_branch(mem, ar, ds, src, f, opts, c_out, inst_bytes_out);
+  }
+  stem := HEM_sandbox_stem(mem, ar, input_path, out_path);
+  sb_hdr := "";
+  if opts.lock_syscalls && !opts.bpf && !opts.freestanding {
+    sb3: [3] string;
+    if !HEM_synthesize_sandbox(mem, ar, cc_st, ds, src, f, opts, stem, sb3[..]) { return false; }
+    sb_hdr = sb3[1];
+  }
+  env := HFE_build_ecd_env(mem, ar, ds, src, f, opts, false, sb_hdr);
+  env.elided_counts = HEM_node_elided_counts(mem, ar, f);
+  raw_c: [1] string;
+  if ar[0].need_grow || !HEM_emit_c_loop(mem, ar, ds, src, f, env, raw_c[..], inst_bytes_out) { return false; }
+  full_c := HEM_prepend_provenance(mem, ar, src, raw_c[0]);
+  HEM_record_emitted(mem, ar, f, full_c);
+  if ar[0].need_grow || !HEM_emit_sandbox_files(mem, ar, cc_st, ds, src, f, opts, stem) { return false; }
+  if c_out.count > 0 { c_out[0] = full_c; }
+  return true;
+}
+
+HEM_query_cc_meta :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, out3: [] string) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  cc := HIO_getenv_or(mem, ar, "COAX_CC", "cc");
+  av1 := [2] string.[cc, "--version"];
+  r1 := HIO_spawn(mem, ar, av1[..], "", 1, 30000, 16384, 16384);
+  if ar[0].need_grow { return false; }
+  if r1.rc < 0 || (r1.exit_code != 0 && r1.stdout_s.count == 0 && r1.stderr_s.count == 0) {
+    HIO_err_ln3(mem, ar, "coax: cannot query C compiler '", cc, " --version'");
+    return false;
+  }
+  av2 := [2] string.[cc, "-dumpmachine"];
+  r2 := HIO_spawn(mem, ar, av2[..], "", 1, 30000, 16384, 16384);
+  if ar[0].need_grow { return false; }
+  if r2.rc < 0 || (r2.exit_code != 0 && r2.stdout_s.count == 0) {
+    HIO_err_ln3(mem, ar, "coax: cannot query C compiler target triple via '", cc, " -dumpmachine'");
+    return false;
+  }
+  vsrc := ifx r1.stdout_s.count > 0 then r1.stdout_s else r1.stderr_s;
+  out3[0] = cc;
+  out3[1] = SSU_first_trimmed_line(vsrc);
+  out3[2] = SSU_first_trimmed_line(r2.stdout_s);
+  return true;
+}
+
+HEM_find_su_file :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, dir: string) -> string #effects(foreign, io, reads, writes, traps) {
+  def_p := HIO_cat2(mem, ar, dir, "/unit.su");
+  db := HIO_str_to_bytes(mem, ar, def_p);
+  m: [7] s64;
+  if !ar[0].need_grow && cxhost_file_meta(db, 1, m[..]) == 0 && m[0] == 1 { return def_p; }
+  dir_b := HIO_str_to_bytes(mem, ar, dir);
+  nbuf := HIO_bytes(mem, ar, 8192);
+  mbuf := HIO_ints(mem, ar, 256 * 5);
+  if ar[0].need_grow { return ""; }
+  dcnt := cxhost_list_dir_bytes(dir_b, 0, nbuf, mbuf);
+  if dcnt <= 0 { return ""; }
+  lim := ifx dcnt <= 256 then cast(int)dcnt else 256;
+  for i: 0..<lim {
+    if mbuf[i * 5 + 2] != 1 { continue; }
+    nm := cast(string)nbuf[mbuf[i * 5] ..< mbuf[i * 5] + mbuf[i * 5 + 1]];
+    if nm.count > 3 && nm[nm.count - 3 ..< nm.count] == ".su" {
+      return HIO_cat3(mem, ar, dir, "/", nm);
+    }
+  }
+  return "";
+}
+
+HEM_parse_su_records :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, su_text: string, rec_cnt_out: [] int) -> bool #effects(foreign, io, reads, writes, traps) {
+  rcap := ifx su_text.count / 16 + 32 > 128 then su_text.count / 16 + 32 else 128;
+  ebuf := HIO_bytes(mem, ar, 1024);
+  if ar[0].need_grow { return false; }
+  for _att: 0..<10 {
+    if !HIO_require(ar, CDRV_F_SSU_RECS, mem.ssu_recs.count, rcap) { return false; }
+    pr := SSU_parse_su_text(su_text, mem.ssu_recs[0..<rcap], ebuf);
+    if !pr.overflow {
+      if !pr.ok {
+        HIO_err_ln2(mem, ar, "coax: ", pr.err_msg);
+        return false;
+      }
+      rec_cnt_out[0] = pr.count;
+      return true;
+    }
+    rcap *= 2;
+  }
+  return false;
+}
+
+HEM_compile_extract_su :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc: string, opt_level: int, c_source: string, rec_cnt_out: [] int) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  dir := HEM_make_mkdtemp(mem, ar, "coax-stack-");
+  if ar[0].need_grow { return false; }
+  if dir.count == 0 {
+    HIO_err(mem, ar, "coax: cannot create temporary directory for -fstack-usage\n");
+    return false;
+  }
+  sblk := HIO_strs(mem, ar, 3);
+  if ar[0].need_grow { HEM_rm_rf(mem, ar, dir); return false; }
+  sblk[0] = HIO_cat2(mem, ar, dir, "/unit.c");
+  sblk[1] = HIO_cat2(mem, ar, dir, "/unit.o");
+  sblk[2] = HIO_cat2(mem, ar, "-O", HIO_u64_str(mem, ar, cast(u64)(ifx opt_level >= 0 then opt_level else 0)));
+  if !HIO_write_file(mem, ar, sblk[0], c_source, 420) {
+    if !ar[0].need_grow { HIO_err(mem, ar, "coax: cannot write temporary C source for -fstack-usage\n"); }
+    HEM_rm_rf(mem, ar, dir);
+    return false;
+  }
+  av := [12] string.[cc, "-std=c11", "-w", sblk[2], "-ffp-contract=off", "-fno-builtin-sin", "-fno-builtin-cos", "-fstack-usage", "-c", "-o", sblk[1], sblk[0]];
+  sr := HIO_spawn(mem, ar, av[..], "", 1, 60000, 16384, 65536);
+  if ar[0].need_grow { HEM_rm_rf(mem, ar, dir); return false; }
+  if sr.rc < 0 || sr.exit_code != 0 || sr.term_sig != 0 {
+    code := ifx sr.rc < 0 then 127 else (ifx sr.term_sig != 0 then 128 + sr.term_sig else sr.exit_code);
+    tl := ifx sr.stderr_s.count > 0 then HIO_cat2(mem, ar, ": ", sr.stderr_s) else "";
+    HIO_err_ln3(mem, ar, HIO_cat4(mem, ar, "coax: C compiler '", cc, "' failed under -fstack-usage (exit ", HIO_u64_str(mem, ar, cast(u64)code)), ")", tl);
+    HEM_rm_rf(mem, ar, dir);
+    return false;
+  }
+  su_p := HEM_find_su_file(mem, ar, dir);
+  if su_p.count == 0 {
+    if !ar[0].need_grow { HIO_err_ln3(mem, ar, "coax: C compiler '", cc, "' produced no .su output under -fstack-usage"); }
+    HEM_rm_rf(mem, ar, dir);
+    return false;
+  }
+  rf := HIO_read_file(mem, ar, su_p);
+  HEM_rm_rf(mem, ar, dir);
+  if ar[0].need_grow { return false; }
+  if !rf.ok { HIO_err_ln3(mem, ar, "coax: cannot read '", su_p, "'"); return false; }
+  return HEM_parse_su_records(mem, ar, rf.val, rec_cnt_out);
+}
+
+HEM_emit_c_for_stack :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  c_opts: HFE_EmitOpts, keep_pids: [] const int, meta_out: [] string, counts_out: [] int
+) -> [] string #effects(foreign, io, reads, writes, traps) {
+  empty_h := mem.strs[0..<0];
+  env := HFE_build_ecd_env(mem, ar, ds, src, f, c_opts, false, "");
+  if ar[0].need_grow { return empty_h; }
+  st: [1] ECD_State;
+  em_st: [1] ECB_State;
+  pcap := ifx f[0].procs.count + 16 > 64 then f[0].procs.count + 16 else 64;
+  scale := 1;
+  while scale <= 64 {
+    hcap := ifx f[0].procs.count * 8 * scale > 512 then f[0].procs.count * 8 * scale else 512;
+    ecap := 1024 * scale;
+    if !HIO_require(ar, CDRV_F_ECD_SPROCS, mem.ecd_sprocs.count, pcap) ||
+       !HIO_require(ar, CDRV_F_ERT_SPANS, mem.ert_spans.count, hcap + 4096 * scale) ||
+       !HIO_require(ar, CDRV_F_ERT_HEDGES, mem.ert_hedges.count, ecap) {
+      return empty_h;
+    }
+    w := HFE_make_ecd_work(mem, ar, src, env, st[..], em_st[..], scale);
+    if ar[0].need_grow || !HIO_require(ar, CDRV_F_ERT_SPANS, mem.ert_spans.count, w.span_a.count * 3 + hcap + 16) {
+      return empty_h;
+    }
+    hc_sp := mem.ert_spans[w.span_a.count * 3 ..< w.span_a.count * 3 + hcap];
+    res := ECD_emit_c_for_stack(env, w, keep_pids, mem.ecd_sprocs[0..<pcap], hc_sp, mem.ert_hedges[0..<ecap]);
+    if res.ok && !st[0].overflow {
+      tot_h := 0;
+      for i: 0..<res.proc_count { tot_h += mem.ecd_sprocs[i].call_count; }
+      helpers := HIO_strs(mem, ar, ifx tot_h > 0 then tot_h else 1);
+      if ar[0].need_grow ||
+         !HIO_require(ar, CDRV_F_SSU_CINFOS, mem.ssu_cinfos.count, res.proc_count + 1) ||
+         !HIO_require(ar, CDRV_F_SSU_HEDGES, mem.ssu_hedges.count, res.edge_count + 1) {
+        return empty_h;
+      }
+      hpos := 0;
+      pcnt := 0;
+      for i: 0..<res.proc_count {
+        po := mem.ecd_sprocs[i];
+        if po.pid <= 0 { continue; }
+        hoff := hpos;
+        for k: 0..<po.call_count {
+          sp := hc_sp[po.call_start + k];
+          helpers[hpos] = cast(string)w.sc_bytes[sp.off ..< sp.off + sp.len];
+          hpos += 1;
+        }
+        mem.ssu_cinfos[pcnt] = SSU_ProcCInfo.{
+          proc_id = po.pid,
+          c_symbol = cast(string)w.sc_bytes[po.c_sym.off ..< po.c_sym.off + po.c_sym.len],
+          wrapper_c_symbol = cast(string)w.sc_bytes[po.wrap_sym.off ..< po.wrap_sym.off + po.wrap_sym.len],
+          helper_off = hoff,
+          helper_len = po.call_count
+        };
+        pcnt += 1;
+      }
+      for i: 0..<res.edge_count {
+        ed := mem.ert_hedges[i];
+        mem.ssu_hedges[i] = SSU_HelperEdge.{caller = ed.def_sym, callee = ed.callee_sym};
+      }
+      meta_out[0] = cast(string)w.out_bytes[res.c_src.off ..< res.c_src.off + res.c_src.len];
+      meta_out[1] = cast(string)w.sc_bytes[res.main_body_sym.off ..< res.main_body_sym.off + res.main_body_sym.len];
+      counts_out[0] = ifx res.has_c_main_wrapper then 1 else 0;
+      counts_out[1] = pcnt;
+      counts_out[2] = res.edge_count;
+      return helpers[0..<hpos];
+    }
+    scale *= 2;
+  }
+  return empty_h;
+}
+
+HEM_SsuViews :: struct {
+  types:   [] AG_Type;
+  nodes:   [] AG_Node;
+  cinfos:  [] SSU_ProcCInfo;
+  hedges:  [] SSU_HelperEdge;
+  recs:    [] SSU_SuRecord;
+  frames:  [] SSU_Frame;
+  callees: [] CNP_Callee;
+  gnodes:  [] SSU_GraphNode;
+  sb_nds:  [] SB_Node;
+  sb_eds:  [] SB_Edge;
+  wsteps:  [] SSU_WitnessStep;
+  diags:   [] CNP_Diag;
+}
+
+HEM_make_ssu_views :: (mem: CDRV_HostMem, f: [] HFE_File, c1: int, c2: int, su_cnt: int, dfs_cap: int, cal_cap: int, gcap: int, ecap: int, dcap: int) -> HEM_SsuViews #effects(reads, traps) {
+  return HEM_SsuViews.{
+    types = mem.ag_types[0..<f[0].ag_type_cnt], nodes = mem.ag_nodes[0..<f[0].ag_node_cnt],
+    cinfos = mem.ssu_cinfos[0..<c1], hedges = mem.ssu_hedges[0..<c2], recs = mem.ssu_recs[0..<su_cnt],
+    frames = mem.ssu_frames[0..<dfs_cap], callees = mem.cnp_callees[0..<cal_cap],
+    gnodes = mem.ssu_gnodes[0..<gcap], sb_nds = mem.sb_nodes[0..<gcap], sb_eds = mem.sb_edges[0..<ecap],
+    wsteps = mem.ssu_wsteps[0..<gcap], diags = mem.cnp_diags[0..<dcap]
+  };
+}
+
+HEM_run_ssu_views :: (
+  v: HEM_SsuViews, src: HSL_Source, f: [] HFE_File, c_opts: HFE_EmitOpts,
+  pin: HFE_PassInput, facts: HFE_PassFacts, all_procs: [] const int, rep_roots: [] const int, bnd_roots: [] const int,
+  c_helpers: [] const string, has_wrap: bool, main_sym: string,
+  ver: string, comp_sha: string, cc_meta: [] const string, render_json: bool, enforce_bounds: bool,
+  gcap: int, sym_cap: int, mcap: int, ocap: int, iblk: [] int, bblk: [] u8
+) -> SSU_RunResult #effects(reads, writes, traps) {
+  return SSU_analyze_and_render(
+    v.types, v.nodes, pin.units, pin.first_lines, pin.gens, src.path,
+    all_procs, rep_roots, bnd_roots, facts.procs, facts.edges,
+    v.cinfos, c_helpers, v.hedges, has_wrap, main_sym, v.recs,
+    f[0].has_parallel_for, enforce_bounds, c_opts.wrapping, c_opts.development, c_opts.optimization, render_json,
+    ver, comp_sha, cc_meta[0], cc_meta[1], cc_meta[2],
+    bblk[0..<sym_cap], v.frames, v.callees, v.gnodes, v.sb_nds, v.sb_eds,
+    iblk[0..<gcap], iblk[gcap ..< gcap * 2], iblk[gcap * 2 ..< gcap * 3],
+    iblk[gcap * 3 ..< gcap * 4], iblk[gcap * 4 ..< gcap * 5], iblk[gcap * 5 ..< gcap * 6],
+    iblk[gcap * 6 ..< gcap * 7], iblk[gcap * 7 ..< gcap * 8], iblk[gcap * 8 ..< gcap * 9],
+    v.wsteps, v.diags, bblk[sym_cap ..< sym_cap + mcap], bblk[sym_cap + mcap ..< sym_cap + mcap + ocap]
+  );
+}
+
+HEM_alloc_ssu_scratch :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, dfs_cap: int, cal_cap: int, gcap: int, ecap: int, dcap: int,
+  ilen: int, blen: int, i_out: [] [] int, b_out: [] [] u8
+) -> bool #effects(reads, writes, traps) {
+  if !HIO_require(ar, CDRV_F_SSU_FRAMES, mem.ssu_frames.count, dfs_cap) ||
+     !HIO_require(ar, CDRV_F_CNP_CALLEES, mem.cnp_callees.count, cal_cap) ||
+     !HIO_require(ar, CDRV_F_SSU_GNODES, mem.ssu_gnodes.count, gcap) ||
+     !HIO_require(ar, CDRV_F_SB_NODES, mem.sb_nodes.count, gcap) ||
+     !HIO_require(ar, CDRV_F_SB_EDGES, mem.sb_edges.count, ecap) ||
+     !HIO_require(ar, CDRV_F_SSU_WSTEPS, mem.ssu_wsteps.count, gcap) ||
+     !HIO_require(ar, CDRV_F_CNP_DIAGS, mem.cnp_diags.count, dcap) {
+    return false;
+  }
+  i_out[0] = HIO_ints(mem, ar, ilen);
+  b_out[0] = HIO_bytes(mem, ar, blen);
+  return !ar[0].need_grow;
+}
+
+HEM_ssu_analyze_loop :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  c_opts: HFE_EmitOpts, pin: HFE_PassInput, facts: HFE_PassFacts,
+  all_procs: [] const int, rep_roots: [] const int, bnd_roots: [] const int,
+  c_helpers: [] const string, counts: [] const int, main_sym: string, su_cnt: int,
+  ver: string, comp_sha: string, cc_meta: [] const string, render_json: bool, enforce_bounds: bool, out_text: [] string
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  gcap := all_procs.count + c_helpers.count + counts[2] * 2 + 32;
+  ecap := ifx facts.edges.count + c_helpers.count + counts[2] + 64 > 256 then facts.edges.count + c_helpers.count + counts[2] + 64 else 256;
+  sym_cap := ifx all_procs.count * 64 > 4096 then all_procs.count * 64 else 4096;
+  dfs_cap := 512; cal_cap := 256; dcap := 64; mcap := 16384;
+  ocap := ifx render_json then 65536 else 64;
+  io: [1] [] int; bo: [1] [] u8;
+  for _att: 0..<12 {
+    if !HEM_alloc_ssu_scratch(mem, ar, dfs_cap, cal_cap, gcap, ecap, dcap, gcap * 9, sym_cap + mcap + ocap, io[..], bo[..]) {
+      return false;
+    }
+    v := HEM_make_ssu_views(mem, f, counts[1], counts[2], su_cnt, dfs_cap, cal_cap, gcap, ecap, dcap);
+    rr := HEM_run_ssu_views(v, src, f, c_opts, pin, facts, all_procs, rep_roots, bnd_roots, c_helpers, counts[0] != 0, main_sym, ver, comp_sha, cc_meta, render_json, enforce_bounds, gcap, sym_cap, mcap, ocap, io[0], bo[0]);
+    if rr.status != 1 {
+      if rr.diag_count > 0 {
+        HFE_emit_cnp_diags(mem, ar, ds, src, v.diags, rr.diag_count, bo[0][sym_cap ..< sym_cap + mcap]);
+      }
+      if rr.status == 0 && render_json && out_text.count > 0 {
+        out_text[0] = cast(string)bo[0][sym_cap + mcap ..< sym_cap + mcap + rr.json_len];
+      }
+      return rr.status == 0;
+    }
+    gcap *= 2; ecap *= 2; sym_cap *= 2; dfs_cap *= 2; cal_cap *= 2; dcap *= 2; mcap *= 2;
+    if render_json { ocap *= 2; }
+  }
+  return false;
+}
+
+HEM_plan_stack_roots :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, f: [] HFE_File, in_opts: HFE_EmitOpts,
+  pin: HFE_PassInput, facts: HFE_PassFacts, isc: [] const bool, selected: string, enforce_bounds: bool,
+  iblk: [] int, n_ef: int
+) -> SSU_PlanResult #effects(foreign, io, reads, writes, traps) {
+  scap := 256;
+  while scap <= 1048576 {
+    if !HIO_require(ar, CDRV_F_SSU_FRAMES, mem.ssu_frames.count, scap) { return SSU_PlanResult.{status = -1}; }
+    pl := SSU_plan_roots(
+      mem.ag_nodes[0..<f[0].ag_node_cnt], facts.procs, f[0].procs, isc,
+      pin.units, pin.first_lines, pin.gens, src.path,
+      in_opts.library, f[0].has_parallel_for, enforce_bounds, selected,
+      mem.ssu_frames[0..<scap], iblk[0..<n_ef], iblk[n_ef ..< n_ef * 2], iblk[n_ef * 2 ..< n_ef * 3], iblk[n_ef * 3 ..< n_ef * 4]
+    );
+    if pl.status != 1 {
+      if pl.status == 2 { HIO_err_ln3(mem, ar, "coax: stack procedure '", selected, "' was not found"); }
+      return pl;
+    }
+    scap *= 2;
+  }
+  return SSU_PlanResult.{status = -1};
+}
+
+HEM_run_stack_pass :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  in_opts: HFE_EmitOpts, match_build_defaults: bool, selected: string, enforce_bounds: bool, render_json: bool,
+  comp_sha: string, out_text: [] string
+) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  pin: [1] HFE_PassInput;
+  facts: [1] HFE_PassFacts;
+  if !HFE_build_pass_input(mem, ar, src, f, false, pin[..]) || !HFE_collect_pass_facts(mem, ar, f, pin[0], false, facts[..]) { return false; }
+  isc := HFE_mark_check_nodes(mem, ar, f);
+  n_ef := ifx facts[0].procs.count > 0 then facts[0].procs.count else 1;
+  iblk := HIO_ints(mem, ar, n_ef * 4);
+  if ar[0].need_grow { return false; }
+  pl := HEM_plan_stack_roots(mem, ar, src, f, in_opts, pin[0], facts[0], isc, selected, enforce_bounds, iblk, n_ef);
+  if pl.status != 0 || ar[0].need_grow { return false; }
+  c_opts := in_opts;
+  c_opts.library = pl.effective_library;
+  if match_build_defaults && c_opts.development && c_opts.optimization == 0 && !c_opts.bpf { c_opts.debug_info = true; }
+  cc_meta: [3] string;
+  if !HEM_query_cc_meta(mem, ar, cc_meta[..]) { return false; }
+  smeta: [2] string;
+  scnts: [3] int;
+  c_helpers := HEM_emit_c_for_stack(mem, ar, ds, src, f, c_opts, iblk[n_ef * 3 ..< n_ef * 3 + pl.keep_count], smeta[..], scnts[..]);
+  su_cnt := [1] int.[0];
+  ver := HIO_embedded(mem, ar, 0);
+  if ar[0].need_grow || smeta[0].count == 0 || !HEM_compile_extract_su(mem, ar, cc_meta[0], c_opts.optimization, smeta[0], su_cnt[..]) {
+    return false;
+  }
+  return HEM_ssu_analyze_loop(
+    mem, ar, ds, src, f, c_opts, pin[0], facts[0],
+    iblk[0..<pl.all_count], iblk[n_ef ..< n_ef + pl.report_count], iblk[n_ef * 2 ..< n_ef * 2 + pl.bound_count],
+    c_helpers, scnts[..], smeta[1], su_cnt[0], ver, comp_sha, cc_meta[..], render_json, enforce_bounds, out_text
+  );
+}
+
+HEM_stack_bound_verify :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  if !f[0].has_stack_bounds { return true; }
+  any_bound := f[0].has_parallel_for;
+  nodes := mem.ag_nodes[0..<f[0].ag_node_cnt];
+  for pid: f[0].procs {
+    if pid > 0 && pid < nodes.count {
+      fl := nodes[pid].flags;
+      if !AG_has_flag(fl, AG_F_FLAG2) && !AG_has_flag(fl, AG_F_CHECK_UNIT) && AG_has_flag(fl, AG_F_HAS_STACK_BOUND) {
+        any_bound = true;
+        break;
+      }
+    }
+  }
+  if !any_bound { return true; }
+  empty_s: [1] string;
+  ok := HEM_run_stack_pass(mem, ar, ds, src, f, opts, false, "", true, false, "", empty_s[0..<0]);
+  if !ok { HEM_say_errors(mem, ar, ds); }
+  return ok;
+}
+
+HEM_stack_report :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, selected: string, out_text: [] string) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  comp_sha := HCC_compiler_hash(mem, ar, cc_st);
+  if ar[0].need_grow { return false; }
+  ok := HEM_run_stack_pass(mem, ar, ds, src, f, opts, true, selected, true, true, comp_sha, out_text);
+  if !ok { HEM_say_errors(mem, ar, ds); }
+  return ok;
+}
+
+HEM_c_type_str :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, f: [] HFE_File, tid: int) -> string #effects(reads, writes, traps) {
+  bblk := HIO_bytes(mem, ar, 1024);
+  if ar[0].need_grow { return ""; }
+  n := ECD_c_type(mem.ag_types[0..<f[0].ag_type_cnt], mem.ag_nodes[0..<f[0].ag_node_cnt], tid, bblk[0..<512], bblk[512..<1024]);
+  return ifx n > 0 then cast(string)bblk[0..<n] else "";
+}
+
+HEM_script_command :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, face: bool, out_path: string) -> int #effects(foreign, io, reads, writes, traps) {
+  _ = opts;
+  if src.unit_count == 0 || src.units[0].script_kind != 1 {
+    HIO_err(mem, ar, "coax: not a realm script: the entry file declares no #script \"name\";\n");
+    return 1;
+  }
+  pin: [1] HFE_PassInput;
+  st_tid := [1] int.[0];
+  hc := SP_handlers();
+  icap := ifx f[0].procs.count > 16 then f[0].procs.count else 16;
+  iblk := HIO_ints(mem, ar, hc + icap);
+  icnt := [1] int.[0];
+  if ar[0].need_grow || !HFE_script_profile_impl(mem, ar, ds, src, f, pin[..], st_tid[..], iblk[0..<hc], iblk[hc ..< hc + icap], icnt[..]) {
+    if !ar[0].need_grow { HEM_say_errors(mem, ar, ds); }
+    return 1;
+  }
+  st_c := "";
+  vw_c := "";
+  if face {
+    nodes := mem.ag_nodes[0..<f[0].ag_node_cnt];
+    types := mem.ag_types[0..<f[0].ag_type_cnt];
+    for i: 0..<hc {
+      hpid := iblk[i];
+      if hpid > 0 && hpid < nodes.count {
+        p0 := nodes[hpid].head;
+        p1 := ifx p0 > 0 && p0 < nodes.count then nodes[p0].next else 0;
+        vtid := ifx p1 > 0 && p1 < nodes.count then nodes[p1].type else 0;
+        etid := ifx vtid > 0 && vtid < types.count then types[vtid].elem else 0;
+        if etid > 0 {
+          st_c = HEM_c_type_str(mem, ar, f, etid);
+          vw_c = HEM_c_type_str(mem, ar, f, vtid);
+          break;
+        }
+      }
+    }
+  }
+  cap := 4096;
+  while cap <= 67108864 {
+    obuf := HIO_bytes(mem, ar, cap);
+    if ar[0].need_grow { return 1; }
+    rr := EFR_render_script(
+      mem.ag_types[0..<f[0].ag_type_cnt], mem.ag_nodes[0..<f[0].ag_node_cnt],
+      src.units[0].script_name, st_tid[0], st_c, vw_c,
+      iblk[0..<hc], iblk[hc ..< hc + icnt[0]], face, obuf
+    );
+    if rr.status == 0 {
+      return ifx HEM_write_or_stdout(mem, ar, out_path, cast(string)obuf[0..<rr.byte_len]) then 0 else 1;
+    }
+    if rr.status != 1 { return 1; }
+    cap *= 2;
+  }
+  return 1;
+}
+
+HEM_drr_lists :: (f: [] HFE_File) -> DRR_Lists #effects(reads, traps) {
+  return DRR_Lists.{
+    structs = f[0].structs,
+    generic_structs = f[0].generic_structs,
+    enums = f[0].enums,
+    constants = f[0].constants,
+    procs = f[0].procs,
+    generics = f[0].generics,
+    unions = f[0].unions,
+    checks = f[0].checks,
+    assertions = f[0].assertions
+  };
+}
+
+HEM_fill_drr_scalars :: (scalars: [] DRR_Scalar) #effects(all) {
+  sids := [11] int.[2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+  for i: 0..<11 {
+    b := CK_builtin(sids[i]);
+    scalars[i] = DRR_Scalar.{type_name = b.name, size = b.size, align = b.alignment};
+  }
+}
+
+HEM_drr_target :: (tname: string) -> DRR_Target #effects(all) {
+  t := CK_target(tname);
+  return DRR_Target.{
+    name = t.name, data_model = t.data_model, calling_convention = t.calling_convention,
+    pointer_size = t.pointer_size, pointer_align = t.pointer_alignment,
+    count_size = t.count_size, count_align = t.count_alignment,
+    view_size = t.view_size, view_align = t.view_alignment
+  };
+}
+
+HEM_legacy_sum_admit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, message: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  seen := HIO_bools(mem, ar, f[0].ag_type_cnt + 2);
+  if ar[0].need_grow { return false; }
+  for i: 0..<seen.count { seen[i] = false; }
+  w := DRR_legacy_sum_file(mem.ag_nodes[0..<f[0].ag_node_cnt], mem.ag_types[0..<f[0].ag_type_cnt], HEM_drr_lists(f), seen);
+  if !w.found { return true; }
+  HSL_error_at(mem, ar, ds, src, w.loc, "E0911", message, "");
+  return false;
+}
+
+HEM_fill_drr_env :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, need_shas: bool, loads_out: [] int, exps_out: [] string) -> bool #effects(foreign, io, reads, writes, traps) {
+  ucnt := src.unit_count;
+  gcnt := src.gen_count;
+  if !HIO_require(ar, CDRV_F_DRR_UNITS, mem.drr_units.count, ucnt + 1) ||
+     !HIO_require(ar, CDRV_F_DRR_GENS, mem.drr_gens.count, gcnt + 1) {
+    return false;
+  }
+  lpos := 0;
+  epos := 0;
+  for u: 0..<ucnt {
+    hu := src.units[u];
+    tp := ifx hu.tree_path.count > 0 then hu.tree_path else HSL_tree_path(mem, ar, ds, hu.canonical);
+    sha := ifx !need_shas then "" else (ifx hu.text_sha.count == 64 then hu.text_sha else HIO_sha256_hex(mem, ar, hu.text));
+    if ar[0].need_grow { return false; }
+    loff := lpos;
+    for k: 0..<hu.load_cnt {
+      if lpos < loads_out.count { loads_out[lpos] = cast(int)src.load_targets[hu.load_off + k]; }
+      lpos += 1;
+    }
+    eoff := epos;
+    for k: 0..<hu.export_cnt {
+      if epos < exps_out.count { exps_out[epos] = src.exports[hu.export_off + k].name; }
+      epos += 1;
+    }
+    mem.drr_units[u] = DRR_UnitMeta.{
+      canonical = hu.canonical, tree_path = tp, module_name = hu.module_name,
+      text = hu.text, sha256 = sha, begin = hu.begin_off, end_offset = hu.end_off,
+      first_line = hu.first_line, claims = hu.claims,
+      load_offset = loff, load_count = hu.load_cnt,
+      export_offset = eoff, export_count = hu.export_cnt
+    };
+  }
+  for g: 0..<gcnt {
+    hg := src.gens[g];
+    mem.drr_gens[g] = DRR_GenRegion.{start = hg.start_off, end_offset = hg.end_off, directive = hg.dir_loc};
+  }
+  return true;
+}
+
+HEM_drr_decls_or_low :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, is_low: bool, selected: string, out_text: [] string) -> bool #effects(all) {
+  loads := HIO_ints(mem, ar, ifx src.load_targets.count > 0 then src.load_targets.count else 1);
+  exps := HIO_strs(mem, ar, ifx src.exports.count > 0 then src.exports.count else 1);
+  seen := HIO_bools(mem, ar, f[0].ag_type_cnt + 2);
+  if ar[0].need_grow || !HEM_fill_drr_env(mem, ar, ds, src, false, loads, exps) { return false; }
+  scalars: [11] DRR_Scalar;
+  HEM_fill_drr_scalars(scalars[..]);
+  tgt := HEM_drr_target(opts.target_name);
+  dcap := 64;
+  opcap := 16384;
+  ocap := ifx src.text.count * 4 > 16384 then src.text.count * 4 else 16384;
+  for _att: 0..<14 {
+    if is_low && !HIO_require(ar, CDRV_F_DRR_DEFERS, mem.drr_defers.count, dcap) { return false; }
+    bblk := HIO_bytes(mem, ar, (ifx is_low then opcap else 0) + ocap);
+    if ar[0].need_grow { return false; }
+    for i: 0..<seen.count { seen[i] = false; }
+    r := ifx is_low then DRR_lowering_report(
+      mem.ag_nodes[0..<f[0].ag_node_cnt], mem.ag_types[0..<f[0].ag_type_cnt],
+      mem.drr_units[0..<src.unit_count], mem.drr_gens[0..<src.gen_count], f[0].procs,
+      tgt, scalars[..], opts.wrapping, selected, seen, mem.drr_defers[0..<dcap],
+      bblk[0..<opcap], bblk[opcap ..< opcap + ocap]
+    ) else DRR_declarations_report(
+      mem.ag_nodes[0..<f[0].ag_node_cnt], mem.ag_types[0..<f[0].ag_type_cnt],
+      mem.drr_units[0..<src.unit_count], mem.drr_gens[0..<src.gen_count], HEM_drr_lists(f),
+      tgt, scalars[..], bblk[0..<ocap]
+    );
+    if !r.overflow {
+      off := ifx is_low then opcap else 0;
+      out_text[0] = cast(string)bblk[off ..< off + r.written];
+      return true;
+    }
+    dcap *= 2; opcap *= 2; ocap *= 2;
+  }
+  return false;
+}
+
+HEM_drr_modules :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, out_text: [] string) -> bool #effects(all) {
+  ucnt := src.unit_count;
+  dn := src.desc_count;
+  lcnt := src.load_targets.count;
+  ecnt := src.exports.count;
+  loads := HIO_ints(mem, ar, ifx lcnt > 0 then lcnt else 1);
+  seen := HIO_bools(mem, ar, ucnt + 2);
+  own_n := ecnt + ucnt + 8;
+  dep_n := ucnt + dn + 8;
+  sblk := HIO_strs(mem, ar, (ifx ecnt > 0 then ecnt else 1) + dn + own_n + dep_n * 2);
+  if ar[0].need_grow || !HIO_require(ar, CDRV_F_DRR_MODS, mem.drr_mods.count, ucnt + 2) { return false; }
+  exps := sblk[0..<ecnt];
+  dshas := sblk[(ifx ecnt > 0 then ecnt else 1) ..< (ifx ecnt > 0 then ecnt else 1) + dn];
+  base_s := (ifx ecnt > 0 then ecnt else 1) + dn;
+  if !HEM_fill_drr_env(mem, ar, ds, src, true, loads, exps) { return false; }
+  for i: 0..<dn {
+    dshas[i] = ifx src.desc_shas[i].count == 64 then src.desc_shas[i] else HIO_file_sha256(mem, ar, src.desc_paths[i]);
+    if ar[0].need_grow { return false; }
+  }
+  scalars: [11] DRR_Scalar;
+  HEM_fill_drr_scalars(scalars[..]);
+  tgt := HEM_drr_target(opts.target_name);
+  pcap := ifx (ucnt + dn + 1) * 4 > 16 then (ucnt + dn + 1) * 4 else 16;
+  rcap := 4096;
+  acap := 16384;
+  ocap := ifx src.text.count * 4 > 16384 then src.text.count * 4 else 16384;
+  for _att: 0..<14 {
+    pool := HIO_strs(mem, ar, pcap);
+    bblk := HIO_bytes(mem, ar, rcap + acap + ocap);
+    if ar[0].need_grow { return false; }
+    for i: 0..<seen.count { seen[i] = false; }
+    ws := DRR_ModScratch.{
+      mods = mem.drr_mods[0 ..< ucnt + 1], seen = seen[0 ..< ucnt + 1],
+      own = sblk[base_s ..< base_s + own_n], deps = sblk[base_s + own_n ..< base_s + own_n + dep_n],
+      rows = sblk[base_s + own_n + dep_n ..< base_s + own_n + dep_n * 2], row_pool = pool,
+      rev_buf = bblk[0..<rcap], arena = bblk[rcap ..< rcap + acap]
+    };
+    r := DRR_modules_report(
+      mem.ag_nodes[0..<f[0].ag_node_cnt], mem.drr_units[0..<ucnt], loads[0..<lcnt], exps,
+      mem.drr_gens[0..<src.gen_count], src.desc_paths[0..<dn], dshas,
+      HEM_drr_lists(f), tgt, scalars[..], f[0].execution_profile, f[0].run_steps,
+      ws, bblk[rcap + acap ..< rcap + acap + ocap]
+    );
+    if !r.overflow {
+      out_text[0] = cast(string)bblk[rcap + acap ..< rcap + acap + r.written];
+      return true;
+    }
+    pcap *= 2; rcap *= 2; acap *= 2; ocap *= 2;
+  }
+  return false;
+}
+
+HEM_default_deps_json :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, out_text: [] string) -> bool #effects(all) {
+  srcs := HIO_strs(mem, ar, ifx src.unit_count > 0 then src.unit_count else 1);
+  if ar[0].need_grow { return false; }
+  for u: 0..<src.unit_count { srcs[u] = src.units[u].canonical; }
+  tlim := ifx opts.traversal_limit > 0 then opts.traversal_limit else CB_traversal_limit();
+  cap := 4096 + (src.unit_count + src.desc_count) * 256;
+  for _att: 0..<10 {
+    obuf := HIO_bytes(mem, ar, cap);
+    if ar[0].need_grow { return false; }
+    n := DCR_render_deps_json(
+      f[0].run_steps, CB_slot_limit(), CB_container_limit(), tlim,
+      CB_string_live_limit(), CB_string_work_limit(),
+      srcs[0..<src.unit_count], src.desc_paths[0..<src.desc_count], obuf
+    );
+    if n >= 0 {
+      out_text[0] = cast(string)obuf[0..<n];
+      return true;
+    }
+    cap *= 2;
+  }
+  return false;
+}
+
+HEM_deps_command :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, parsed: DCA_Parsed) -> int #effects(all) {
+  tgt := CK_target(opts.target_name);
+  if !tgt.supported {
+    HIO_err(mem, ar, HIO_cat4(mem, ar, "coax: error[E0612]: layout target '", opts.target_name, "' is unsupported: ", HIO_cat2(mem, ar, tgt.reason, "\n")));
+    return 1;
+  }
+  sel := ifx opts.deps_proc.count > 0 then opts.deps_proc else parsed.deps_proc;
+  dm := parsed.deps_mode;
+  if dm == DCA_DEPS_DECLARATIONS || dm == DCA_DEPS_MODULES {
+    if !HEM_legacy_sum_admit(mem, ar, ds, src, f, "the requested legacy inventory has no tagged-value or switch records") {
+      HEM_say_errors(mem, ar, ds);
+      return 1;
+    }
+  }
+  txt: [1] string;
+  ok := false;
+  if dm == DCA_DEPS_DECLARATIONS { ok = HEM_drr_decls_or_low(mem, ar, ds, src, f, opts, false, sel, txt[..]); }
+  else if dm == DCA_DEPS_MODULES { ok = HEM_drr_modules(mem, ar, ds, src, f, opts, txt[..]); }
+  else if dm == DCA_DEPS_LOWERING { ok = HEM_drr_decls_or_low(mem, ar, ds, src, f, opts, true, sel, txt[..]); }
+  else if dm == DCA_DEPS_EFFECTS { ok = HEM_effects_report(mem, ar, ds, src, f, opts, sel, txt[..]); }
+  else if dm == DCA_DEPS_TRUST { ok = HEM_trust_report(mem, ar, cc_st, ds, src, f, opts, sel, txt[..]); }
+  else if dm == DCA_DEPS_STACK { ok = HEM_stack_report(mem, ar, cc_st, ds, src, f, opts, sel, txt[..]); }
+  else { ok = HEM_default_deps_json(mem, ar, src, f, opts, txt[..]); }
+  if !ok || ar[0].need_grow { return 1; }
+  HEM_record_emitted(mem, ar, f, txt[0]);
+  return ifx !ar[0].need_grow && HEM_write_or_stdout(mem, ar, parsed.out, txt[0]) then 0 else 1;
+}
+
+HEM_apply_cma_facts :: (facts: [] const CMA_Fact, fn: int, procs: [] const int, wkind: [] u8, wval: [] s64, sh_off: [] int, sh_len: [] int, sh_list: [] int) -> int #effects(reads, writes, traps) {
+  ncnt := wkind.count;
+  for i: 0..<ncnt { wkind[i] = 0; wval[i] = 0; sh_off[i] = 0; sh_len[i] = 0; }
+  for i: 0..<fn {
+    fc := facts[i];
+    id := fc.id;
+    k := fc.kind;
+    if k == 10 {
+      if fc.aux > 0 && fc.aux < ncnt { wkind[fc.aux] = 5; wval[fc.aux] = 0; }
+    } else if id > 0 && id < ncnt {
+      if k == 1 { wkind[id] = 1; }
+      else if k == 2 { wkind[id] = 2; }
+      else if k == 3 { wkind[id] = 7; wval[id] = fc.aux; }
+      else if k == 4 { wkind[id] = 11; }
+      else if k == 5 { wkind[id] = 9; }
+      else if k == 6 { wkind[id] = 3; wval[id] = fc.aux; }
+      else if k == 7 { wkind[id] = 4; wval[id] = fc.aux; }
+      else if k == 8 { wkind[id] = 8; wval[id] = fc.aux; }
+      else if k == 9 { wkind[id] = 12; wval[id] = fc.aux; }
+      else if k == 11 { wkind[id] = 6; }
+      else if k == 12 { wkind[id] = 10; wval[id] = fc.aux; }
+    }
+  }
+  spos := 0;
+  for pid: procs {
+    if pid <= 0 || pid >= ncnt { continue; }
+    off := spos;
+    for i: 0..<fn {
+      fc := facts[i];
+      if fc.kind == 10 && fc.id == pid && fc.aux > 0 && fc.aux < ncnt && spos < sh_list.count {
+        sh_list[spos] = fc.aux;
+        spos += 1;
+      }
+    }
+    sh_off[pid] = off;
+    sh_len[pid] = spos - off;
+  }
+  return spos;
+}
+
+HEM_cma_admit_and_marshal :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  metal: bool, wkind: [] u8, wval: [] s64, sh_off: [] int, sh_len: [] int, sh_list: [] int, sh_cnt_out: [] int
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  nc := ifx f[0].ag_node_cnt > 64 then f[0].ag_node_cnt else 64;
+  tc := ifx f[0].ag_type_cnt > 32 then f[0].ag_type_cnt else 32;
+  pc := ifx f[0].procs.count + 16 > 64 then f[0].procs.count + 16 else 64;
+  fcap := ifx nc * 4 > 1024 then nc * 4 else 1024;
+  rcap := ifx nc / 2 > 256 then nc / 2 else 256;
+  scap := ifx nc * 4 > 65536 then nc * 4 else 65536;
+  if !HIO_require(ar, CDRV_F_CMA_FACTS, mem.cma_facts.count, fcap) ||
+     !HIO_require(ar, CDRV_F_CMA_DIAGS, mem.cma_diags.count, fcap) ||
+     !HIO_require(ar, CDRV_F_CMA_ARRAYS, mem.cma_arrays.count, rcap) ||
+     !HIO_require(ar, CDRV_F_CMA_RANGES, mem.cma_ranges.count, rcap * 2) ||
+     !HIO_require(ar, CDRV_F_CMA_GIDXS, mem.cma_gidxs.count, nc) {
+    return false;
+  }
+  iblk := HIO_ints(mem, ar, pc * 3 + 4096);
+  seen_t := HIO_bools(mem, ar, tc);
+  spool := HIO_strs(mem, ar, scap);
+  mbuf := HIO_bytes(mem, ar, 512);
+  if ar[0].need_grow { return false; }
+  for i: 0..<tc { seen_t[i] = false; }
+  wk := CMA_Work.{
+    done_procs = iblk[0..<pc], active_procs = iblk[pc ..< pc * 2], seen_procs = iblk[pc * 2 ..< pc * 3],
+    seen_types = seen_t, arrays = mem.cma_arrays[0..<rcap],
+    ranges = mem.cma_ranges[0..<rcap], saved_ranges = mem.cma_ranges[rcap ..< rcap * 2],
+    group_idx = mem.cma_gidxs[0..<nc], parts = iblk[pc * 3 ..< pc * 3 + 4096], str_pool = spool
+  };
+  st: [1] CMA_State;
+  ok := CMA_admit(
+    mem.ag_nodes[0..<f[0].ag_node_cnt], mem.ag_types[0..<f[0].ag_type_cnt], f[0].procs, metal,
+    mem.cma_facts[0..<fcap], mem.cma_diags[0..<fcap], wk, st[..]
+  );
+  for i: 0..<st[0].diag_n {
+    dg := CMA_format_diag(mem.cma_diags[i], metal, mbuf);
+    dgs := [1] AG_Diag.[dg];
+    HFE_emit_ag_diags(mem, ar, ds, src, dgs[..], 1);
+  }
+  if ok {
+    sh_cnt_out[0] = HEM_apply_cma_facts(mem.cma_facts[0..<fcap], st[0].fact_n, f[0].procs, wkind, wval, sh_off, sh_len, sh_list);
+  }
+  return ok;
+}
+
+HEM_emit_gpu_note_slice :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, notes: [] const EGN_Note, nbuf: [] const u8, total_n: int, lo: int, hi: int) #effects(foreign, io, reads, writes, traps) {
+  lim := ifx hi <= total_n then hi else total_n;
+  for ni: lo..<lim {
+    n := notes[ni];
+    msg := cast(string)nbuf[n.msg_off ..< n.msg_off + n.msg_len];
+    HFE_emit_opt_note(mem, ar, ds, src, f, n.loc, n.code, n.category, n.proc_name, msg);
+  }
+}
+
+HEM_emit_gpu_notes :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  procs_out: [] const int, nprocs: int, pre_end: int, proc_ends: [] const int,
+  ec_by_pid: [] const int, notes: [] const EGN_Note, nbuf: [] const u8, total_n: int
+) #effects(foreign, io, reads, writes, traps) {
+  HEM_emit_gpu_note_slice(mem, ar, ds, src, f, notes, nbuf, total_n, 0, pre_end);
+  prev := pre_end;
+  elide_ok := f[0].has_trap_plan && !f[0].trap_codegen_disabled && !HFE_trap_elide_disabled(mem, ar);
+  for pi: 0..<nprocs {
+    pid := procs_out[pi];
+    if elide_ok && pid > 0 && pid < f[0].ag_node_cnt {
+      pn := mem.ag_nodes[pid];
+      if !AG_has_flag(pn.flags, AG_F_CHECK_UNIT) {
+        ec := ifx pid < ec_by_pid.count then ec_by_pid[pid] else 0;
+        if ec > 0 {
+          rs := HIO_cat3(mem, ar, "statically proved and elided ", HIO_u64_str(mem, ar, cast(u64)ec), " runtime trap check(s)");
+          HFE_emit_opt_note(mem, ar, ds, src, f, pn.loc, "N0501", "trap-elided", pn.name, rs);
+        }
+        for k: 0..<f[0].retained_cnt {
+          rt := f[0].retained_sites[k];
+          if rt.proc_id == pid && (ec > 0 || rt.in_hot_context) {
+            r2 := HIO_cat4(mem, ar, "retained ", rt.kind_name, ": prove ", HIO_cat2(mem, ar, rt.condition, " to elide"));
+            HFE_emit_opt_note(mem, ar, ds, src, f, rt.loc, "N0502", "trap-retained", pn.name, r2);
+          }
+        }
+      }
+    }
+    HEM_emit_gpu_note_slice(mem, ar, ds, src, f, notes, nbuf, total_n, prev, proc_ends[pi]);
+    prev = proc_ends[pi];
+  }
+}
+
+HEM_call_gpu_emit :: (
+  types: [] const AG_Type, nodes: [] const AG_Node, fprocs: [] const int, path: string,
+  opts: HFE_EmitOpts, metal: bool, wkind: [] const u8, wval: [] const s64,
+  sh_off: [] const int, sh_len: [] const int, sh_list: [] const int, eflags: [] const u8,
+  nn: int, pcap: int, tscr_n: int, nb_cap: int, np_cap: int, fn_cap: int, fb_cap: int, tb_cap: int, eb_cap: int, dy_cap: int,
+  b_scr: [] bool, u8_scr: [] u8, i_scr: [] int, cal_p: [] s32, nivs: [] EGN_NIv, u_scr: [] u64,
+  notes: [] EGN_Note, b2: [] u8, nst: [] EGN_NoteState, osegs: [] string
+) -> int #effects(reads, writes, traps) {
+  o1 := nb_cap; o2 := o1 + np_cap; o3 := o2 + fn_cap; o4 := o3 + fb_cap; o5 := o4 + tb_cap; o6 := o5 + eb_cap;
+  if metal {
+    return EMC_emit_metal_compute(
+      types, nodes, fprocs, path, opts.optimization, opts.wrapping, opts.notes,
+      wkind, wval, sh_off, sh_len, sh_list, eflags,
+      b_scr[0..<nn], u8_scr[0..<nn], i_scr[0..<nn], cal_p, nivs, u8_scr[nn ..< nn * 2],
+      i_scr[nn ..< nn + pcap], i_scr[nn + pcap ..< nn + pcap + 1], i_scr[nn + pcap + 1 ..< nn + pcap + 2],
+      i_scr[nn + pcap + 2 ..< nn + pcap * 2 + 2], u_scr[0..<pcap], b_scr[nn ..< nn + pcap], u_scr[pcap ..< pcap * 2],
+      i_scr[nn + pcap * 2 + 2 ..< nn + pcap * 2 + 2 + tscr_n], notes, b2[0..<o1], nst,
+      b2[o1..<o2], b2[o2..<o3], b2[o3..<o4], b2[o4..<o5], b2[o5..<o6], b2[o6 ..< o6 + dy_cap], osegs
+    );
+  }
+  return ECU_emit_cuda(
+    types, nodes, fprocs, path, opts.optimization, opts.wrapping, opts.notes,
+    wkind, wval, sh_off, sh_len, sh_list, eflags,
+    b_scr[0..<nn], u8_scr[0..<nn], i_scr[0..<nn], cal_p, nivs, u8_scr[nn ..< nn * 2],
+    i_scr[nn ..< nn + pcap], i_scr[nn + pcap ..< nn + pcap + 1], i_scr[nn + pcap + 1 ..< nn + pcap + 2],
+    i_scr[nn + pcap + 2 ..< nn + pcap * 2 + 2], u_scr[0..<pcap], b_scr[nn ..< nn + pcap], u_scr[pcap ..< pcap * 2],
+    i_scr[nn + pcap * 2 + 2 ..< nn + pcap * 2 + 2 + tscr_n], notes, b2[0..<o1], nst,
+    b2[o1..<o2], b2[o2..<o3], b2[o3..<o4], b2[o4..<o5], b2[o5..<o6], b2[o6 ..< o6 + dy_cap], osegs
+  );
+}
+
+HEM_alloc_gpu_iter :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, blen: int, slen: int, b_out: [] [] u8, s_out: [] [] string) -> bool #effects(reads, writes, traps) {
+  b_out[0] = HIO_bytes(mem, ar, blen);
+  s_out[0] = HIO_strs(mem, ar, slen);
+  return !ar[0].need_grow;
+}
+
+HEM_join_gpu_segs :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, osegs: [] const string, nsegs: int, out_text: [] string) -> bool #effects(reads, writes, traps) {
+  tot := 0;
+  for i: 0..<nsegs { tot += osegs[i].count; }
+  dst := HIO_bytes(mem, ar, tot);
+  if ar[0].need_grow { return false; }
+  pos := 0;
+  for i: 0..<nsegs {
+    sg := osegs[i];
+    for k: 0..<sg.count { dst[pos + k] = sg[k]; }
+    pos += sg.count;
+  }
+  out_text[0] = cast(string)dst[0..<tot];
+  return true;
+}
+
+HEM_emit_gpu_loop :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  opts: HFE_EmitOpts, metal: bool, fprocs: [] const int, wkind: [] const u8, wval: [] const s64,
+  sh_off: [] const int, sh_len: [] const int, sh_list: [] const int, eflags: [] const u8,
+  ec_by_pid: [] const int, out_text: [] string
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  nn := ifx f[0].ag_node_cnt > 1 then f[0].ag_node_cnt else 1;
+  pcap := ifx fprocs.count + 4 > 4 then fprocs.count + 4 else 4;
+  tscr_n := ifx f[0].ag_type_cnt * 2 > 64 then f[0].ag_type_cnt * 2 else 64;
+  if !HIO_require(ar, CDRV_F_EGN_NIVS, mem.egn_nivs.count, nn) { return false; }
+  b_scr := HIO_bools(mem, ar, nn + pcap);
+  i_scr := HIO_ints(mem, ar, nn + pcap * 2 + 2 + tscr_n);
+  u_scr := HIO_u64s(mem, ar, pcap * 2);
+  cal_p := HIO_s32s(mem, ar, nn);
+  u8_scr := HIO_bytes(mem, ar, nn * 2);
+  if ar[0].need_grow { return false; }
+  ncap := ifx opts.notes then 1024 else 8;
+  nb_cap := ifx opts.notes then 131072 else 64;
+  np_cap := 65536; fn_cap := 1048576; fb_cap := 524288; tb_cap := 131072; eb_cap := 262144; dy_cap := 1048576; sg_cap := 512;
+  b2_o: [1] [] u8; os_o: [1] [] string;
+  for _att: 0..<8 {
+    if !HIO_require(ar, CDRV_F_EGN_NOTES, mem.egn_notes.count, ncap) ||
+       !HEM_alloc_gpu_iter(mem, ar, nb_cap + np_cap + fn_cap + fb_cap + tb_cap + eb_cap + dy_cap, sg_cap, b2_o[..], os_o[..]) {
+      return false;
+    }
+    for i: 0..<b_scr.count { b_scr[i] = false; }
+    for i: 0..<u8_scr.count { u8_scr[i] = 0; }
+    for i: 0..<i_scr.count { i_scr[i] = 0; }
+    for i: 0..<u_scr.count { u_scr[i] = 0; }
+    for i: 0..<nn { cal_p[i] = -1; mem.egn_nivs[i] = EGN_NIv.{}; }
+    nst := [1] EGN_NoteState.[EGN_NoteState.{}];
+    nsegs := HEM_call_gpu_emit(
+      mem.ag_types[0..<f[0].ag_type_cnt], mem.ag_nodes[0..<f[0].ag_node_cnt], fprocs, src.path,
+      opts, metal, wkind, wval, sh_off, sh_len, sh_list, eflags,
+      nn, pcap, tscr_n, nb_cap, np_cap, fn_cap, fb_cap, tb_cap, eb_cap, dy_cap,
+      b_scr, u8_scr, i_scr, cal_p, mem.egn_nivs[0..<nn], u_scr, mem.egn_notes[0..<ncap], b2_o[0], nst[..], os_o[0]
+    );
+    if nsegs >= 0 {
+      if opts.notes {
+        HEM_emit_gpu_notes(mem, ar, ds, src, f, i_scr[nn ..< nn + pcap], i_scr[nn + pcap], i_scr[nn + pcap + 1], i_scr[nn + pcap + 2 ..< nn + pcap * 2 + 2], ec_by_pid, mem.egn_notes[0..<ncap], b2_o[0][0..<nb_cap], nst[0].count);
+      }
+      return HEM_join_gpu_segs(mem, ar, os_o[0], nsegs, out_text);
+    }
+    ncap *= 2; nb_cap *= 2; np_cap *= 2; fn_cap *= 2; fb_cap *= 2; tb_cap *= 2; eb_cap *= 2; dy_cap *= 2; sg_cap *= 2;
+  }
+  return false;
+}
+
+HEM_emit_gpu_raw :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, metal: bool, out_text: [] string) -> bool #effects(foreign, io, reads, writes, traps) {
+  nn := ifx f[0].ag_node_cnt > 1 then f[0].ag_node_cnt else 1;
+  sl_cap := ifx nn > 256 then nn else 256;
+  bblk := HIO_bytes(mem, ar, nn * 2);
+  iblk := HIO_ints(mem, ar, nn * 3 + sl_cap + f[0].procs.count + 1);
+  if ar[0].need_grow { return false; }
+  sh_cnt := [1] int.[0];
+  if !HEM_cma_admit_and_marshal(mem, ar, ds, src, f, metal, bblk[0..<nn], iblk[0..<nn], iblk[nn ..< nn * 2], iblk[nn * 2 ..< nn * 3], iblk[nn * 3 ..< nn * 3 + sl_cap], sh_cnt[..]) {
+    HEM_say_errors(mem, ar, ds);
+    return false;
+  }
+  eflags := bblk[nn ..< nn * 2];
+  for i: 0..<nn { eflags[i] = 0; }
+  if !opts.bpf && f[0].has_trap_plan && !f[0].trap_codegen_disabled && !HFE_trap_elide_disabled(mem, ar) {
+    lim := ifx f[0].trap_node_flags.count <= nn then f[0].trap_node_flags.count else nn;
+    for i: 1..<lim {
+      fl := f[0].trap_node_flags[i];
+      if (fl & 2) != 0 { eflags[i] |= 1; }
+      if (fl & 8) != 0 { eflags[i] |= 2; }
+    }
+  }
+  fprocs := iblk[nn * 3 + sl_cap ..< nn * 3 + sl_cap + f[0].procs.count + 1];
+  fpcnt := 0;
+  for pid: f[0].procs {
+    if pid > 0 && pid < f[0].ag_node_cnt && !AG_has_flag(mem.ag_nodes[pid].flags, AG_F_CHECK_UNIT) {
+      fprocs[fpcnt] = pid;
+      fpcnt += 1;
+    }
+  }
+  ec_by_pid := HEM_node_elided_counts(mem, ar, f);
+  if ar[0].need_grow { return false; }
+  return HEM_emit_gpu_loop(
+    mem, ar, ds, src, f, opts, metal, fprocs[0..<fpcnt], bblk[0..<nn], iblk[0..<nn],
+    iblk[nn ..< nn * 2], iblk[nn * 2 ..< nn * 3], iblk[nn * 3 ..< nn * 3 + sh_cnt[0]],
+    eflags, ec_by_pid, out_text
+  );
+}
+
+HEM_gpu_compute_cmd :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, metal: bool, out_path: string) -> int #effects(foreign, io, reads, writes, traps) {
+  raw: [1] string;
+  if !HEM_emit_gpu_raw(mem, ar, ds, src, f, opts, metal, raw[..]) { return 1; }
+  full := HEM_prepend_provenance(mem, ar, src, raw[0]);
+  HEM_record_emitted(mem, ar, f, full);
+  if ar[0].need_grow { return 1; }
+  return ifx HEM_write_or_stdout(mem, ar, out_path, full) then 0 else 1;
+}
+
+HEM_pack_u32_le :: (words: [] const u32, n: int, dst: [] u8) -> string #effects(reads, writes, traps) {
+  for i: 0..<n {
+    w := words[i];
+    b := i * 4;
+    dst[b] = cast,trunc(u8)w;
+    dst[b + 1] = cast,trunc(u8)(w >> 8);
+    dst[b + 2] = cast,trunc(u8)(w >> 16);
+    dst[b + 3] = cast,trunc(u8)(w >> 24);
+  }
+  return cast(string)dst[0 ..< n * 4];
+}
+
+HEM_emit_spirv_compute :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, kernel: string, fill: string, stroke: string, out_bytes_s: [] string) -> bool #effects(all) {
+  if !HIO_require(ar, CDRV_F_SVT_SCOPES, mem.svt_scopes.count, 65536) { return false; }
+  ublk := HIO_u32s(mem, ar, 1048576 * 4 + 65536);
+  bblk := HIO_bytes(mem, ar, 1024);
+  if ar[0].need_grow { return false; }
+  st: [1] SVT_State;
+  tn := SVT_encode(
+    mem.ag_nodes[0..<f[0].ag_node_cnt], f[0].procs, f[0].structs, kernel, fill, stroke,
+    ublk[0..<1048576], ublk[1048576..<2097152], ublk[2097152..<2162688], mem.svt_scopes[0..<65536], st[..]
+  );
+  if tn < 0 {
+    dg := SVT_format_diag(st[0], bblk[0..<512], bblk[512..<768]);
+    dgs := [1] AG_Diag.[dg];
+    HFE_emit_ag_diags(mem, ar, ds, src, dgs[..], 1);
+    return false;
+  }
+  words := ublk[2162688..<3211264];
+  work := ublk[3211264..<4259840];
+  n := SV_lower(ublk[0..<tn], words, work);
+  if n <= 0 {
+    why := SV_reason_text(cast(u32)(0 - n));
+    HSL_error_at(mem, ar, ds, src, AG_Loc.{line = 1, column = 1, offset = 0}, "E0704", HIO_cat2(mem, ar, why, " is outside the SPIR-V lowering"), "coax spirv lowers what coax metal accepts: f32 and bool, if/else and calls");
+    return false;
+  }
+  ob := HIO_bytes(mem, ar, n * 4);
+  if ar[0].need_grow { return false; }
+  out_bytes_s[0] = HEM_pack_u32_le(words, n, ob);
+  return true;
+}
+
+HEM_sht_encode :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, mode: u32, v_s: string, f_s: string, c_s: string, wk_out: [] SHT_Work, st_out: [] SHT_State) -> [] u32 #effects(foreign, io, reads, writes, traps) {
+  empty_u := mem.u32s[0..<0];
+  rcap := ifx f[0].procs.count + 16 > 1024 then f[0].procs.count + 16 else 1024;
+  if !HIO_require(ar, CDRV_F_SHT_TSLOTS, mem.sht_tslots.count, 16384) ||
+     !HIO_require(ar, CDRV_F_SHT_ENTRIES, mem.sht_entries.count, 1024) ||
+     !HIO_require(ar, CDRV_F_SHT_PNAMES, mem.sht_pnames.count, rcap) ||
+     !HIO_require(ar, CDRV_F_SHT_SCOPES, mem.sht_scopes.count, 65536) {
+    return empty_u;
+  }
+  iblk := HIO_ints(mem, ar, rcap + 4096 + 131072);
+  ublk := HIO_u32s(mem, ar, 131072 + 1048576 + 524288 + 65536 + 1048576);
+  mbuf := HIO_bytes(mem, ar, 512);
+  if ar[0].need_grow { return empty_u; }
+  o1 := 131072; o2 := o1 + 1048576; o3 := o2 + 524288; o4 := o3 + 65536;
+  tree := ublk[o4 ..< o4 + 1048576];
+  wk_out[0] = SHT_Work.{
+    type_slots = mem.sht_tslots[0..<16384], type_words = ublk[0..<o1],
+    reach_procs = iblk[0..<rcap], entries = mem.sht_entries[0..<1024],
+    res_names = iblk[rcap ..< rcap + 4096], proc_names = mem.sht_pnames[0..<rcap],
+    all_lnames = iblk[rcap + 4096 ..< rcap + 4096 + 131072],
+    all_bodies = ublk[o1..<o2], body_buf = ublk[o2..<o3],
+    local_types = ublk[o3..<o4], scope = mem.sht_scopes[0..<65536]
+  };
+  st_out[0] = SHT_State.{};
+  tn := SHT_encode(mem.ag_nodes[0..<f[0].ag_node_cnt], mem.ag_types[0..<f[0].ag_type_cnt], f[0].procs, mode, v_s, f_s, c_s, tree, wk_out[0], st_out);
+  if tn < 0 {
+    dg := SHT_format_diag(st_out[0], mbuf);
+    dgs := [1] AG_Diag.[dg];
+    HFE_emit_ag_diags(mem, ar, ds, src, dgs[..], 1);
+    return empty_u;
+  }
+  return tree[0..<tn];
+}
+
+HEM_emit_spirv_shader :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, vertex: string, fragment: string, tree_text: bool, out_s: [] string, rep_s: [] string) -> bool #effects(all) {
+  wk: [1] SHT_Work;
+  st: [1] SHT_State;
+  tree := HEM_sht_encode(mem, ar, ds, src, f, 0, vertex, fragment, "", wk[..], st[..]);
+  if tree.count == 0 || ar[0].need_grow { return false; }
+  if tree_text {
+    tbuf := HIO_bytes(mem, ar, tree.count * 12 + 16);
+    if ar[0].need_grow { return false; }
+    m := SHT_format_tree(tree, "", false, tbuf);
+    out_s[0] = cast(string)tbuf[0..<m];
+    rep_s[0] = "";
+    return true;
+  }
+  ow := SH_out_words();
+  ww := SH_work_words();
+  ublk := HIO_u32s(mem, ar, ow + ww);
+  if ar[0].need_grow { return false; }
+  n := SH_lower(tree, ublk[0..<ow], ublk[ow ..< ow + ww]);
+  if n < 0 {
+    why := SH_reason_text(cast(u32)(0 - n));
+    HSL_error_at(mem, ar, ds, src, AG_Loc.{line = 1, column = 1, offset = 0}, "E0704", HIO_cat2(mem, ar, why, " is outside the SPIR-V lowering"), "coax spirv --vertex/--fragment lowers the shader subset of lib/compiler/shader.coax");
+    return false;
+  }
+  bblk := HIO_bytes(mem, ar, n * 4 + 262144);
+  if ar[0].need_grow { return false; }
+  out_s[0] = HEM_pack_u32_le(ublk[0..<ow], n, bblk[0 ..< n * 4]);
+  rn := SHT_reflect(mem.ag_nodes[0..<f[0].ag_node_cnt], mem.ag_types[0..<f[0].ag_type_cnt], st[0], wk[0], ublk[ow ..< ow + ww], bblk[n * 4 ..< n * 4 + 262144]);
+  rep_s[0] = cast(string)bblk[n * 4 ..< n * 4 + rn];
+  return true;
+}
+
+HEM_emit_wgsl_or_metal :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  mode: u32, v_s: string, f_s: string, c_s: string, bindings: string, strip: string,
+  tree_text: bool, metal: bool, out_s: [] string, rep_s: [] string
+) -> bool #effects(all) {
+  wk: [1] SHT_Work;
+  st: [1] SHT_State;
+  tree := HEM_sht_encode(mem, ar, ds, src, f, mode, v_s, f_s, c_s, wk[..], st[..]);
+  if tree.count == 0 || ar[0].need_grow { return false; }
+  btext := "";
+  if bindings.count > 0 {
+    rf := HIO_read_file(mem, ar, bindings);
+    if ar[0].need_grow { return false; }
+    if !rf.ok {
+      HSL_error_at(mem, ar, ds, src, AG_Loc.{line = 1, column = 1, offset = 0}, "E0705", HIO_cat2(mem, ar, "cannot read the bindings ", bindings), "--bindings names a file of `NAME GROUP BINDING` lines");
+      return false;
+    }
+    btext = rf.val;
+  }
+  ncap := ifx btext.count * 2 + 65536 > 262144 then btext.count * 2 + 65536 else 262144;
+  nbuf := HIO_bytes(mem, ar, ncap);
+  if ar[0].need_grow { return false; }
+  nm := SHT_build_names(mem.ag_nodes[0..<f[0].ag_node_cnt], st[0], wk[0], mode == 1, ifx mode == 1 then strip else "", ifx mode == 1 then btext else "", nbuf);
+  names_cs := cast(string)nbuf[0..<nm];
+  if tree_text {
+    tbuf := HIO_bytes(mem, ar, tree.count * 12 + nm + 16);
+    if ar[0].need_grow { return false; }
+    m := SHT_format_tree(tree, names_cs, true, tbuf);
+    out_s[0] = cast(string)tbuf[0..<m];
+    rep_s[0] = "";
+    return true;
+  }
+  ocap := ifx metal then MS_out_bytes() else WG_out_bytes();
+  wcap := ifx metal then MS_work_words() else WG_work_words();
+  bblk := HIO_bytes(mem, ar, ocap * (ifx metal then 2 else 1));
+  work := HIO_u32s(mem, ar, wcap);
+  if ar[0].need_grow { return false; }
+  n := ifx metal then MS_emit(tree, names_cs, bblk[0..<ocap], work)
+       else (ifx mode == 2 then WG_emit(tree, names_cs, bblk[0..<ocap], work)
+             else WG_module(tree, names_cs, bblk[0..<ocap], work));
+  if n < 0 {
+    why := ifx metal then MS_reason_text(cast(u32)(0 - n)) else WG_reason_text(cast(u32)(0 - n));
+    code := ifx metal then "E0707" else "E0706";
+    suf := ifx metal then " is outside the Metal graphics writer" else " is outside the WGSL writer";
+    fix := ifx metal then "coax metal --vertex/--fragment writes lib/compiler/metal-shader.coax's graphics subset"
+           else (ifx mode == 2 then "coax wgsl writes the scalar functions of lib/compiler/wgsl.coax"
+                 else "coax wgsl writes modules as lib/compiler/wgsl.coax does");
+    HSL_error_at(mem, ar, ds, src, AG_Loc.{line = 1, column = 1, offset = 0}, code, HIO_cat2(mem, ar, why, suf), fix);
+    return false;
+  }
+  out_s[0] = cast(string)bblk[0..<n];
+  rep_s[0] = "";
+  if metal {
+    rn := MS_reflection(tree, names_cs, bblk[ocap ..< ocap * 2], work);
+    if rn < 0 {
+      why2 := MS_reason_text(cast(u32)(0 - rn));
+      HSL_error_at(mem, ar, ds, src, AG_Loc.{line = 1, column = 1, offset = 0}, "E0707", why2, "the Metal reflection must describe the complete admitted interface");
+      return false;
+    }
+    rep_s[0] = cast(string)bblk[ocap ..< ocap + rn];
+  }
+  return true;
+}
+
+HEM_shader_cmd :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, parsed: DCA_Parsed) -> int #effects(all) {
+  out_s: [1] string;
+  rep_s: [1] string;
+  ok := false;
+  if parsed.cmd == DCA_CMD_SPIRV {
+    if parsed.vertex.count > 0 || parsed.fragment.count > 0 {
+      ok = HEM_emit_spirv_shader(mem, ar, ds, src, f, parsed.vertex, parsed.fragment, parsed.shader_tree, out_s[..], rep_s[..]);
+    } else {
+      ok = HEM_emit_spirv_compute(mem, ar, ds, src, f, parsed.kernel, parsed.fill, parsed.stroke, out_s[..]);
+    }
+  } else if parsed.cmd == DCA_CMD_WGSL {
+    if parsed.functions.count > 0 {
+      ok = HEM_emit_wgsl_or_metal(mem, ar, ds, src, f, 2, parsed.functions, "", "", "", "", parsed.shader_tree, false, out_s[..], rep_s[..]);
+    } else {
+      ok = HEM_emit_wgsl_or_metal(mem, ar, ds, src, f, 1, parsed.vertices, parsed.fragments, parsed.computes, parsed.bindings, parsed.strip, parsed.shader_tree, false, out_s[..], rep_s[..]);
+    }
+  } else if parsed.cmd == DCA_CMD_METAL {
+    if parsed.vertex.count > 0 || parsed.fragment.count > 0 {
+      ok = HEM_emit_wgsl_or_metal(mem, ar, ds, src, f, 1, parsed.vertex, parsed.fragment, "", "", "", parsed.shader_tree, true, out_s[..], rep_s[..]);
+    } else {
+      m_opts := opts;
+      m_opts.library = true;
+      m_opts.metal = true;
+      env := HFE_build_ecd_env(mem, ar, ds, src, f, m_opts, false, "");
+      env.elided_counts = HEM_node_elided_counts(mem, ar, f);
+      ib: [1] u64;
+      raw_m: [1] string;
+      if !ar[0].need_grow && HEM_emit_c_loop(mem, ar, ds, src, f, env, raw_m[..], ib[..]) {
+        out_s[0] = HEM_prepend_provenance(mem, ar, src, raw_m[0]);
+        ok = !ar[0].need_grow;
+      }
+    }
+  }
+  if ar[0].need_grow { return 1; }
+  if !ok {
+    HEM_say_errors(mem, ar, ds);
+    return 1;
+  }
+  if rep_s[0].count > 0 { HIO_err(mem, ar, rep_s[0]); }
+  HEM_record_emitted(mem, ar, f, out_s[0]);
+  return ifx !ar[0].need_grow && HEM_write_or_stdout(mem, ar, parsed.out, out_s[0]) then 0 else 1;
+}
+
+HEM_checks_c_plan :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  opts: HFE_EmitOpts, parsed: DCA_Parsed, oprocs_out: [] [] int, ochecks_out: [] [] int
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  nn := f[0].ag_node_cnt + 1;
+  tn := f[0].ag_type_cnt + 1;
+  pc := ifx f[0].procs.count + f[0].checks.count + 8 > 32 then f[0].procs.count + f[0].checks.count + 8 else 32;
+  cc := ifx f[0].checks.count > 0 then f[0].checks.count else 1;
+  prof := (ifx opts.wrapping then cast(u32)1 else cast(u32)0) |
+          (ifx opts.metal then cast(u32)2 else cast(u32)0) |
+          (ifx opts.cuda then cast(u32)4 else cast(u32)0) |
+          (ifx opts.metal_compute then cast(u32)8 else cast(u32)0);
+  if !HIO_require(ar, CDRV_F_NC_PROCS, mem.nc_procs.count, pc * 2) ||
+     !HIO_require(ar, CDRV_F_NC_CHECKS, mem.nc_checks.count, cc) ||
+     !HIO_require(ar, CDRV_F_AG_LOCS, mem.ag_locs.count, pc) {
+    return false;
+  }
+  iblk := HIO_ints(mem, ar, pc * 2 + cc);
+  b_scr := HIO_bools(mem, ar, nn + tn * 2);
+  m_scr := HIO_bytes(mem, ar, pc + cc);
+  if ar[0].need_grow { return false; }
+  ec := pc * 4 + 32; sc := pc * 4 + 32; dc := 64; bc := 16384;
+  for _att: 0..<12 {
+    if !HIO_require(ar, CDRV_F_NC_EDGES, mem.nc_edges.count, ec) ||
+       !HIO_require(ar, CDRV_F_VRP_SITES, mem.vrp_sites.count, sc) ||
+       !HIO_require(ar, CDRV_F_AG_DIAGS, mem.ag_diags.count, dc) {
+      return false;
+    }
+    bytes := HIO_bytes(mem, ar, bc);
+    if ar[0].need_grow { return false; }
+    for i: 0..<b_scr.count { b_scr[i] = false; }
+    for i: 0..<m_scr.count { m_scr[i] = 0; }
+    r := VRP_plan_checks_c(
+      mem.ag_nodes[0..<f[0].ag_node_cnt], mem.ag_types[0..<f[0].ag_type_cnt], f[0].procs, f[0].checks,
+      ifx parsed.has_only then parsed.only else "", parsed.has_only, prof, parsed.verification_abi, false,
+      iblk[0..<pc], mem.nc_procs[0..<pc], mem.nc_procs[pc ..< pc * 2], mem.nc_checks[0..<cc],
+      mem.nc_edges[0..<ec], mem.ag_locs[0..<pc], mem.vrp_sites[0..<sc],
+      b_scr[0..<nn], b_scr[nn ..< nn + tn], b_scr[nn + tn ..< nn + tn * 2],
+      m_scr[0..<pc], m_scr[pc ..< pc + cc], iblk[pc ..< pc * 2], iblk[pc * 2 ..< pc * 2 + cc],
+      mem.ag_diags[0..<dc], bytes
+    );
+    if !r.capacity_exceeded {
+      if !r.ok {
+        HFE_emit_ag_diags(mem, ar, ds, src, mem.ag_diags[0..<dc], r.diag_count);
+        if !ds[0].json_errors && r.summary.count > 0 { HIO_err(mem, ar, r.summary); }
+        return false;
+      }
+      oprocs_out[0] = iblk[pc ..< pc + r.proc_count];
+      ochecks_out[0] = iblk[pc * 2 ..< pc * 2 + r.check_count];
+      return true;
+    }
+    ec *= 2; sc *= 2; dc *= 2; bc *= 2;
+  }
+  return false;
+}
+
+HEM_checks_c_emit_loop :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  opts: HFE_EmitOpts, verif_abi: int, pprocs: [] const int, entries: [] const ECD_CheckEntry,
+  dom_end: int, raw_out: [] string
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  env := HFE_build_ecd_env(mem, ar, ds, src, f, opts, false, "");
+  if ar[0].need_grow { return false; }
+  st: [1] ECD_State;
+  em_st: [1] ECB_State;
+  evals := mem.u64s[0..<ar[0].u64_pos];
+  elabs := mem.strs[0..<ar[0].str_pos];
+  scale := 1;
+  b_mark := ar[0].byte_pos; i_mark := ar[0].int_pos; bl_mark := ar[0].bool_pos; s_mark := ar[0].str_pos;
+  while scale <= 64 {
+    ar[0].byte_pos = b_mark; ar[0].int_pos = i_mark; ar[0].bool_pos = bl_mark; ar[0].str_pos = s_mark;
+    w := HFE_make_ecd_work(mem, ar, src, env, st[..], em_st[..], scale);
+    if ar[0].need_grow { return false; }
+    res := ECD_emit_native_checks_c_plan(env, w, verif_abi, pprocs, entries, mem.ecd_cdoms[0..<dom_end], evals, elabs);
+    if res.ok && !st[0].overflow {
+      raw_out[0] = cast(string)w.out_bytes[res.c_src.off ..< res.c_src.off + res.c_src.len];
+      return true;
+    }
+    scale *= 2;
+  }
+  return false;
+}
+
+HEM_checks_c_cmd :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, parsed: DCA_Parsed) -> int #effects(all) {
+  if parsed.out.count > 0 {
+    for u: 0..<src.unit_count {
+      if HEM_paths_alias(mem, ar, parsed.out, src.units[u].canonical) {
+        HIO_err_ln3(mem, ar, "coax: check C output aliases source '", src.units[u].canonical, "'");
+        return 1;
+      }
+    }
+    for i: 0..<src.desc_count {
+      if HEM_paths_alias(mem, ar, parsed.out, src.desc_paths[i]) {
+        HIO_err_ln3(mem, ar, "coax: check C output aliases descriptor '", src.desc_paths[i], "'");
+        return 1;
+      }
+    }
+  }
+  oprocs: [1] [] int;
+  ochecks: [1] [] int;
+  if !HEM_checks_c_plan(mem, ar, ds, src, f, opts, parsed, oprocs[..], ochecks[..]) {
+    if !ar[0].need_grow { HEM_say_errors(mem, ar, ds); }
+    return 1;
+  }
+  ccnt := ochecks[0].count;
+  if !HIO_require(ar, CDRV_F_ECD_CENTRIES, mem.ecd_centries.count, ccnt + 1) { return 1; }
+  entries := mem.ecd_centries[0..<ccnt];
+  dom_end := 0;
+  if parsed.verification_abi == 1 {
+    for i: 0..<ccnt {
+      idx := ochecks[0][i];
+      entries[i] = ECD_CheckEntry.{check_id = f[0].checks[idx], decl_index = idx};
+    }
+  } else {
+    tsteps := ifx parsed.steps > 0 then parsed.steps else cast(u64)20000000;
+    if !HEV_prepare_native_domains(mem, ar, cc_st, ds, ev_st, src, f, opts, ochecks[0], tsteps, entries, false) {
+      if !ar[0].need_grow { HEM_say_errors(mem, ar, ds); }
+      return 1;
+    }
+    for i: 0..<ccnt {
+      de := entries[i].dom_start + entries[i].dom_count;
+      if de > dom_end { dom_end = de; }
+    }
+  }
+  raw_s: [1] string;
+  if !HEM_checks_c_emit_loop(mem, ar, ds, src, f, opts, cast(int)parsed.verification_abi, oprocs[0], entries, dom_end, raw_s[..]) {
+    if !ar[0].need_grow { HEM_say_errors(mem, ar, ds); }
+    return 1;
+  }
+  full := HEM_prepend_provenance(mem, ar, src, raw_s[0]);
+  HEM_record_emitted(mem, ar, f, full);
+  if ar[0].need_grow { return 1; }
+  return ifx HEM_write_or_stdout(mem, ar, parsed.out, full) then 0 else 1;
+}
+
+HEM_run_frontend_check :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, opts: HFE_EmitOpts, lib_mode: int, query_only: bool, run_eval: bool, f: [] HFE_File
+) -> bool #effects(all) {
+  f[0] = HFE_File.{};
+  if !HFE_parse_file(mem, ar, ds, src, opts, f, query_only) { return false; }
+  if !HFE_check_file(mem, ar, ds, src, opts, lib_mode, false, f) { return false; }
+  if !HFE_run_semantic_passes(mem, ar, cc_st, ds, src, f, opts, query_only, false) { return false; }
+  if run_eval && !HEV_evaluate(mem, ar, cc_st, ds, ev_st, src, f, opts, f[0].run_steps) { return false; }
+  return true;
+}
+
+HEM_ety_to_drc :: (types: [] const AG_Type, pool: [] const ETY_CtVal, ct_idx: int, slot: int, vals_out: [] DRC_Val, used: [] int, ov: [] bool) #effects(reads, writes, traps) {
+  if ct_idx < 0 || ct_idx >= pool.count {
+    vals_out[slot] = DRC_Val.{invalid = true};
+    return;
+  }
+  cv := pool[ct_idx];
+  tid := cv.type;
+  if tid <= 0 || tid >= types.count {
+    vals_out[slot] = DRC_Val.{invalid = true};
+    return;
+  }
+  t := types[tid];
+  if t.carrier != 0 {
+    if cv.child_count <= 0 {
+      vals_out[slot] = DRC_Val.{type_id = tid, child_start = -1, child_count = 1, invalid = true};
+      return;
+    }
+    if used[0] >= vals_out.count { ov[0] = true; return; }
+    cs := used[0];
+    used[0] = cs + 1;
+    HEM_ety_to_drc(types, pool, cv.child_off, cs, vals_out, used, ov);
+    vals_out[slot] = DRC_Val.{type_id = tid, child_start = cs, child_count = 1};
+    return;
+  }
+  bits: u64 = 0; sv := ""; cs := 0; cc := 0; inv := false;
+  if t.kind == AG_KIND_INTEGER || t.kind == AG_KIND_ENUM || t.kind == AG_KIND_BOOL || t.kind == AG_KIND_VIEW || t.kind == AG_KIND_VOID {
+    bits = cv.bits;
+  } else if t.kind == AG_KIND_FLOATING {
+    bits = ifx t.bits == 32 then cast(u64)DPL_f64_to_f32_bits(cv.float_bits) else cv.float_bits;
+  } else if t.kind == AG_KIND_STRING {
+    sv = cv.text;
+  } else if t.kind == AG_KIND_STRUCT || t.kind == AG_KIND_ARRAY {
+    cs = used[0];
+    cc = cv.child_count;
+    if cc > vals_out.count - cs { ov[0] = true; return; }
+    used[0] = cs + cc;
+    for k: 0..<cc { HEM_ety_to_drc(types, pool, cv.child_off + k, cs + k, vals_out, used, ov); }
+  } else if DPL_is_sum_kind(t.kind) {
+    if cv.child_count > 0 {
+      if used[0] >= vals_out.count { ov[0] = true; return; }
+      cs = used[0]; cc = 1; used[0] = cs + 1;
+      HEM_ety_to_drc(types, pool, cv.child_off, cs, vals_out, used, ov);
+    }
+  } else {
+    inv = true;
+  }
+  vals_out[slot] = DRC_Val.{type_id = tid, bits = bits, sum_tag = cast(int)cv.sum_tag, str_val = sv, child_start = cs, child_count = cc, invalid = inv};
+}
+
+HEM_marshal_ety_defaults :: (
+  nodes: [] const AG_Node, types: [] const AG_Type, pool: [] const ETY_CtVal,
+  structs: [] const int, defs_out: [] DRC_FieldDefault, vals_out: [] DRC_Val, vused_out: [] int
+) -> int #effects(reads, writes, traps) {
+  dused := 0;
+  vused := [1] int.[0];
+  ov := [1] bool.[false];
+  for sid: structs {
+    if sid <= 0 || sid >= nodes.count { continue; }
+    fcur := nodes[sid].head;
+    while fcur > 0 && fcur < nodes.count {
+      ie_id := nodes[fcur].b;
+      if ie_id > 0 && ie_id < nodes.count {
+        if dused >= defs_out.count { return -1; }
+        ie := nodes[ie_id];
+        tid := ie.type;
+        if ie.kind == AG_TAG_EXPR_CT && ie.ct_id >= 0 && ie.ct_id < pool.count {
+          if vused[0] >= vals_out.count { return -1; }
+          vr := vused[0];
+          vused[0] = vr + 1;
+          HEM_ety_to_drc(types, pool, ie.ct_id, vr, vals_out, vused[..], ov[..]);
+          if ov[0] { return -1; }
+          defs_out[dused] = DRC_FieldDefault.{field_node = fcur, val_root = vr};
+        } else if ie.kind == AG_TAG_EXPR_INT || ie.kind == AG_TAG_EXPR_BOOL || ie.kind == AG_TAG_EXPR_ENUM ||
+                  ie.kind == AG_TAG_EXPR_FLOAT || ie.kind == AG_TAG_EXPR_STRING {
+          if vused[0] >= vals_out.count { return -1; }
+          vr := vused[0];
+          vused[0] = vr + 1;
+          inv := tid <= 0 || tid >= types.count;
+          fbits: u64 = 0;
+          if !inv && ie.kind == AG_TAG_EXPR_FLOAT {
+            fbits = ifx types[tid].bits == 32 then cast(u64)DPL_f64_to_f32_bits(ie.floating) else ie.floating;
+          }
+          vals_out[vr] = DRC_Val.{
+            type_id = ifx inv then 0 else tid,
+            bits = ifx inv then 0 else (ifx ie.kind == AG_TAG_EXPR_FLOAT then fbits else (ifx ie.kind == AG_TAG_EXPR_STRING then 0 else ie.value)),
+            str_val = ifx !inv && ie.kind == AG_TAG_EXPR_STRING then ie.name else "",
+            invalid = inv
+          };
+          defs_out[dused] = DRC_FieldDefault.{field_node = fcur, val_root = vr};
+        } else {
+          defs_out[dused] = DRC_FieldDefault.{field_node = fcur, val_root = -1};
+        }
+        dused += 1;
+      }
+      fcur = nodes[fcur].next;
+    }
+  }
+  vused_out[0] = vused[0];
+  return dused;
+}
+
+HEM_collect_compat_loop :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts,
+  pin: HFE_PassInput, facts: HFE_PassFacts, entry_u: int, row_base: int, row_cnt_out: [] int
+) -> bool #effects(all) {
+  ucnt := src.unit_count;
+  ecnt := src.exports.count;
+  ncnt := f[0].ag_node_cnt;
+  tcnt := f[0].ag_type_cnt;
+  pc := ifx facts.procs.count > 0 then facts.procs.count else 1;
+  edc := ifx facts.counts.edge_count > 0 then facts.counts.edge_count else 1;
+  stc := ifx facts.counts.site_count > 0 then facts.counts.site_count else 1;
+  iblk := HIO_ints(mem, ar, ucnt * 2 + f[0].structs.count + 1 + facts.procs.count + 1 + tcnt + 1 + ncnt + 1 + pc * 3);
+  efp_tx := HIO_bools(mem, ar, pc);
+  enames := HIO_strs(mem, ar, ifx ecnt > 0 then ecnt else 1);
+  if ar[0].need_grow ||
+     !HIO_require(ar, CDRV_F_EC_PROCS, mem.ec_procs.count, pc) ||
+     !HIO_require(ar, CDRV_F_EC_EDGES, mem.ec_edges.count, edc) ||
+     !HIO_require(ar, CDRV_F_EC_SITES, mem.ec_sites.count, stc) {
+    return false;
+  }
+  epos := 0;
+  for u: 0..<ucnt {
+    hu := src.units[u];
+    iblk[u] = epos;
+    iblk[ucnt + u] = hu.export_cnt;
+    for k: 0..<hu.export_cnt { enames[epos] = src.exports[hu.export_off + k].name; epos += 1; }
+  }
+  s_off := ucnt * 2;
+  scnt := 0;
+  for sid: f[0].structs {
+    if sid > 0 && sid < ncnt && !HEM_is_meta_struct(mem.ag_nodes[sid]) {
+      iblk[s_off + scnt] = sid;
+      scnt += 1;
+    }
+  }
+  ef_off := s_off + f[0].structs.count + 1;
+  for i: 0..<facts.procs.count {
+    iblk[ef_off + i] = facts.procs[i].proc_id;
+    efp_tx[i] = facts.procs[i].is_tx;
+  }
+  def_cap := 256;
+  val_cap := 512;
+  vused := [1] int.[0];
+  dcnt := -1;
+  for _da: 0..<10 {
+    if !HIO_require(ar, CDRV_F_DRC_DEFS, mem.drc_defs.count, def_cap) ||
+       !HIO_require(ar, CDRV_F_DRC_VALS, mem.drc_vals.count, val_cap) {
+      return false;
+    }
+    dcnt = HEM_marshal_ety_defaults(mem.ag_nodes[0..<ncnt], mem.ag_types[0..<tcnt], mem.ety_ctvals[0..<f[0].ct_pool_cnt], f[0].structs, mem.drc_defs[0..<def_cap], mem.drc_vals[0..<val_cap], vused[..]);
+    if dcnt >= 0 { break; }
+    def_cap *= 2; val_cap *= 2;
+  }
+  if dcnt < 0 { return false; }
+  tr_off := ef_off + facts.procs.count + 1;
+  np_off := tr_off + tcnt + 1;
+  bp_off := np_off + ncnt + 1;
+  return HEM_compat_iter(mem, ar, f, opts, pin, facts, entry_u, ucnt, ncnt, tcnt, pc, epos, s_off, scnt, ef_off, tr_off, np_off, bp_off, dcnt, vused[0], row_base, iblk, efp_tx, enames, row_cnt_out);
+}
+
+HEM_call_drc_collect :: (
+  types: [] const AG_Type, nodes: [] const AG_Node, f: [] HFE_File, opts: HFE_EmitOpts,
+  pin: HFE_PassInput, facts: HFE_PassFacts, entry_u: int, ucnt: int, ncnt: int, tcnt: int, pc: int,
+  epos: int, s_off: int, scnt: int, ef_off: int, tr_off: int, np_off: int, bp_off: int, ts_len: int, acap: int, ecap: int,
+  iblk: [] int, efp_tx: [] const bool, enames: [] const string, defs: [] const DRC_FieldDefault, vals: [] const DRC_Val,
+  ec_procs: [] EC_Procedure, ec_edges: [] EC_Edge, ec_sites: [] EC_Site, bblk: [] u8, rows: [] KC_Row
+) -> DRC_CollectResult #effects(all) {
+  return DRC_collect_surface(
+    types, nodes, pin.units, entry_u, iblk[0..<ucnt], iblk[ucnt ..< ucnt * 2], enames[0..<epos],
+    f[0].generic_structs, iblk[s_off ..< s_off + scnt], f[0].enums, f[0].unions, f[0].procs, f[0].generics,
+    iblk[ef_off ..< ef_off + facts.procs.count], efp_tx[0..<facts.procs.count], facts.edges, facts.sites, opts.wrapping,
+    defs, vals, bblk[0..<ts_len], iblk[tr_off ..< tr_off + tcnt + 1], iblk[np_off ..< np_off + ncnt + 1],
+    ec_procs, ec_edges, ec_sites,
+    iblk[bp_off ..< bp_off + pc], iblk[bp_off + pc ..< bp_off + pc * 2], iblk[bp_off + pc * 2 ..< bp_off + pc * 3],
+    bblk[ts_len ..< ts_len + acap], rows, bblk[ts_len + acap ..< ts_len + acap + ecap]
+  );
+}
+
+HEM_compat_iter :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, f: [] HFE_File, opts: HFE_EmitOpts,
+  pin: HFE_PassInput, facts: HFE_PassFacts, entry_u: int, ucnt: int, ncnt: int, tcnt: int, pc: int,
+  epos: int, s_off: int, scnt: int, ef_off: int, tr_off: int, np_off: int, bp_off: int,
+  dcnt: int, vcnt: int, row_base: int, iblk: [] int, efp_tx: [] const bool, enames: [] const string, row_cnt_out: [] int
+) -> bool #effects(all) {
+  acap := 16384; rcap := 256; ecap := 512;
+  ts_len := tcnt * 3 + 3;
+  for _att: 0..<12 {
+    if !HIO_require(ar, CDRV_F_KC_ROWS, mem.kc_rows.count, row_base + rcap) { return false; }
+    bblk := HIO_bytes(mem, ar, ts_len + acap + ecap);
+    if ar[0].need_grow { return false; }
+    for i: 0..<ts_len { bblk[i] = 0; }
+    cr := HEM_call_drc_collect(
+      mem.ag_types[0..<tcnt], mem.ag_nodes[0..<ncnt], f, opts, pin, facts, entry_u, ucnt, ncnt, tcnt, pc,
+      epos, s_off, scnt, ef_off, tr_off, np_off, bp_off, ts_len, acap, ecap, iblk, efp_tx, enames,
+      mem.drc_defs[0..<dcnt], mem.drc_vals[0..<vcnt],
+      mem.ec_procs[0..<facts.procs.count], mem.ec_edges[0..<facts.counts.edge_count], mem.ec_sites[0..<facts.counts.site_count],
+      bblk, mem.kc_rows[row_base ..< row_base + rcap]
+    );
+    if !cr.overflow {
+      if cr.err_len > 0 { _ = HIO_err_bytes(bblk[ts_len + acap ..< ts_len + acap + cr.err_len]); }
+      if !cr.ok { return false; }
+      row_cnt_out[0] = cr.row_count;
+      return KC_valid(mem.kc_rows[row_base ..< row_base + cr.row_count]);
+    }
+    acap *= 2; rcap *= 2; ecap *= 2;
+  }
+  return false;
+}
+
+HEM_parse_manifest_surface :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, text: string, row_base: int, row_cnt_out: [] int) -> bool #effects(reads, writes, traps) {
+  acap := ifx text.count + 64 > 1024 then text.count + 64 else 1024;
+  rcap := 256;
+  for _att: 0..<12 {
+    if !HIO_require(ar, CDRV_F_KC_ROWS, mem.kc_rows.count, row_base + rcap) { return false; }
+    abuf := HIO_bytes(mem, ar, acap);
+    if ar[0].need_grow { return false; }
+    mr := DRC_parse_manifest(text, abuf, mem.kc_rows[row_base ..< row_base + rcap]);
+    if !mr.overflow {
+      if !mr.ok { return false; }
+      row_cnt_out[0] = mr.row_count;
+      return KC_valid(mem.kc_rows[row_base ..< row_base + mr.row_count]);
+    }
+    acap *= 2; rcap *= 2;
+  }
+  return false;
+}
+
+HEM_finish_source_surface :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, path: string, opts: HFE_EmitOpts, src: HSL_Source, row_base: int, row_cnt_out: [] int
+) -> bool #effects(all) {
+  f: [1] HFE_File;
+  if !HEM_run_frontend_check(mem, ar, cc_st, ds, ev_st, src, opts, 1, false, true, f[..]) { return false; }
+  rp := HIO_realpath(mem, ar, path, true);
+  if ar[0].need_grow { return false; }
+  canon := ifx rp.ok then rp.val else path;
+  entry_u := -1;
+  for u: 0..<src.unit_count { if src.units[u].canonical == canon { entry_u = u; break; } }
+  pin: [1] HFE_PassInput;
+  facts: [1] HFE_PassFacts;
+  if entry_u < 0 || !HFE_build_pass_input(mem, ar, src, f[..], false, pin[..]) || !HFE_collect_pass_facts(mem, ar, f[..], pin[0], true, facts[..]) {
+    return false;
+  }
+  return HEM_collect_compat_loop(mem, ar, src, f[..], opts, pin[0], facts[0], entry_u, row_base, row_cnt_out);
+}
+
+HEM_load_surface :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, path: string, req_effect_decls: bool, row_base: int, row_cnt_out: [] int
+) -> bool #effects(all) {
+  rf := HIO_read_file(mem, ar, path);
+  if ar[0].need_grow { return false; }
+  if rf.ok && DRC_is_manifest(rf.val) {
+    return HEM_parse_manifest_surface(mem, ar, rf.val, row_base, row_cnt_out);
+  }
+  opts := HFE_EmitOpts.{require_effect_decls = req_effect_decls};
+  src: [1] HSL_Source;
+  empty_pkgs: [1] DCA_PkgEntry;
+  if !HSL_load_sources(mem, ar, ds, path, empty_pkgs[0..<0], src[..]) { return false; }
+  if ev_st[0].library_checks && src[0].unit_count >= 2 {
+    _ = HEV_library_units_and_drop(mem, ar, jpool, cc_st, ds, ev_st, src[..], opts);
+    if ar[0].need_grow { return false; }
+  }
+  if !HSL_expand_proto_imports(mem, ar, ds, src[..], opts.metal, false) { return false; }
+  return HEM_finish_source_surface(mem, ar, cc_st, ds, ev_st, path, opts, src[0], row_base, row_cnt_out);
+}
+
+HEM_compat_cmd :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, cc_st: [] HCC_State, ds: [] HSL_DiagState, ev_st: [] HEV_State, args: [] const string) -> int #effects(all) {
+  off := ifx args.count >= 2 && args[1] == "compat" then 2 else 0;
+  sub := ifx off <= args.count then args[off..<args.count] else args[0..<0];
+  a := DRC_parse_args(sub);
+  if !a.valid {
+    HIO_err(mem, ar, "usage: coax compat OLD NEW [--baseline BASE]\n       coax compat --emit MODULE.coax\n");
+    return 1;
+  }
+  n0 := [1] int.[0];
+  if a.emit {
+    if !HEM_load_surface(mem, ar, jpool, cc_st, ds, ev_st, sub[a.first_arg], !a.legacy, 0, n0[..]) {
+      if !ar[0].need_grow { HIO_err(mem, ar, "coax compat: invalid surface\n"); }
+      return 1;
+    }
+    cap := 4096;
+    for _att: 0..<14 {
+      obuf := HIO_bytes(mem, ar, cap);
+      if ar[0].need_grow { return 1; }
+      rr := DRC_render_manifest(mem.kc_rows[0..<n0[0]], obuf);
+      if !rr.overflow {
+        if rr.written > 0 { _ = HIO_out_bytes(obuf[0..<rr.written]); }
+        return 0;
+      }
+      cap *= 2;
+    }
+    return 1;
+  }
+  n1 := [1] int.[0];
+  n2 := [1] int.[0];
+  ok := HEM_load_surface(mem, ar, jpool, cc_st, ds, ev_st, sub[a.first_arg], false, 0, n0[..]);
+  if ok && !ar[0].need_grow { ok = HEM_load_surface(mem, ar, jpool, cc_st, ds, ev_st, sub[a.second_arg], true, n0[0], n1[..]); }
+  if ok && !ar[0].need_grow && a.has_baseline { ok = HEM_load_surface(mem, ar, jpool, cc_st, ds, ev_st, sub[a.base_arg], false, n0[0] + n1[0], n2[..]); }
+  if ar[0].need_grow { return 1; }
+  if !ok {
+    HIO_err(mem, ar, "coax compat: invalid or incomplete surface\n");
+    return 1;
+  }
+  ocap := 256; ecap := 4096;
+  for _att: 0..<12 {
+    bblk := HIO_bytes(mem, ar, ocap + ecap);
+    if ar[0].need_grow { return 1; }
+    cr := DRC_compare(
+      mem.kc_rows[0..<n0[0]], mem.kc_rows[n0[0] ..< n0[0] + n1[0]],
+      mem.kc_rows[n0[0] + n1[0] ..< n0[0] + n1[0] + n2[0]], a.has_baseline,
+      bblk[0..<ocap], bblk[ocap ..< ocap + ecap]
+    );
+    if !cr.overflow {
+      if cr.err_len > 0 { _ = HIO_err_bytes(bblk[ocap ..< ocap + cr.err_len]); }
+      if cr.out_len > 0 { _ = HIO_out_bytes(bblk[0..<cr.out_len]); }
+      return ifx cr.compatible then 0 else 1;
+    }
+    ocap *= 2; ecap *= 2;
+  }
+  return 1;
+}
+
+HEM_query_cache_dir :: (mem: CDRV_HostMem, ar: [] HIO_Alloc) -> string #effects(foreign, reads, writes, traps) {
+  ev := HIO_getenv_or(mem, ar, "COAX_QUERY_CACHE", "");
+  if ev.count > 0 { return ev; }
+  hm := HIO_getenv_or(mem, ar, "HOME", "/tmp");
+  return HIO_cat2(mem, ar, hm, "/.cache/coax-query");
+}
+
+HEM_query_warm_try :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cache_p: string, compiler: string, entry: string, opts: HFE_EmitOpts, counts_out: [] int) -> bool #effects(all) {
+  rf := HIO_read_file(mem, ar, cache_p);
+  if !rf.ok || ar[0].need_grow { return false; }
+  acap := ifx rf.val.count + 64 > 4096 then rf.val.count + 64 else 4096;
+  abuf := HIO_bytes(mem, ar, acap);
+  if ar[0].need_grow { return false; }
+  est := rf.val.count / 40 + 64;
+  ucap := 256; dscap := 32;
+  dcap := ifx est / 4 > 256 then est / 4 else 256;
+  rcap := ifx est > 512 then est else 512;
+  for _att: 0..<12 {
+    if !HIO_require(ar, CDRV_F_DRQ_UNITS, mem.drq_units.count, ucap) ||
+       !HIO_require(ar, CDRV_F_DRQ_DESCS, mem.drq_descs.count, dscap) ||
+       !HIO_require(ar, CDRV_F_DRQ_DECLS, mem.drq_decls.count, dcap) ||
+       !HIO_require(ar, CDRV_F_DRQ_REFS, mem.drq_refs.count, rcap) {
+      return false;
+    }
+    pr := DRQ_parse_index(rf.val, abuf, mem.drq_units[0..<ucap], mem.drq_descs[0..<dscap], mem.drq_decls[0..<dcap], mem.drq_refs[0..<rcap]);
+    if pr.overflow {
+      ucap *= 2; dscap *= 2; dcap *= 2; rcap *= 2;
+      continue;
+    }
+    if !pr.ok || !DRQ_index_meta_ok(pr.compiler, pr.entry, pr.profile, pr.library, pr.unit_count, compiler, entry, opts.profile_identity, opts.library) {
+      return false;
+    }
+    for i: 0..<pr.unit_count {
+      u := mem.drq_units[i];
+      urp := HIO_realpath(mem, ar, u.path, false);
+      usha := ifx urp.ok && urp.val == u.canonical then HIO_file_sha256(mem, ar, u.canonical) else "";
+      if ar[0].need_grow || !urp.ok || urp.val != u.canonical || usha != u.sha256 { return false; }
+    }
+    for i: 0..<pr.desc_count {
+      d := mem.drq_descs[i];
+      if d.sha256.count == 0 { return false; }
+      dsha := HIO_file_sha256(mem, ar, d.path);
+      if ar[0].need_grow || dsha != d.sha256 { return false; }
+    }
+    counts_out[0] = pr.unit_count;
+    counts_out[1] = pr.decl_count;
+    counts_out[2] = pr.ref_count;
+    return true;
+  }
+  return false;
+}
+
+HEM_query_build_loop :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, f: [] HFE_File, counts_out: [] int) -> bool #effects(all) {
+  uc := src.unit_count;
+  nc := ifx f[0].ag_node_cnt > 1 then f[0].ag_node_cnt else 1;
+  ecnt := src.exports.count;
+  dmax := f[0].generic_structs.count + f[0].structs.count + f[0].enums.count + f[0].constants.count + f[0].procs.count + f[0].generics.count + 8;
+  dht := ifx dmax * 4 > 64 then dmax * 4 else 64;
+  cht := ifx f[0].constants.count * 2 + 8 > 64 then f[0].constants.count * 2 + 8 else 64;
+  cn_cap := ifx f[0].constants.count > 0 then f[0].constants.count else 1;
+  if !HIO_require(ar, CDRV_F_AG_UNITS, mem.ag_units.count, uc + 1) ||
+     !HIO_require(ar, CDRV_F_DRQ_GENS, mem.drq_gens.count, src.gen_count + 1) ||
+     !HIO_require(ar, CDRV_F_DRQ_UNITS, mem.drq_units.count, uc + 1) ||
+     !HIO_require(ar, CDRV_F_DRQ_DECLS, mem.drq_decls.count, dmax * 2 + 2) {
+    return false;
+  }
+  iblk := HIO_ints(mem, ar, uc * 3 + f[0].structs.count + f[0].checks.count + nc * 3 + dht * 2 + cht + cn_cap + dmax * 2 + 8);
+  uclaims := HIO_bools(mem, ar, ifx uc > 0 then uc else 1);
+  sblk := HIO_strs(mem, ar, uc * 2 + (ifx ecnt > 0 then ecnt else 1) + nc);
+  if ar[0].need_grow { return false; }
+  epos := 0;
+  for u: 0..<uc {
+    su := src.units[u];
+    mem.ag_units[u] = AG_Unit.{path = su.path, canonical = su.canonical, module_name = su.module_name, begin = su.begin_off, end_offset = su.end_off, authority = su.authority, check_unit = su.check_unit};
+    iblk[u] = su.first_line;
+    iblk[uc + u] = epos;
+    iblk[uc * 2 + u] = su.export_cnt;
+    sblk[u] = su.text;
+    sblk[uc + u] = HFE_norm_abs_path(mem, ar, su.path);
+    if ar[0].need_grow { return false; }
+    uclaims[u] = su.claims;
+    for k: 0..<su.export_cnt { sblk[uc * 2 + epos] = src.exports[su.export_off + k].name; epos += 1; }
+  }
+  for g: 0..<src.gen_count {
+    hg := src.gens[g];
+    mem.drq_gens[g] = DRQ_Gen.{start = hg.start_off, end_offset = hg.end_off, directive = hg.dir_loc};
+  }
+  s_off := uc * 3;
+  scnt := 0;
+  for sid: f[0].structs {
+    if sid > 0 && sid < nc && !HEM_is_meta_struct(mem.ag_nodes[sid]) { iblk[s_off + scnt] = sid; scnt += 1; }
+  }
+  c_off := s_off + f[0].structs.count;
+  ccnt := 0;
+  for cid: f[0].checks {
+    if cid > 0 && cid < nc && mem.ag_nodes[cid].a > 0 { iblk[c_off + ccnt] = cid; ccnt += 1; }
+  }
+  pi_off := uc * 2 + (ifx ecnt > 0 then ecnt else 1);
+  pk_off := c_off + f[0].checks.count;
+  qlim := ifx f[0].query_pident.count <= nc then f[0].query_pident.count else nc;
+  for i: 0..<nc {
+    sblk[pi_off + i] = ifx i < qlim then f[0].query_pident[i] else "";
+    iblk[pk_off + i] = ifx i < qlim then f[0].query_pkstart[i] else 0;
+    iblk[pk_off + nc + i] = ifx i < qlim then f[0].query_pkcount[i] else 0;
+  }
+  return HEM_query_build_iter(mem, ar, src, f, uc, nc, epos, s_off, scnt, c_off, ccnt, pi_off, pk_off, dht, cht, cn_cap, dmax, iblk, uclaims, sblk, counts_out);
+}
+
+HEM_call_drq_build :: (
+  types: [] const AG_Type, nodes: [] const AG_Node, units: [] const AG_Unit, gens: [] const DRQ_Gen,
+  f: [] HFE_File, uc: int, nc: int, epos: int, s_off: int, scnt: int, c_off: int, ccnt: int,
+  pi_off: int, pk_off: int, dht: int, cht: int, cn_cap: int, dmax: int, ocap: int, rcap: int,
+  iblk: [] int, uclaims: [] bool, sblk: [] string, s2: [] string, i2: [] int, abuf: [] u8,
+  q_units: [] DRQ_Unit, q_decls: [] DRQ_Decl, q_refs: [] DRQ_Ref
+) -> DRQ_BuildResult #effects(all) {
+  h0 := pk_off + nc * 2; h1 := h0 + dht; h2 := h1 + dht; h3 := h2 + cht; h4 := h3 + cn_cap; h5 := h4 + nc;
+  return DRQ_build_index(
+    types, nodes, units, iblk[0..<uc], sblk[0..<uc], sblk[uc ..< uc * 2], uclaims[0..<uc],
+    iblk[uc ..< uc * 2], iblk[uc * 2 ..< uc * 3], sblk[uc * 2 ..< uc * 2 + epos], gens,
+    f[0].generic_structs, iblk[s_off ..< s_off + scnt], f[0].enums, f[0].constants,
+    f[0].procs, f[0].generics, iblk[c_off ..< c_off + ccnt], f[0].assertions,
+    sblk[pi_off ..< pi_off + nc], iblk[pk_off ..< pk_off + nc], iblk[pk_off + nc ..< pk_off + nc * 2], f[0].query_pkids,
+    q_units, q_decls[0..<dmax], q_refs,
+    iblk[h0..<h1], iblk[h1..<h2], iblk[h2..<h3], iblk[h3..<h4],
+    s2[0..<ocap], i2[0..<ocap], iblk[h4..<h5],
+    i2[ocap ..< ocap + rcap * 4], i2[ocap + rcap * 4 ..< ocap + rcap * 8], s2[ocap ..< ocap + rcap * 4],
+    iblk[h5 ..< h5 + dmax * 2 + 4], q_decls[dmax ..< dmax * 2], abuf
+  );
+}
+
+HEM_alloc_drq_iter :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, slen: int, ilen: int, blen: int, s_out: [] [] string, i_out: [] [] int, b_out: [] [] u8) -> bool #effects(reads, writes, traps) {
+  s_out[0] = HIO_strs(mem, ar, slen);
+  i_out[0] = HIO_ints(mem, ar, ilen);
+  b_out[0] = HIO_bytes(mem, ar, blen);
+  return !ar[0].need_grow;
+}
+
+HEM_query_build_iter :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, f: [] HFE_File,
+  uc: int, nc: int, epos: int, s_off: int, scnt: int, c_off: int, ccnt: int,
+  pi_off: int, pk_off: int, dht: int, cht: int, cn_cap: int, dmax: int,
+  iblk: [] int, uclaims: [] bool, sblk: [] string, counts_out: [] int
+) -> bool #effects(all) {
+  rcap := 1024;
+  ocap := ifx dmax * 4 > 128 then dmax * 4 else 128;
+  acap := 32768;
+  s2_o: [1] [] string; i2_o: [1] [] int; ab_o: [1] [] u8;
+  for _att: 0..<12 {
+    if !HIO_require(ar, CDRV_F_DRQ_REFS, mem.drq_refs.count, rcap) ||
+       !HEM_alloc_drq_iter(mem, ar, ocap + rcap * 4, ocap + rcap * 8, acap, s2_o[..], i2_o[..], ab_o[..]) {
+      return false;
+    }
+    br := HEM_call_drq_build(
+      mem.ag_types[0..<f[0].ag_type_cnt], mem.ag_nodes[0..<f[0].ag_node_cnt],
+      mem.ag_units[0..<uc], mem.drq_gens[0..<src.gen_count], f,
+      uc, nc, epos, s_off, scnt, c_off, ccnt, pi_off, pk_off, dht, cht, cn_cap, dmax, ocap, rcap,
+      iblk, uclaims, sblk, s2_o[0], i2_o[0], ab_o[0],
+      mem.drq_units[0..<uc], mem.drq_decls[0 ..< dmax * 2], mem.drq_refs[0..<rcap]
+    );
+    if !br.overflow {
+      counts_out[0] = uc;
+      counts_out[1] = br.decl_count;
+      counts_out[2] = br.ref_count;
+      return true;
+    }
+    rcap *= 2; ocap *= 2; acap *= 2;
+  }
+  return false;
+}
+
+HEM_query_save_cache :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, opts: HFE_EmitOpts, compiler: string, entry: string, dir: string, cache_p: string, counts: [] const int) #effects(all) {
+  dn := src.desc_count;
+  if !HIO_require(ar, CDRV_F_DRQ_DESCS, mem.drq_descs.count, dn + 1) { return; }
+  for i: 0..<dn {
+    sh := ifx src.desc_shas[i].count == 64 then src.desc_shas[i] else HIO_file_sha256(mem, ar, src.desc_paths[i]);
+    if ar[0].need_grow { return; }
+    mem.drq_descs[i] = DRQ_Desc.{path = src.desc_paths[i], sha256 = sh};
+  }
+  db := HIO_str_to_bytes(mem, ar, dir);
+  if ar[0].need_grow || cxhost_mkdir_p_bytes(db, 493) != 0 { return; }
+  scap := 16384;
+  for _att: 0..<12 {
+    sbuf := HIO_bytes(mem, ar, scap);
+    if ar[0].need_grow { return; }
+    sr := DRQ_serialize_index(
+      compiler, entry, opts.profile_identity, opts.library,
+      mem.drq_units[0..<counts[0]], mem.drq_descs[0..<dn], mem.drq_decls[0..<counts[1]], mem.drq_refs[0..<counts[2]], sbuf
+    );
+    if sr.overflow { scap *= 2; continue; }
+    if sr.ok {
+      tmp := HIO_cat4(mem, ar, cache_p, ".", HIO_u64_str(mem, ar, cast(u64)cxhost_getpid_self()), ".tmp");
+      if !ar[0].need_grow { _ = HIO_write_atomic(mem, ar, cache_p, tmp, cast(string)sbuf[0..<sr.written]); }
+    }
+    return;
+  }
+}
+
+HEM_query_cmd :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, input_path: string, opts: HFE_EmitOpts, parsed: DCA_Parsed, cli_pkgs: [] const DCA_PkgEntry) -> int #effects(all) {
+  comp := HCC_compiler_hash(mem, ar, cc_st);
+  if ar[0].need_grow { return 1; }
+  if comp.count == 0 {
+    HIO_err(mem, ar, "coax: query needs the final compiler, which can hash itself; build-only stage0 cannot\n");
+    return 1;
+  }
+  erp := HIO_realpath(mem, ar, input_path, false);
+  if ar[0].need_grow { return 1; }
+  if !erp.ok {
+    HIO_err_ln3(mem, ar, "coax: query: cannot read '", input_path, "'");
+    return 1;
+  }
+  dir := HEM_query_cache_dir(mem, ar);
+  cache_p := HIO_cat4(mem, ar, dir, "/", HIO_sha256_hex(mem, ar, erp.val), ".index");
+  if ar[0].need_grow { return 1; }
+  counts := [3] int.[0, 0, 0];
+  warm := !parsed.query_fresh && HEM_query_warm_try(mem, ar, cache_p, comp, erp.val, opts, counts[..]);
+  if ar[0].need_grow { return 1; }
+  if !warm {
+    src: [1] HSL_Source;
+    f: [1] HFE_File;
+    ok := HSL_load_sources(mem, ar, ds, input_path, cli_pkgs, src[..]) &&
+          HSL_expand_proto_imports(mem, ar, ds, src[..], opts.metal, true) &&
+          HFE_parse_file(mem, ar, ds, src[0], opts, f[..], true) &&
+          HFE_check_file(mem, ar, ds, src[0], opts, ifx opts.library then 1 else 2, false, f[..]) &&
+          HFE_run_semantic_passes(mem, ar, cc_st, ds, src[0], f[..], opts, true, false) &&
+          HEM_legacy_sum_admit(mem, ar, ds, src[0], f[..], "coax.query.v1 has no tagged-value or switch inventory; no index was published");
+    if ar[0].need_grow { return 1; }
+    if !ok { HEM_say_errors(mem, ar, ds); return 1; }
+    if !HEM_query_build_loop(mem, ar, src[0], f[..], counts[..]) { return 1; }
+    HEM_query_save_cache(mem, ar, src[0], opts, comp, erp.val, dir, cache_p, counts[..]);
+    if ar[0].need_grow { return 1; }
+  }
+  cwd := HIO_getcwd(mem, ar);
+  wcap := ifx counts[1] > 1 then counts[1] else 1;
+  ocap := 8192; ecap := 512;
+  for _att: 0..<12 {
+    bblk := HIO_bytes(mem, ar, wcap + ocap + ecap);
+    if ar[0].need_grow { return 1; }
+    for i: 0..<wcap { bblk[i] = 0; }
+    rr := DRQ_answer(
+      erp.val, cwd, mem.drq_units[0..<counts[0]], mem.drq_decls[0..<counts[1]], mem.drq_refs[0..<counts[2]],
+      parsed.query_form, parsed.query_name, ds[0].json_errors,
+      bblk[0..<wcap], bblk[wcap ..< wcap + ocap], bblk[wcap + ocap ..< wcap + ocap + ecap]
+    );
+    if rr.overflow { ocap *= 2; ecap *= 2; continue; }
+    if !rr.ok {
+      if rr.err_len > 0 { _ = HIO_err_bytes(bblk[wcap + ocap ..< wcap + ocap + rr.err_len]); }
+      return 1;
+    }
+    if rr.written > 0 { _ = HIO_out_bytes(bblk[wcap ..< wcap + rr.written]); }
+    return 0;
+  }
+  return 1;
+}
+
+HEM_make_ctir_builder :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, bst: [] CTIR_BuildState) -> CTIR_Builder #effects(reads, writes, traps) {
+  if !HIO_require(ar, CDRV_F_CTIR_PROCS, mem.ctir_procs.count, 512) ||
+     !HIO_require(ar, CDRV_F_CTIR_INSTS, mem.ctir_insts.count, 65536) ||
+     !HIO_require(ar, CDRV_F_CTIR_TAGS, mem.ctir_tags.count, 131072) ||
+     !HIO_require(ar, CDRV_F_CTIR_MSLOTS, mem.ctir_mslots.count, 1024) {
+    return CTIR_Builder.{};
+  }
+  cargs := HIO_ints(mem, ar, 16384);
+  if ar[0].need_grow { return CTIR_Builder.{}; }
+  bst[0] = CTIR_BuildState.{};
+  return CTIR_Builder.{
+    procs = mem.ctir_procs[0..<512],
+    insts = mem.ctir_insts[0..<65536],
+    reg_types = mem.ctir_tags[0..<65536],
+    mem_slots = mem.ctir_mslots[0..<1024],
+    call_args = cargs,
+    state = bst
+  };
+}
+
+HEM_run_cap_cmd :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, av: [] const string, out_s: [] string) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  r := HIO_spawn(mem, ar, av, "", 3, 60000, 1048576, 4096);
+  if ar[0].need_grow || r.rc != 0 || r.timed_out || r.exit_code != 0 || r.term_sig != 0 { return false; }
+  out_s[0] = r.stdout_s;
+  return true;
+}
+
+HEM_ctir_lockstep_tests :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts,
+  b: CTIR_Builder, sab: string, msg_sb: CTET_StrBuf
+) -> bool #effects(all) {
+  all_ok := true;
+  empty_u64: [1] u64;
+  empty_b: [1] bool;
+  empty_u32: [1] u32;
+  for i: 0..<f[0].checks.count {
+    cid := f[0].checks[i];
+    if cid <= 0 || cid >= f[0].ag_node_cnt { continue; }
+    cn := mem.ag_nodes[cid];
+    if AG_has_flag(cn.flags, AG_F_FLAG) || cn.a <= 0 { continue; }
+    csteps := ifx cn.value > 0 then cn.value else cast(u64)20000000;
+    otrap := [1] bool.[false];
+    obits := [1] u64.[0];
+    erc := HEV_eval_scalar_probe(mem, ar, cc_st, ds, ev_st, src, f, opts, cn.a, empty_u64[0..<0], empty_b[0..<0], empty_u32[0..<0], csteps, otrap[..], obits[..]);
+    if ar[0].need_grow { return false; }
+    if erc != 0 { continue; }
+    nodes := mem.ag_nodes[0..<f[0].ag_node_cnt];
+    types := mem.ag_types[0..<f[0].ag_type_cnt];
+    if !CTVD_check_test_lockstep(b, nodes, types, cn.a, cn.name, sab, !otrap[0], false, false, 1000000, msg_sb) {
+      HSL_error_at(mem, ar, ds, src, cn.loc, "E0720", CTET_sb_view(msg_sb), "");
+      all_ok = false;
+    }
+  }
+  return all_ok;
+}
+
+HEM_ctir_lockstep_probes :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts,
+  b: CTIR_Builder, sab: string, ls_c_sb: CTET_StrBuf, store: CTVD_ProbeStore, msg_sb: CTET_StrBuf
+) -> bool #effects(all) {
+  all_ok := true;
+  for pid: f[0].procs {
+    sig: [1] CTP_ProcSig;
+    np := CTVD_prep_probe_proc(b, mem.ag_nodes[0..<f[0].ag_node_cnt], mem.ag_types[0..<f[0].ag_type_cnt], pid, sab, sig[..]);
+    for pi: 0..<np {
+      abits: [4] u64;
+      aisf: [4] bool;
+      aw: [4] u32;
+      for ai: 0..<sig[0].param_count {
+        pt := sig[0].param_tags[ai];
+        wb := CTIR_type_bits(pt);
+        raw := CTVD_probe_arg_bits(pt, pi, ai);
+        isf := CTIR_type_is_float(pt);
+        aisf[ai] = isf;
+        aw[ai] = wb;
+        abits[ai] = ifx isf then raw else CTVD_probe_sbits(pt, raw);
+      }
+      pcnt := sig[0].param_count;
+      otrap := [1] bool.[false];
+      oraw := [1] u64.[0];
+      if HEV_eval_scalar_probe(mem, ar, cc_st, ds, ev_st, src, f, opts, pid, abits[0..<pcnt], aisf[0..<pcnt], aw[0..<pcnt], 200000, otrap[..], oraw[..]) != 0 {
+        if ar[0].need_grow { return false; }
+        continue;
+      }
+      if ar[0].need_grow { return false; }
+      rw := CTIR_type_bits(sig[0].ret_tag);
+      eb := ifx otrap[0] || rw == 0 then cast(u64)0
+            else (ifx CTIR_type_is_float(sig[0].ret_tag) then oraw[0] else (oraw[0] & CTIR_width_mask(rw)));
+      pn := mem.ag_nodes[pid];
+      if CTVD_eval_and_record_probe(CTIR_built_module(b), pn, pid, sig[0], pi, otrap[0], eb, 200000, ls_c_sb, store, msg_sb) < 0 {
+        HSL_error_at(mem, ar, ds, src, pn.loc, "E0720", CTET_sb_view(msg_sb), "");
+        all_ok = false;
+      }
+    }
+  }
+  return all_ok;
+}
+
+HEM_ctir_lockstep_c11 :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  ls_c_src: string, store: CTVD_ProbeStore, msg_sb: CTET_StrBuf
+) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  dir := HEM_make_mkdtemp(mem, ar, "coax-ls-");
+  if dir.count == 0 || ar[0].need_grow { return true; }
+  cc := HIO_getenv_or(mem, ar, "COAX_CC", "cc");
+  cp := HIO_cat2(mem, ar, dir, "/ls.c");
+  bp := HIO_cat2(mem, ar, dir, "/ls");
+  ok := true;
+  out_s: [1] string;
+  av_cc := [7] string.[cc, "-std=c11", "-O1", cp, "-lm", "-o", bp];
+  av_run := [1] string.[bp];
+  if HIO_write_file(mem, ar, cp, ls_c_src, 420) &&
+     HEM_run_cap_cmd(mem, ar, av_cc[..], out_s[..]) &&
+     HEM_run_cap_cmd(mem, ar, av_run[..], out_s[..]) {
+    bad := CTVD_verify_c11_stdout(mem.ag_nodes[0..<f[0].ag_node_cnt], out_s[0], store, msg_sb);
+    if bad >= 0 {
+      nid := store.proc_nids[bad];
+      loc := ifx nid > 0 && nid < f[0].ag_node_cnt then mem.ag_nodes[nid].loc else AG_Loc.{line = 1, column = 1, offset = 0};
+      HSL_error_at(mem, ar, ds, src, loc, "E0720", CTET_sb_view(msg_sb), "");
+      ok = false;
+    }
+  }
+  HEM_rm_rf(mem, ar, dir);
+  return ok;
+}
+
+HEM_ctir_lockstep_run :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, in_opts: HFE_EmitOpts, c_source: string, run_c11: bool
+) -> bool #effects(all) {
+  opts := in_opts;
+  opts.wrapping = false;
+  sab0 := HIO_getenv_or(mem, ar, "COAX_SABOTAGE_CTIR", "");
+  sab := ifx sab0.count > 0 then sab0 else HIO_getenv_or(mem, ar, "COAX_CTIR_SABOTAGE", "");
+  bst: [1] CTIR_BuildState;
+  b := HEM_make_ctir_builder(mem, ar, bst[..]);
+  cap := f[0].procs.count * 4 + 4;
+  if ar[0].need_grow || !HIO_require(ar, CDRV_F_CTIR_TAGS, mem.ctir_tags.count, 65536 + cap) { return false; }
+  base_c := c_source;
+  if run_c11 && base_c.count == 0 {
+    copts := opts;
+    copts.library = true;
+    env := HFE_build_ecd_env(mem, ar, ds, src, f, copts, false, "");
+    env.elided_counts = HEM_node_elided_counts(mem, ar, f);
+    ib: [1] u64;
+    rc: [1] string;
+    if ar[0].need_grow || !HEM_emit_c_loop(mem, ar, ds, src, f, env, rc[..], ib[..]) { return false; }
+    base_c = rc[0];
+  }
+  ls_cap := base_c.count + 65536;
+  bblk := HIO_bytes(mem, ar, 2048 + ls_cap);
+  ptr := HIO_bools(mem, ar, cap);
+  pbt := HIO_u64s(mem, ar, cap);
+  pnd := HIO_ints(mem, ar, cap + 3);
+  if ar[0].need_grow { return false; }
+  pnd[cap] = 0; pnd[cap + 1] = 0; pnd[cap + 2] = 0;
+  msg_sb := CTET_StrBuf.{buf = bblk[0..<2048], pos = pnd[cap ..< cap + 1]};
+  ls_sb := CTET_StrBuf.{buf = bblk[2048 ..< 2048 + ls_cap], pos = pnd[cap + 1 ..< cap + 2]};
+  CTET_sb_init(ls_sb);
+  if run_c11 { _ = CTET_prepare_lockstep_c_prefix(base_c, ls_sb); }
+  store := CTVD_ProbeStore.{
+    rtags = mem.ctir_tags[65536 ..< 65536 + cap], traps = ptr, bits = pbt,
+    proc_nids = pnd[0..<cap], count = pnd[cap + 2 ..< cap + 3]
+  };
+  ok1 := HEM_ctir_lockstep_tests(mem, ar, cc_st, ds, ev_st, src, f, opts, b, sab, msg_sb);
+  if ar[0].need_grow { return false; }
+  ok2 := HEM_ctir_lockstep_probes(mem, ar, cc_st, ds, ev_st, src, f, opts, b, sab, ls_sb, store, msg_sb);
+  if ar[0].need_grow { return false; }
+  all_ok := ok1 && ok2;
+  if run_c11 && store.count[0] > 0 && all_ok && CTET_finish_lockstep_c(ls_sb) {
+    if !HEM_ctir_lockstep_c11(mem, ar, ds, src, f, CTET_sb_view(ls_sb), store, msg_sb) { all_ok = false; }
+  }
+  return all_ok;
+}
+
+HEM_ctir_lockstep_env :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, c_source: string) -> bool #effects(all) {
+  ev := HIO_getenv(mem, ar, "COAX_CTIR_LOCKSTEP");
+  if ar[0].need_grow { return false; }
+  if !ev.ok || ev.val.count == 0 || ev.val == "0" { return true; }
+  return HEM_ctir_lockstep_run(mem, ar, cc_st, ds, ev_st, src, f, opts, c_source, true);
+}
+
+HEM_parse_tv_args :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, args: [] const string, parsed_out: [] DCA_Parsed, pkgs_out: [] [] DCA_PkgEntry, opts_out: [] HFE_EmitOpts) -> int #effects(all) {
+  ucap := 32; mcap := 32; pcap := 32; wcap := 64;
+  for _att: 0..<8 {
+    if !HIO_require(ar, CDRV_F_DCA_PKGS, mem.dca_pkgs.count, pcap) { return 1; }
+    sblk := HIO_strs(mem, ar, ucap + mcap);
+    wbuf := HIO_ints(mem, ar, wcap);
+    if ar[0].need_grow { return 1; }
+    p := DCA_parse(args, sblk[0..<ucap], sblk[ucap ..< ucap + mcap], mem.dca_pkgs[0..<pcap], wbuf);
+    if p.overflow {
+      if p.unit_count > ucap { ucap = p.unit_count * 2; }
+      if p.merge_count > mcap { mcap = p.merge_count * 2; }
+      if p.pkg_count > pcap { pcap = p.pkg_count * 2; }
+      if p.worker_count > wcap { wcap = p.worker_count * 2; }
+      continue;
+    }
+    if p.has_near_percent { ds[0].near_pct = p.near_percent; ds[0].near_pct_init = true; }
+    if p.has_diagnostics { ds[0].diagnostics_json = p.diagnostics_json; }
+    if p.json || p.has_diagnostics { ds[0].json_errors = p.json; }
+    if p.notes { ds[0].opt_notes = true; }
+    if p.outcome == 2 { HIO_err(mem, ar, DCA_usage()); return 2; }
+    if p.outcome != 0 {
+      if p.err_msg.count > 0 { HIO_err(mem, ar, p.err_msg); }
+      return p.exit_code;
+    }
+    req := CP_Request.{
+      legacy_release = p.legacy_release, arithmetic = p.arithmetic, arithmetic_count = p.arithmetic_count,
+      optimization = p.optimization, optimization_count = p.optimization_count,
+      build_profile = p.build_profile, build_profile_count = p.build_profile_count,
+      debug_info = p.debug_info, debug_count = p.debug_count, source_map = p.has_source_map
+    };
+    prof := CP_resolve("build", req);
+    if prof.error != CP_Error.none {
+      HIO_err_ln2(mem, ar, "coax: ", CP_message(prof.error));
+      return 1;
+    }
+    parsed_out[0] = p;
+    pkgs_out[0] = mem.dca_pkgs[0..<p.pkg_count];
+    opts_out[0] = HFE_EmitOpts.{
+      run_steps = p.run_steps, run_steps_given = p.run_steps_given, prove_steps = p.prove_steps,
+      wrapping = prof.arithmetic == 1, optimization = prof.optimization, development = prof.development,
+      debug_info = prof.debug_info, profile_identity = prof.identity, library = true,
+      notes = p.notes, check_slots = p.check_slots, traversal_limit = p.traversal,
+      shrink_steps = p.shrink_steps, no_shrink = p.no_shrink
+    };
+    return 0;
+  }
+  return 1;
+}
+
+HEM_pick_tv_clang :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, is_apple_out: [] bool) -> string #effects(foreign, io, reads, writes, traps) {
+  is_apple_out[0] = HIO_embedded(mem, ar, 9) == "3";
+  tv_cl := HIO_getenv_or(mem, ar, "COAX_TV_CLANG", "");
+  cc_ev := HIO_getenv_or(mem, ar, "COAX_CC", "");
+  ub := HIO_str_to_bytes(mem, ar, "/usr/bin/clang");
+  bb := HIO_str_to_bytes(mem, ar, "/opt/homebrew/opt/llvm/bin/clang");
+  if ar[0].need_grow { return "clang"; }
+  return CTVD_pick_clang(tv_cl, cc_ev, cxhost_access_mode(ub, 4) == 0, cxhost_access_mode(bb, 4) == 0);
+}
+
+HEM_tv_target_loop :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  opts: HFE_EmitOpts, parsed: DCA_Parsed, mod: CTIR_Module, sig: CTP_ProcSig, pid: int,
+  sym: string, c_path: string, clang_bin: string, opt_fl: string, is_apple: bool,
+  tgts: [] const u32, nt: int, first_io: [] bool, rows_sb: CTET_StrBuf, msg_sb: CTET_StrBuf
+) -> bool #effects(all) {
+  all_ok := true;
+  msteps := ifx opts.prove_steps > 0 then opts.prove_steps else cast(u64)250000;
+  for ti: 0..<nt {
+    t := tgts[ti];
+    art := "";
+    got := false;
+    if parsed.tv_art_in.count > 0 {
+      rf := HIO_read_file(mem, ar, parsed.tv_art_in);
+      if ar[0].need_grow { return false; }
+      if rf.ok { art = rf.val; got = true; }
+    } else if t <= 2 {
+      cfl := CTVD_clang_flag(t, is_apple);
+      out_a: [1] string;
+      if parsed.tv_fastmath {
+        av := [12] string.[clang_bin, "-std=c11", opt_fl, "-fno-vectorize", "-fno-slp-vectorize", "-fno-stack-protector", "-ffast-math", cfl, "-S", c_path, "-o", "-"];
+        got = HEM_run_cap_cmd(mem, ar, av[..], out_a[..]);
+      } else {
+        av := [11] string.[clang_bin, "-std=c11", opt_fl, "-fno-vectorize", "-fno-slp-vectorize", "-fno-stack-protector", cfl, "-S", c_path, "-o", "-"];
+        got = HEM_run_cap_cmd(mem, ar, av[..], out_a[..]);
+      }
+      if ar[0].need_grow { return false; }
+      if got { art = out_a[0]; }
+    }
+    ebuf := HIO_bytes(mem, ar, art.count + 65536);
+    if ar[0].need_grow { return false; }
+    epos := [1] int.[0];
+    em_sb := CTET_StrBuf.{buf = ebuf, pos = epos[..]};
+    ok := CTVD_run_tv_step(
+      mem.ag_nodes[0..<f[0].ag_node_cnt], mod, sig, pid, t, parsed.tv_art_in.count > 0 || t <= 2,
+      got, art, sym, parsed.tv_fastmath, parsed.tv_allow_fastmath, msteps, opts.optimization,
+      first_io[0], em_sb, rows_sb, msg_sb
+    );
+    first_io[0] = false;
+    if parsed.tv_emit_art.count > 0 && epos[0] > 0 {
+      _ = HIO_write_file(mem, ar, parsed.tv_emit_art, CTET_sb_view(em_sb), 420);
+    }
+    if !ok {
+      all_ok = false;
+      HSL_error_at(mem, ar, ds, src, mem.ag_nodes[pid].loc, "E0721", CTET_sb_view(msg_sb), "");
+    } else if !ds[0].json_errors {
+      HIO_out(mem, ar, CTET_sb_view(msg_sb));
+    }
+  }
+  return all_ok;
+}
+
+HEM_verify_codegen_run :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  opts: HFE_EmitOpts, parsed: DCA_Parsed, eprocs: [] const int, tgts: [] const u32, nt: int,
+  rows_sb: CTET_StrBuf, msg_sb: CTET_StrBuf
+) -> bool #effects(all) {
+  env := HFE_build_ecd_env(mem, ar, ds, src, f, opts, false, "");
+  env.elided_counts = HEM_node_elided_counts(mem, ar, f);
+  ib: [1] u64;
+  full_c: [1] string;
+  if ar[0].need_grow || !HEM_emit_c_loop(mem, ar, ds, src, f, env, full_c[..], ib[..]) { return false; }
+  tmp_dir := HEM_make_mkdtemp(mem, ar, "coax-tv-");
+  is_apple := [1] bool.[false];
+  clang_bin := HEM_pick_tv_clang(mem, ar, is_apple[..]);
+  opt_fl := HIO_cat2(mem, ar, "-O", HIO_u64_str(mem, ar, cast(u64)CTVD_clamp_opt(opts.optimization)));
+  bst: [1] CTIR_BuildState;
+  b := HEM_make_ctir_builder(mem, ar, bst[..]);
+  bblk := HIO_bytes(mem, ar, 512 + full_c[0].count + 2048);
+  if ar[0].need_grow { HEM_rm_rf(mem, ar, tmp_dir); return false; }
+  all_ok := true;
+  first_row := [1] bool.[true];
+  for pid: eprocs {
+    nodes := mem.ag_nodes[0..<f[0].ag_node_cnt];
+    types := mem.ag_types[0..<f[0].ag_type_cnt];
+    if !CTAL_lower_proc_closure(b, nodes, types, pid, opts.wrapping, true) {
+      if parsed.tv_proc.count > 0 {
+        HSL_error_at(mem, ar, ds, src, nodes[pid].loc, "E0721", HIO_cat3(mem, ar, "procedure '", nodes[pid].name, "' exceeds bounded CTIR translation-validation subset"), "");
+        all_ok = false;
+      }
+      continue;
+    }
+    spos := [2] int.[0, 0];
+    sym_sb := CTET_StrBuf.{buf = bblk[0..<512], pos = spos[0..<1]};
+    prep_sb := CTET_StrBuf.{buf = bblk[512 ..< 512 + full_c[0].count + 2048], pos = spos[1..<2]};
+    _ = CTET_proc_c_symbol(nodes[pid], sym_sb);
+    _ = CTET_prepare_target_c(full_c[0], CTET_sb_view(sym_sb), prep_sb);
+    sym := CTET_sb_view(sym_sb);
+    c_path := HIO_cat4(mem, ar, tmp_dir, "/", sym, ".c");
+    _ = HIO_write_file(mem, ar, c_path, CTET_sb_view(prep_sb), 420);
+    if ar[0].need_grow { HEM_rm_rf(mem, ar, tmp_dir); return false; }
+    sig := CTP_proc_sig(nodes, types, pid, parsed.tv_slice_len);
+    if !HEM_tv_target_loop(mem, ar, ds, src, f, opts, parsed, CTIR_built_module(b), sig, pid, sym, c_path, clang_bin, opt_fl, is_apple[0], tgts, nt, first_row[..], rows_sb, msg_sb) {
+      all_ok = false;
+    }
+    if ar[0].need_grow { HEM_rm_rf(mem, ar, tmp_dir); return false; }
+  }
+  HEM_rm_rf(mem, ar, tmp_dir);
+  return all_ok;
+}
+
+HEM_tv_after_load :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, opts: HFE_EmitOpts, parsed: DCA_Parsed
+) -> int #effects(all) {
+  f: [1] HFE_File;
+  if !HEM_run_frontend_check(mem, ar, cc_st, ds, ev_st, src, opts, 1, false, true, f[..]) {
+    if !ar[0].need_grow { HEM_say_errors(mem, ar, ds); }
+    return 1;
+  }
+  bblk := HIO_bytes(mem, ar, 256 + 4096 + 262144);
+  eprocs := HIO_ints(mem, ar, ifx f[0].procs.count > 0 then f[0].procs.count else 1);
+  if ar[0].need_grow { return 1; }
+  spos := [3] int.[0, 0, 0];
+  bad_sb := CTET_StrBuf.{buf = bblk[0..<256], pos = spos[0..<1]};
+  msg_sb := CTET_StrBuf.{buf = bblk[256..<4352], pos = spos[1..<2]};
+  rows_sb := CTET_StrBuf.{buf = bblk[4352..<266496], pos = spos[2..<3]};
+  CTET_sb_init(rows_sb);
+  tgts: [5] u32;
+  nt := CTVD_parse_targets(parsed.tv_target, tgts[..], bad_sb);
+  if nt <= 0 || ((parsed.tv_emit_art.count > 0 || parsed.tv_art_in.count > 0) && nt != 1) {
+    if nt == 0 { HIO_err(mem, ar, "coax: verify-codegen requires at least one --target\n"); }
+    else if nt < 0 { HIO_err_ln3(mem, ar, "coax: unknown verify-codegen target '", CTET_sb_view(bad_sb), "' (expected llvm, arm64, x86_64, ptx, spirv, or all)"); }
+    else { HIO_err(mem, ar, "coax: --artifact / --emit-artifact requires a single --target\n"); }
+    return 1;
+  }
+  ls_ok := HEM_ctir_lockstep_run(mem, ar, cc_st, ds, ev_st, src, f[..], opts, "", true);
+  if ar[0].need_grow { return 1; }
+  epcnt := 0;
+  for pid: f[0].procs {
+    if pid > 0 && pid < f[0].ag_node_cnt && CTVD_proc_eligible(mem.ag_nodes[pid], parsed.tv_proc) {
+      eprocs[epcnt] = pid;
+      epcnt += 1;
+    }
+  }
+  if epcnt == 0 {
+    emsg := ifx parsed.tv_proc.count == 0 then "no procedures eligible for translation validation"
+            else HIO_cat3(mem, ar, "procedure '", parsed.tv_proc, "' not found for translation validation");
+    HSL_error_at(mem, ar, ds, src, AG_Loc.{line = 1, column = 1, offset = 0}, "E0721", emsg, "");
+    return 1;
+  }
+  tv_ok := HEM_verify_codegen_run(mem, ar, ds, src, f[..], opts, parsed, eprocs[0..<epcnt], tgts[..], nt, rows_sb, msg_sb);
+  if ar[0].need_grow { return 1; }
+  all_ok := ls_ok && tv_ok;
+  rbuf := HIO_bytes(mem, ar, spos[2] + 2048);
+  if ar[0].need_grow { return 1; }
+  rpos := [1] int.[0];
+  rec_sb := CTET_StrBuf.{buf = rbuf, pos = rpos[..]};
+  _ = CTVD_finish_receipt(parsed.input, all_ok, ls_ok, opts.optimization, CTET_sb_view(rows_sb), rec_sb);
+  if parsed.tv_receipt.count > 0 { _ = HIO_write_file(mem, ar, parsed.tv_receipt, CTET_sb_view(rec_sb), 420); }
+  if ds[0].json_errors && !ds[0].diagnostics_json { HIO_out(mem, ar, CTET_sb_view(rec_sb)); }
+  if !all_ok { HEM_say_errors(mem, ar, ds); }
+  return ifx all_ok then 0 else 1;
+}
+
+HEM_verify_codegen_cmd :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, cc_st: [] HCC_State, ds: [] HSL_DiagState, ev_st: [] HEV_State, args: [] const string) -> int #effects(all) {
+  parsed: [1] DCA_Parsed;
+  pkgs: [1] [] DCA_PkgEntry;
+  opts: [1] HFE_EmitOpts;
+  prc := HEM_parse_tv_args(mem, ar, ds, args, parsed[..], pkgs[..], opts[..]);
+  if ar[0].need_grow { return 1; }
+  if prc != 0 { return prc; }
+  src: [1] HSL_Source;
+  if !HSL_load_sources(mem, ar, ds, parsed[0].input, pkgs[0], src[..]) {
+    if !ar[0].need_grow { HEM_say_errors(mem, ar, ds); }
+    return 1;
+  }
+  if ev_st[0].library_checks && !opts[0].goals && src[0].unit_count >= 2 {
+    _ = HEV_library_units_and_drop(mem, ar, jpool, cc_st, ds, ev_st, src[..], opts[0]);
+    if ar[0].need_grow { return 1; }
+  }
+  if !HSL_expand_proto_imports(mem, ar, ds, src[..], opts[0].metal, false) {
+    if !ar[0].need_grow { HEM_say_errors(mem, ar, ds); }
+    return 1;
+  }
+  return HEM_tv_after_load(mem, ar, cc_st, ds, ev_st, src[0], opts[0], parsed[0]);
+}
+
+
+HEM_meta_put :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, f: [] HFE_File, key: string, val: string) #effects(reads, writes, traps) {
+  if f.count == 0 { return; }
+  tag := HIO_cat2(mem, ar, key, val);
+  if ar[0].need_grow { return; }
+  for i: 0..<f[0].emitted_opt_cnt {
+    cur := f[0].emitted_opt_keys[i];
+    if cur.count >= key.count && cur[0..<key.count] == key {
+      f[0].emitted_opt_keys[i] = tag;
+      return;
+    }
+  }
+  if f[0].emitted_opt_keys.count < 256 {
+    prev_n := f[0].emitted_opt_cnt;
+    next_k := HIO_strs(mem, ar, 256);
+    if ar[0].need_grow { return; }
+    for i: 0..<prev_n { next_k[i] = f[0].emitted_opt_keys[i]; }
+    f[0].emitted_opt_keys = next_k;
+  }
+  if f[0].emitted_opt_cnt < f[0].emitted_opt_keys.count {
+    f[0].emitted_opt_keys[f[0].emitted_opt_cnt] = tag;
+    f[0].emitted_opt_cnt += 1;
+  }
+}
+
+HEM_meta_get :: (f: [] HFE_File, key: string) -> HIO_OptStr #effects(reads, traps) {
+  if f.count == 0 { return HIO_OptStr.{}; }
+  for i: 0..<f[0].emitted_opt_cnt {
+    cur := f[0].emitted_opt_keys[i];
+    if cur.count >= key.count && cur[0..<key.count] == key {
+      return HIO_OptStr.{ok = true, val = cur[key.count ..< cur.count]};
+    }
+  }
+  return HIO_OptStr.{};
+}
+
+HEM_record_emitted :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, f: [] HFE_File, text: string) #effects(reads, writes, traps) {
+  if f.count == 0 { return; }
+  sha := HIO_sha256_hex(mem, ar, text);
+  if !ar[0].need_grow { HEM_meta_put(mem, ar, f, "#hem_emitted:", sha); }
+}
+
+HEM_record_phase_ns :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, f: [] HFE_File, phase: string, ns: u64) #effects(reads, writes, traps) {
+  k := HIO_cat3(mem, ar, "#hem_phase:", phase, ":");
+  v := HIO_u64_str(mem, ar, ns);
+  if !ar[0].need_grow { HEM_meta_put(mem, ar, f, k, v); }
+}
+
+HEM_check_profile_disjoint1 :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, rep_path: string, cand: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  if rep_path.count == 0 || cand.count == 0 { return true; }
+  if !HEM_paths_alias(mem, ar, rep_path, cand) { return true; }
+  if !ar[0].need_grow {
+    HIO_err(mem, ar, HIO_cat4(mem, ar, "coax: profile report '", rep_path, "' aliases an input or output '", HIO_cat2(mem, ar, cand, "'\n")));
+  }
+  return false;
+}
+
+HEM_check_build_disjoint :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, rep_path: string, exe: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  if rep_path.count == 0 { return true; }
+  c_p := HIO_cat2(mem, ar, exe, ".c");
+  o_p := HIO_cat2(mem, ar, exe, ".o");
+  if ar[0].need_grow { return false; }
+  return HEM_check_profile_disjoint1(mem, ar, rep_path, exe) &&
+         HEM_check_profile_disjoint1(mem, ar, rep_path, c_p) &&
+         HEM_check_profile_disjoint1(mem, ar, rep_path, o_p);
+}
+
+HEM_spawn_inherit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, av: [] const string, started_out: [] bool) -> int #effects(clock, foreign, io, reads, writes, traps) {
+  if started_out.count > 0 { started_out[0] = false; }
+  sr := HIO_spawn(mem, ar, av, "", 0, 0, 0, 0);
+  if ar[0].need_grow { return 1; }
+  if sr.rc < 0 {
+    HIO_err_ln3(mem, ar, "coax: cannot start '", av[0], "'");
+    return 127;
+  }
+  if started_out.count > 0 { started_out[0] = true; }
+  if sr.term_sig != 0 { return 128 + sr.term_sig; }
+  return sr.exit_code;
+}
+
+HEM_compile_and_link_c :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, f: [] HFE_File, b_opts: HFE_EmitOpts,
+  exe: string, c_path: string, c_txt: string, keep_c: bool
+) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  cc_env := HIO_getenv_or(mem, ar, "COAX_CC", "");
+  obj_path := ifx b_opts.library then exe else HIO_cat2(mem, ar, exe, ".o");
+  av_blk := HIO_strs(mem, ar, 26);
+  if ar[0].need_grow { return false; }
+  need_pt := DPL_need_pthread(b_opts.freestanding, b_opts.bpf, c_txt);
+  n_cc := DPL_build_cc_args(cc_env, b_opts.optimization, b_opts.debug_info, need_pt, obj_path, c_path, av_blk[0..<16]);
+  if n_cc <= 0 { return false; }
+  started: [1] bool;
+  t0 := cxhost_clock_monotonic();
+  rc := HEM_spawn_inherit(mem, ar, av_blk[0..<n_cc], started[..]);
+  t1 := cxhost_clock_monotonic();
+  if ar[0].need_grow { return false; }
+  if started[0] { HEM_meta_put(mem, ar, f, "#hem_native_invoked:", "1"); }
+  HEM_record_phase_ns(mem, ar, f, "native_compile", ifx t1 >= t0 then t1 - t0 else 0);
+  if rc == 0 && !b_opts.library {
+    n_lk := DPL_build_link_args(cc_env, obj_path, exe, need_pt, b_opts.debug_info, av_blk[16..<26]);
+    no_st: [1] bool;
+    tl0 := cxhost_clock_monotonic();
+    rc = HEM_spawn_inherit(mem, ar, av_blk[16 ..< 16 + n_lk], no_st[0..<0]);
+    tl1 := cxhost_clock_monotonic();
+    if ar[0].need_grow { return false; }
+    HEM_record_phase_ns(mem, ar, f, "link", ifx tl1 >= tl0 then tl1 - tl0 else 0);
+  }
+  if !b_opts.library && !b_opts.debug_info { _ = cxhost_unlink_bytes(HIO_str_to_bytes(mem, ar, obj_path)); }
+  if !keep_c { _ = cxhost_unlink_bytes(HIO_str_to_bytes(mem, ar, c_path)); }
+  if rc != 0 {
+    HIO_err_ln3(mem, ar, "coax: the C compiler failed on generated code (exit ", HIO_u64_str(mem, ar, cast(u64)rc), "); this is a coax bug");
+    return false;
+  }
+  return true;
+}
+
+HEM_emit_and_stage_build :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  src: HSL_Source, f: [] HFE_File, b_opts: HFE_EmitOpts, parsed: DCA_Parsed,
+  exe: string, stem_out_arg: string, c_out: [] string, inst_bytes_out: [] u64, header_out: [] string
+) -> bool #effects(all) {
+  if parsed.has_source_map && parsed.source_map_path.count > 0 {
+    if !HEM_emit_debug_map(mem, ar, ds, src, f, b_opts, parsed.source_map_path) { return false; }
+  }
+  if !HEM_stack_bound_verify(mem, ar, ds, src, f, b_opts) {
+    if !ar[0].need_grow { HEM_say_errors(mem, ar, ds); }
+    return false;
+  }
+  t0 := cxhost_clock_monotonic();
+  if !HEM_emit_c(mem, ar, cc_st, ds, src, f, b_opts, parsed.input, stem_out_arg, c_out, inst_bytes_out) {
+    if !ar[0].need_grow { HEM_say_errors(mem, ar, ds); }
+    return false;
+  }
+  t1 := cxhost_clock_monotonic();
+  HEM_record_phase_ns(mem, ar, f, "emit", ifx t1 >= t0 then t1 - t0 else 0);
+  if parsed.header.count > 0 {
+    hdr_txt: [1] string;
+    if !HEM_emit_header(mem, ar, ds, src, f, hdr_txt[..]) || !HEM_write_or_stdout(mem, ar, parsed.header, hdr_txt[0]) {
+      return false;
+    }
+    if header_out.count > 0 { header_out[0] = parsed.header; }
+  }
+  c_path := HIO_cat2(mem, ar, exe, ".c");
+  return !ar[0].need_grow && HEM_write_or_stdout(mem, ar, c_path, c_out[0]);
+}
+
+HEM_build_or_run_cmd :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, ev_st: [] HEV_State,
+  src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, parsed: DCA_Parsed, prog_args: [] const string,
+  gen_bytes_out: [] u64, inst_bytes_out: [] u64, artifact_out: [] string, header_out: [] string
+) -> int #effects(all) {
+  _ = ev_st;
+  b_opts := opts;
+  is_run := parsed.cmd == DCA_CMD_RUN;
+  if parsed.cmd == DCA_CMD_LIB { b_opts.library = true; }
+  run_dir := ifx is_run then HEM_make_mkdtemp(mem, ar, "coax-run-") else "";
+  if is_run && run_dir.count == 0 {
+    if !ar[0].need_grow { HIO_err(mem, ar, "coax: cannot create a temporary directory\n"); }
+    return 1;
+  }
+  def_ext := ifx b_opts.library then ".o" else "";
+  exe := ifx is_run then HIO_cat2(mem, ar, run_dir, "/program")
+         else (ifx parsed.out.count > 0 then parsed.out else HIO_cat2(mem, ar, DPL_strip_ext(parsed.input), def_ext));
+  c_path := HIO_cat2(mem, ar, exe, ".c");
+  rep_p := ifx parsed.has_profile_report then parsed.profile_report_path else "";
+  if ar[0].need_grow || !HEM_check_build_disjoint(mem, ar, rep_p, exe) {
+    if is_run { HEM_rm_rf(mem, ar, run_dir); }
+    return 1;
+  }
+  c_txt: [1] string;
+  stem_arg := ifx is_run then "" else exe;
+  if !HEM_emit_and_stage_build(mem, ar, cc_st, ds, src, f, b_opts, parsed, exe, stem_arg, c_txt[..], inst_bytes_out, header_out) {
+    if is_run { HEM_rm_rf(mem, ar, run_dir); }
+    return 1;
+  }
+  if gen_bytes_out.count > 0 { gen_bytes_out[0] = cast(u64)c_txt[0].count; }
+  keep_c := !is_run && parsed.keep_c;
+  if !HEM_compile_and_link_c(mem, ar, f, b_opts, exe, c_path, c_txt[0], keep_c) {
+    if is_run { HEM_rm_rf(mem, ar, run_dir); }
+    return 1;
+  }
+  if rep_p.count > 0 {
+    art_sha := HIO_file_sha256(mem, ar, exe);
+    if ar[0].need_grow || art_sha.count == 0 {
+      if !ar[0].need_grow { HIO_err_ln3(mem, ar, "coax: cannot hash native artifact '", exe, "'"); }
+      if is_run { HEM_rm_rf(mem, ar, run_dir); }
+      return 1;
+    }
+    HEM_meta_put(mem, ar, f, "#hem_artifact:", art_sha);
+  }
+  if !is_run {
+    if artifact_out.count > 0 { artifact_out[0] = exe; }
+    return 0;
+  }
+  run_av := HIO_strs(mem, ar, 1 + prog_args.count);
+  if ar[0].need_grow { HEM_rm_rf(mem, ar, run_dir); return 1; }
+  run_av[0] = exe;
+  for i: 0..<prog_args.count { run_av[1 + i] = prog_args[i]; }
+  no_st: [1] bool;
+  rrc := HEM_spawn_inherit(mem, ar, run_av, no_st[0..<0]);
+  HEM_rm_rf(mem, ar, run_dir);
+  return rrc;
+}
+
+
+HEM_cmd_name :: (cmd: int) -> string #pure {
+  if cmd == DCA_CMD_RUN { return "run"; }
+  if cmd == DCA_CMD_BUILD { return "build"; }
+  if cmd == DCA_CMD_C { return "c"; }
+  if cmd == DCA_CMD_CHECKS_C { return "checks-c"; }
+  if cmd == DCA_CMD_CHECK { return "check"; }
+  if cmd == DCA_CMD_PROVE { return "prove"; }
+  if cmd == DCA_CMD_VERIFY_CODEGEN { return "verify-codegen"; }
+  if cmd == DCA_CMD_LIB { return "lib"; }
+  if cmd == DCA_CMD_HEADER { return "header"; }
+  if cmd == DCA_CMD_LAYOUT { return "layout"; }
+  if cmd == DCA_CMD_DEPS { return "deps"; }
+  if cmd == DCA_CMD_METAL { return "metal"; }
+  if cmd == DCA_CMD_CUDA { return "cuda"; }
+  if cmd == DCA_CMD_METAL_COMPUTE { return "metal-compute"; }
+  if cmd == DCA_CMD_SPIRV { return "spirv"; }
+  if cmd == DCA_CMD_WGSL { return "wgsl"; }
+  if cmd == DCA_CMD_TEST { return "test"; }
+  if cmd == DCA_CMD_MUTATE { return "mutate"; }
+  if cmd == DCA_CMD_PROTO { return "proto"; }
+  if cmd == DCA_CMD_QUERY { return "query"; }
+  if cmd == DCA_CMD_SCRIPT { return "script"; }
+  return "";
+}
+
+HEM_timed_path :: (cwd: string, path: string) -> string #effects(reads, traps) {
+  if cwd.count == 0 || path.count <= cwd.count { return path; }
+  if cwd == "/" && path[0] == '/' { return path[1..<path.count]; }
+  if path[0..<cwd.count] == cwd && path[cwd.count] == '/' {
+    rel := path[cwd.count + 1 ..< path.count];
+    if rel.count > 0 { return rel; }
+  }
+  return path;
+}
+
+HEM_has_dot :: (s: string) -> bool #effects(reads, traps) {
+  for i: 0..<s.count { if s[i] == '.' { return true; } }
+  return false;
+}
+
+HEM_parse_u64_dec :: (s: string) -> u64 #effects(reads, traps) {
+  v: u64 = 0;
+  for i: 0..<s.count {
+    ch := s[i];
+    if ch < '0' || ch > '9' { break; }
+    v = v * 10 + cast(u64)(ch - '0');
+  }
+  return v;
+}
+
+HEM_inputs_admitted :: (ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, ok: bool) -> bool #effects(reads, traps) {
+  if src.unit_count <= 0 || src.ps_tok_cnt <= 0 { return false; }
+  if ok || (f.count > 0 && f[0].parsed_used > 0) { return true; }
+  for i: 0..<ds[0].cap_row_cnt {
+    if ds[0].cap_rows[i].name == "parser nesting" { return true; }
+  }
+  return false;
+}
+
+HEM_check_all_profile_disjoint :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, parsed: DCA_Parsed, artifact_path: string, header_path: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  rp := parsed.profile_report_path;
+  cands := [7] string.[
+    parsed.input, parsed.out, parsed.header,
+    ifx parsed.has_source_map then parsed.source_map_path else "",
+    ifx parsed.has_timings_path then parsed.timings_path else "",
+    artifact_path, header_path
+  ];
+  for c: cands {
+    if !HEM_check_profile_disjoint1(mem, ar, rp, c) { return false; }
+  }
+  for u: 0..<src.unit_count {
+    if !HEM_check_profile_disjoint1(mem, ar, rp, src.units[u].canonical) { return false; }
+  }
+  for d: 0..<src.desc_count {
+    if !HEM_check_profile_disjoint1(mem, ar, rp, src.desc_paths[d]) { return false; }
+  }
+  return !ar[0].need_grow;
+}
+
+HEM_fill_hash_rows :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source) -> bool #effects(reads, writes, traps) {
+  tot := src.unit_count + src.desc_count + 1;
+  if !HIO_require(ar, CDRV_F_DCR_HROWS, mem.dcr_hrows.count, tot) { return false; }
+  for u: 0..<src.unit_count {
+    hu := src.units[u];
+    sha := ifx hu.text_sha.count > 0 then hu.text_sha else HIO_sha256_hex(mem, ar, hu.text);
+    if ar[0].need_grow { return false; }
+    mem.dcr_hrows[u] = DCR_HashRow.{path = hu.canonical, sha256 = sha};
+  }
+  for d: 0..<src.desc_count {
+    mem.dcr_hrows[src.unit_count + d] = DCR_HashRow.{path = src.desc_paths[d], sha256 = src.desc_shas[d]};
+  }
+  return true;
+}
+
+HEM_write_profile_report :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File,
+  parsed: DCA_Parsed, artifact_path: string, header_path: string, ok: bool
+) -> int #effects(foreign, io, reads, writes, traps) {
+  if !parsed.has_profile_report || parsed.profile_report_path.count == 0 { return 0; }
+  if !HEM_check_all_profile_disjoint(mem, ar, src, parsed, artifact_path, header_path) { return -2; }
+  if !HEM_inputs_admitted(ds, src, f, ok) { return 0; }
+  cmd_nm := HEM_cmd_name(parsed.cmd);
+  has_se := parsed.vertex.count > 0 || parsed.fragment.count > 0 || parsed.vertices.count > 0 ||
+            parsed.fragments.count > 0 || parsed.computes.count > 0 || parsed.functions.count > 0 ||
+            parsed.kernel.count > 0 || parsed.fill.count > 0 || parsed.stroke.count > 0;
+  req := CP_Request.{
+    legacy_release = parsed.legacy_release,
+    arithmetic = parsed.arithmetic, arithmetic_count = parsed.arithmetic_count,
+    optimization = parsed.optimization, optimization_count = parsed.optimization_count,
+    build_profile = parsed.build_profile, build_profile_count = parsed.build_profile_count,
+    debug_info = parsed.debug_info, debug_count = parsed.debug_count,
+    source_map = parsed.has_source_map
+  };
+  prof := CP_resolve(DCA_profile_command(cmd_nm, has_se), req);
+  if prof.error != CP_Error.none { return 0; }
+  em_key := ifx parsed.cmd == DCA_CMD_HEADER then "#hem_header_emitted:" else "#hem_emitted:";
+  em_opt := HEM_meta_get(f, em_key);
+  em_sha := ifx em_opt.ok then em_opt.val
+            else (ifx !prof.native && ok && artifact_path.count > 0 then HIO_file_sha256(mem, ar, artifact_path) else "");
+  ar_opt := HEM_meta_get(f, "#hem_artifact:");
+  ar_sha := ifx ar_opt.ok then ar_opt.val
+            else (ifx prof.native && ok && artifact_path.count > 0 then HIO_file_sha256(mem, ar, artifact_path) else "");
+  nat_inv := HEM_meta_get(f, "#hem_native_invoked:").ok;
+  ver := HIO_embedded(mem, ar, 0);
+  if ar[0].need_grow || !HEM_fill_hash_rows(mem, ar, src) { return -1; }
+  spec := DCR_ProfileReportSpec.{
+    compiler = ver, command = cmd_nm, backend = DCA_backend_name(cmd_nm, prof.native),
+    profile_identity = prof.identity, arithmetic = prof.arithmetic, development = prof.development,
+    optimization = prof.optimization, is_native = prof.native, native_invoked = nat_inv,
+    debug_info = prof.debug_info, exit_status = ifx ok then 0 else 1,
+    emitted_sha256 = em_sha, artifact_sha256 = ar_sha
+  };
+  ob := HIO_bytes(mem, ar, 4096 + (src.unit_count + src.desc_count) * 320);
+  if ar[0].need_grow { return -1; }
+  n := DCR_render_profile_report(spec, mem.dcr_hrows[0..<src.unit_count], mem.dcr_hrows[src.unit_count ..< src.unit_count + src.desc_count], ob);
+  if n < 0 { HIO_ask_grow(ar, CDRV_F_BYTES, ar[0].byte_pos + 65536); return -1; }
+  if !HIO_write_file(mem, ar, parsed.profile_report_path, cast(string)ob[0..<n], 420) {
+    if !ar[0].need_grow { HIO_err_ln3(mem, ar, "coax: cannot write profile report '", parsed.profile_report_path, "'"); }
+    return -1;
+  }
+  return 1;
+}
+
+
+HEM_collect_phases_and_works :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, f: [] HFE_File,
+  phases: [] const DDG_TimedPhase, top_cnt_out: [] int, det_cnt_out: [] int, wk_cnt_out: [] int, tot_ns_out: [] u64
+) -> bool #effects(reads, writes, traps) {
+  pcap := phases.count + 8;
+  if !HIO_require(ar, CDRV_F_DDG_TPHASES, mem.ddg_tphases.count, pcap * 2) ||
+     !HIO_require(ar, CDRV_F_DDG_TWORKS, mem.ddg_tworks.count, 16) {
+    return false;
+  }
+  top_n := 0;
+  det_n := 0;
+  has_ck_det := false;
+  ck_ns: u64 = 0;
+  for p: phases {
+    if HEM_has_dot(p.name) {
+      if p.name == "check.checker" { has_ck_det = true; }
+      mem.ddg_tphases[pcap + det_n] = p;
+      det_n += 1;
+    } else {
+      if p.name == "check" { ck_ns = p.ns; }
+      mem.ddg_tphases[top_n] = p;
+      top_n += 1;
+    }
+  }
+  extras := [3] string.["emit", "native_compile", "link"];
+  for ex: extras {
+    seen := false;
+    for i: 0..<top_n { if mem.ddg_tphases[i].name == ex { seen = true; break; } }
+    if !seen {
+      m := HEM_meta_get(f, HIO_cat3(mem, ar, "#hem_phase:", ex, ":"));
+      if ar[0].need_grow { return false; }
+      if m.ok {
+        mem.ddg_tphases[top_n] = DDG_TimedPhase.{name = ex, ns = HEM_parse_u64_dec(m.val)};
+        top_n += 1;
+      }
+    }
+  }
+  has_ck_top := false;
+  for i: 0..<top_n { if mem.ddg_tphases[i].name == "check" { has_ck_top = true; break; } }
+  if has_ck_top && !has_ck_det {
+    mem.ddg_tphases[pcap + det_n] = DDG_TimedPhase.{name = "check.checker", ns = ck_ns};
+    det_n += 1;
+  }
+  tot: u64 = 0;
+  for i: 0..<top_n { tot += mem.ddg_tphases[i].ns; }
+  wn := 0;
+  if f.count > 0 && (f[0].check_usage.input > 0 || f[0].check_usage.nodes > 0 || f[0].ag_node_cnt > 0) {
+    mem.ddg_tworks[wn] = DDG_TimedWork.{name = "checker_nodes", units = f[0].check_usage.input + f[0].check_usage.nodes}; wn += 1;
+    mem.ddg_tworks[wn] = DDG_TimedWork.{name = "generic_instances", units = f[0].check_usage.instances}; wn += 1;
+    bw: u64 = 0; bu: u64 = 0; bq: u64 = 0; bo: u64 = 0;
+    blim := cast(u64)CK_borrow_unit_limit();
+    for i: 0..<ds[0].cap_row_cnt {
+      r := ds[0].cap_rows[i];
+      if r.name == "borrow analysis, all declarations" { bw = r.used; bu = ifx blim > 0 then r.limit / blim else 0; }
+      else if r.name == "borrow query memos" { bq = r.used; }
+      else if r.name == "borrow origins" { bo = r.used; }
+    }
+    mem.ddg_tworks[wn] = DDG_TimedWork.{name = "borrow_work", units = bw}; wn += 1;
+    mem.ddg_tworks[wn] = DDG_TimedWork.{name = "borrow_units", units = bu}; wn += 1;
+    mem.ddg_tworks[wn] = DDG_TimedWork.{name = "borrow_queries", units = bq}; wn += 1;
+    mem.ddg_tworks[wn] = DDG_TimedWork.{name = "borrow_origins", units = bo}; wn += 1;
+  }
+  top_cnt_out[0] = top_n;
+  det_cnt_out[0] = det_n;
+  wk_cnt_out[0] = wn;
+  tot_ns_out[0] = tot;
+  return true;
+}
+
+HEM_w_ms_sec :: (b: [] DDG_Buf, ns: u64) #effects(reads, writes, traps) {
+  ms := (ns + 500000) / 1000000;
+  DDG_w_u64(b, ms / 1000);
+  DDG_w_byte(b, '.');
+  rem := ms % 1000;
+  DDG_w_byte(b, cast,trunc(u8)('0' + rem / 100));
+  DDG_w_byte(b, cast,trunc(u8)('0' + (rem / 10) % 10));
+  DDG_w_byte(b, cast,trunc(u8)('0' + rem % 10));
+}
+
+HEM_w_pct1 :: (b: [] DDG_Buf, num: u64, den: u64) #effects(reads, writes, traps) {
+  d := ifx den > 0 then den else 1;
+  pm := (num * 1000 + d / 2) / d;
+  DDG_w_u64(b, pm / 10);
+  DDG_w_byte(b, '.');
+  DDG_w_byte(b, cast,trunc(u8)('0' + pm % 10));
+  DDG_w_byte(b, '%');
+}
+
+HEM_w_pad_right :: (b: [] DDG_Buf, s: string, width: int) #effects(reads, writes, traps) {
+  DDG_w_str(b, s);
+  for _i: s.count..<width { DDG_w_byte(b, ' '); }
+}
+
+HEM_format_table_phases :: (b: [] DDG_Buf, tops: [] const DDG_TimedPhase, dets: [] const DDG_TimedPhase, tot_ns: u64) #effects(reads, writes, traps) {
+  DDG_w_str(b, "coax timings: ");
+  HEM_w_ms_sec(b, tot_ns);
+  DDG_w_str(b, " s wall\n  phase                         seconds   share\n");
+  den := ifx tot_ns > 0 then tot_ns else 1000000000;
+  canon := [11] string.["load", "lex", "imports", "libraries", "parse", "check", "evaluate", "authority", "emit", "native_compile", "link"];
+  for pass_k: 0..<2 {
+    lim := ifx pass_k == 0 then 11 else tops.count;
+    for idx: 0..<lim {
+      pnm := ifx pass_k == 0 then canon[idx] else tops[idx].name;
+      if pass_k == 1 {
+        in_c := false;
+        for c: canon { if c == pnm { in_c = true; break; } }
+        if in_c { continue; }
+      }
+      found := -1;
+      for k: 0..<tops.count { if tops[k].name == pnm { found = k; break; } }
+      if found < 0 { continue; }
+      DDG_w_str(b, "  ");
+      HEM_w_pad_right(b, pnm, 27);
+      HEM_w_ms_sec(b, tops[found].ns);
+      DDG_w_str(b, "   ");
+      HEM_w_pct1(b, tops[found].ns, den);
+      DDG_w_byte(b, '\n');
+      for d: dets {
+        if d.name.count > pnm.count + 1 && d.name[0..<pnm.count] == pnm && d.name[pnm.count] == '.' {
+          DDG_w_str(b, "    ");
+          HEM_w_pad_right(b, d.name, 25);
+          HEM_w_ms_sec(b, d.ns);
+          DDG_w_str(b, "   ");
+          HEM_w_pct1(b, d.ns, den);
+          DDG_w_byte(b, '\n');
+        }
+      }
+    }
+  }
+}
+
+HEM_format_table_body :: (
+  b: [] DDG_Buf, checks: [] const DDG_TimedCheck, caps: [] const DCR_CapRow, near_pct: u32,
+  libs: [] const DDG_TimedLib, decls: [] const DDG_DeclCost, ord_s: [] const int, ord_w: [] const int, cwd: string
+) #effects(reads, writes, traps) {
+  if checks.count > 0 {
+    sum_ns: u64 = 0; reused_n: u64 = 0; ran_n: u64 = 0;
+    for c: checks { sum_ns += c.ns; if c.reused { reused_n += 1; } else { ran_n += 1; } }
+    DDG_w_str(b, "  checks: "); DDG_w_u64(b, ran_n); DDG_w_str(b, " run, "); HEM_w_ms_sec(b, sum_ns); DDG_w_str(b, " s");
+    if reused_n > 0 { DDG_w_str(b, ", "); DDG_w_u64(b, reused_n); DDG_w_str(b, " reused (passed before with the same inputs)"); }
+    DDG_w_str(b, "; slowest:\n");
+    shown := 0;
+    for c: checks {
+      if c.reused || shown >= 10 { continue; }
+      shown += 1;
+      DDG_w_str(b, "    "); HEM_w_ms_sec(b, c.ns); DDG_w_str(b, " s ");
+      DDG_w_u64(b, c.steps); DDG_w_str(b, " steps  ");
+      DDG_w_str(b, c.kind); DDG_w_byte(b, ' '); DDG_w_str(b, c.name);
+      if !c.passed { DDG_w_str(b, " FAILED"); }
+      DDG_w_str(b, " ("); DDG_w_str(b, c.phase); DDG_w_str(b, ")\n");
+    }
+  }
+  if caps.count > 0 {
+    DDG_w_str(b, "  capacities: highest use of each limit\n");
+    for r: caps {
+      DDG_w_str(b, "    "); HEM_w_pad_right(b, r.name, 35);
+      DDG_w_u64(b, r.used); DDG_w_str(b, " of "); DDG_w_u64(b, r.limit); DDG_w_str(b, "  ");
+      HEM_w_pct1(b, r.used, r.limit);
+      if DDG_capacity_near(r.used, r.limit, near_pct) { DDG_w_str(b, "  near the limit"); }
+      DDG_w_byte(b, '\n');
+    }
+  }
+  if libs.count > 0 {
+    r_ns: u64 = 0; c_ns: u64 = 0; n_ran: u64 = 0;
+    for l: libs { if l.cached { c_ns += l.ns; } else { r_ns += l.ns; n_ran += 1; } }
+    DDG_w_str(b, "  libraries: "); DDG_w_u64(b, n_ran); DDG_w_str(b, " checked alone ("); HEM_w_ms_sec(b, r_ns);
+    DDG_w_str(b, " s), "); DDG_w_u64(b, cast(u64)libs.count - n_ran); DDG_w_str(b, " cached ("); HEM_w_ms_sec(b, c_ns); DDG_w_str(b, " s); slowest:\n");
+    l_lim := ifx libs.count <= 10 then libs.count else 10;
+    for i: 0..<l_lim {
+      l := libs[i];
+      DDG_w_str(b, "    "); HEM_w_ms_sec(b, l.ns); DDG_w_str(b, ifx l.cached then " s cached  " else " s checked ");
+      DDG_w_str(b, HEM_timed_path(cwd, l.path)); DDG_w_byte(b, '\n');
+    }
+  }
+  if decls.count > 0 {
+    DDG_w_str(b, "  declarations: "); DDG_w_u64(b, cast(u64)decls.count);
+    DDG_w_str(b, "; slowest (evaluate + emit seconds, work = nodes + instance nodes + steps):\n");
+    for pass_w: 0..<2 {
+      if pass_w == 1 { DDG_w_str(b, "  most work:\n"); }
+      ord := ifx pass_w == 0 then ord_s else ord_w;
+      for idx: ord {
+        dc := decls[idx];
+        DDG_w_str(b, "    "); HEM_w_ms_sec(b, dc.eval_ns + dc.emit_ns); DDG_w_str(b, " s ");
+        DDG_w_u64(b, dc.nodes + dc.instance_nodes + dc.eval_steps); DDG_w_str(b, " work ");
+        DDG_w_u64(b, dc.instances); DDG_w_str(b, " inst  ");
+        DDG_w_str(b, dc.kind); DDG_w_byte(b, ' '); DDG_w_str(b, dc.name);
+        DDG_w_str(b, " ("); DDG_w_str(b, dc.path); DDG_w_byte(b, ':'); DDG_w_int(b, dc.line); DDG_w_str(b, ")\n");
+      }
+    }
+  }
+}
+
+
+HEM_prepare_timings_caps_and_decls :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, ev_st: [] HEV_State,
+  decl_cnt: int, cwd: string, near_pct: u32, con_cnt_out: [] int
+) -> bool #effects(reads, writes, traps) {
+  rcnt := ds[0].cap_row_cnt;
+  ccnt := ds[0].cap_con_cnt;
+  lcnt := ev_st[0].timed_lib_cnt;
+  if !HIO_require(ar, CDRV_F_DDG_TCAPS, mem.ddg_tcaps.count, rcnt + 1) ||
+     !HIO_require(ar, CDRV_F_DDG_CONS, mem.ddg_cons.count, ccnt + 1) {
+    return false;
+  }
+  cpos := 0;
+  for i: 0..<rcnt {
+    r := ds[0].cap_rows[i];
+    cstart := cpos;
+    for k: 0..<r.consumer_count {
+      v := ds[0].cap_cons[r.consumer_start + k];
+      mem.ddg_cons[cpos] = DDG_Consumer.{what = v.what, offset = 0, amount = v.amount, at = v.at, span_json = v.span_json, place_json = v.place_json};
+      cpos += 1;
+    }
+    mem.ddg_tcaps[i] = DDG_TimedCap.{
+      name = r.name, code = r.code, unit = r.unit, fix = r.fix,
+      used = r.used, limit = r.limit, near = DDG_capacity_near(r.used, r.limit, near_pct),
+      near_percent = near_pct, consumer_start = cstart, consumer_count = r.consumer_count
+    };
+  }
+  for i: 0..<decl_cnt {
+    if i < mem.ddg_dcosts.count {
+      mem.ddg_dcosts[i].path = HEM_timed_path(cwd, mem.ddg_dcosts[i].path);
+    }
+  }
+  for i: 0..<lcnt {
+    if i < ev_st[0].timed_libs.count {
+      ev_st[0].timed_libs[i].path = HEM_timed_path(cwd, ev_st[0].timed_libs[i].path);
+    }
+  }
+  con_cnt_out[0] = cpos;
+  return true;
+}
+
+HEM_emit_timings_table :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, ev_st: [] HEV_State,
+  pcap: int, top_n: int, det_n: int, dcnt: int, top_lim: u64, near_pct: u32, tot_ns: u64, cwd: string
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  ord10: [20] int;
+  tbuf := HIO_bytes(mem, ar, 32768);
+  if ar[0].need_grow { return false; }
+  decls := mem.ddg_dcosts[0..<dcnt];
+  t10 := ifx top_lim <= 10 then top_lim else cast(u64)10;
+  ns10 := DDG_rank_decl_costs(decls, false, t10, ord10[0..<10]);
+  nw10 := DDG_rank_decl_costs(decls, true, t10, ord10[10..<20]);
+  cks := ifx ev_st[0].timed_check_cnt > 0 then ev_st[0].timed_checks[0..<ev_st[0].timed_check_cnt] else mem.ddg_tchecks[0..<0];
+  lbs := ifx ev_st[0].timed_lib_cnt > 0 then ev_st[0].timed_libs[0..<ev_st[0].timed_lib_cnt] else mem.ddg_tlibs[0..<0];
+  tb := [1] DDG_Buf.[DDG_Buf.{out = tbuf}];
+  HEM_format_table_phases(tb[..], mem.ddg_tphases[0..<top_n], mem.ddg_tphases[pcap ..< pcap + det_n], tot_ns);
+  HEM_format_table_body(tb[..], cks, ds[0].cap_rows[0..<ds[0].cap_row_cnt], near_pct, lbs, decls, ord10[0..<ns10], ord10[10 ..< 10 + nw10], cwd);
+  if !tb[0].overflow && tb[0].at > 0 { _ = HIO_err_bytes(tbuf[0..<tb[0].at]); }
+  return true;
+}
+
+HEM_write_timings_reports :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, ev_st: [] HEV_State,
+  f: [] HFE_File, parsed: DCA_Parsed, phases: [] const DDG_TimedPhase,
+  gen_bytes: u64, inst_bytes: u64, decl_cnt: int, ok: bool
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  if !parsed.timings_table && (!parsed.has_timings_path || parsed.timings_path.count == 0) { return true; }
+  cwd := HIO_getcwd(mem, ar);
+  near_pct := HSL_near_percent(mem, ar, ds);
+  top_c: [1] int; det_c: [1] int; wk_c: [1] int; con_c: [1] int; tot_ns: [1] u64;
+  if ar[0].need_grow ||
+     !HEM_collect_phases_and_works(mem, ar, ds, f, phases, top_c[..], det_c[..], wk_c[..], tot_ns[..]) ||
+     !HEM_prepare_timings_caps_and_decls(mem, ar, ds, ev_st, decl_cnt, cwd, near_pct, con_c[..]) {
+    return false;
+  }
+  dcnt := ifx decl_cnt >= 0 && decl_cnt <= mem.ddg_dcosts.count then decl_cnt else 0;
+  top_lim := ifx parsed.timings_top > 0 then parsed.timings_top else cast(u64)20;
+  pcap := phases.count + 8;
+  if parsed.timings_table && !HEM_emit_timings_table(mem, ar, ds, ev_st, pcap, top_c[0], det_c[0], dcnt, top_lim, near_pct, tot_ns[0], cwd) {
+    return false;
+  }
+  if !parsed.has_timings_path || parsed.timings_path.count == 0 { return true; }
+  return HEM_finish_timings_json(mem, ar, ds, ev_st, f, parsed, pcap, top_c[0], det_c[0], wk_c[0], con_c[0], dcnt, top_lim, tot_ns[0], gen_bytes, inst_bytes, ok);
+}
+
+HEM_finish_timings_json :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, ev_st: [] HEV_State,
+  f: [] HFE_File, parsed: DCA_Parsed, pcap: int, top_n: int, det_n: int, wk_n: int, con_n: int,
+  dcnt: int, top_lim: u64, tot_ns: u64, gen_bytes: u64, inst_bytes: u64, ok: bool
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  ocap := ifx cast(u64)dcnt < top_lim then dcnt else cast,trunc(int)top_lim;
+  ord_blk := HIO_ints(mem, ar, (ocap + 1) * 2);
+  ver := HIO_embedded(mem, ar, 0);
+  if ar[0].need_grow { return false; }
+  decls := mem.ddg_dcosts[0..<dcnt];
+  ns_j := DDG_rank_decl_costs(decls, false, top_lim, ord_blk[0..<ocap]);
+  nw_j := DDG_rank_decl_costs(decls, true, top_lim, ord_blk[ocap ..< ocap * 2]);
+  cks := ifx ev_st[0].timed_check_cnt > 0 then ev_st[0].timed_checks[0..<ev_st[0].timed_check_cnt] else mem.ddg_tchecks[0..<0];
+  lbs := ifx ev_st[0].timed_lib_cnt > 0 then ev_st[0].timed_libs[0..<ev_st[0].timed_lib_cnt] else mem.ddg_tlibs[0..<0];
+  caps := mem.ddg_tcaps[0..<ds[0].cap_row_cnt];
+  cons := mem.ddg_cons[0..<con_n];
+  inst_cnt: u64 = 0;
+  if f.count > 0 {
+    for pid: f[0].procs {
+      if pid > 0 && pid < f[0].ag_node_cnt && mem.ag_nodes[pid].origin > 0 { inst_cnt += 1; }
+    }
+  }
+  lib_c: u64 = 0; lib_r: u64 = 0;
+  for l: lbs { if l.cached { lib_c += 1; } else { lib_r += 1; } }
+  rsteps := ifx f.count > 0 && f[0].run_steps > 0 then f[0].run_steps else parsed.run_steps;
+  sum := DDG_TimingsSummary.{
+    compiler = ver, success = ok, exit_status = ifx ok then 0 else 1,
+    generated_bytes = gen_bytes, instances = inst_cnt, instance_bytes = inst_bytes,
+    run_steps = rsteps, evaluated_steps = ev_st[0].evaluated_steps,
+    peak_slots = ev_st[0].peak_slots, peak_containers = ev_st[0].peak_containers,
+    peak_string_bytes = ev_st[0].peak_string_bytes, traversal_work = ev_st[0].traversal_work,
+    lib_cached = lib_c, lib_checked = lib_r, auth_cached = ev_st[0].auth_cached, auth_checked = ev_st[0].auth_checked,
+    reuse_reused = ev_st[0].reused_count, reuse_ran = ev_st[0].ran_count,
+    parallel_checks = HEV_get_str_slot(mem, ev_st[0].par_chk_idx), total_ns = tot_ns,
+    decl_total_count = cast(u64)dcnt, decl_top = top_lim
+  };
+  jcap := 8192 + cks.count * 256 + caps.count * 512 + cons.count * 256 + (ns_j + nw_j) * 320 + lbs.count * 256;
+  jbuf := HIO_bytes(mem, ar, jcap);
+  if ar[0].need_grow { return false; }
+  wr := DDG_render_timings_json(sum, mem.ddg_tphases[0..<top_n], mem.ddg_tphases[pcap ..< pcap + det_n], mem.ddg_tworks[0..<wk_n], cks, caps, cons, decls, ord_blk[0..<ns_j], ord_blk[ocap ..< ocap + nw_j], lbs, jbuf);
+  if wr.overflow { HIO_ask_grow(ar, CDRV_F_BYTES, ar[0].byte_pos + jcap * 2); return false; }
+  if !HIO_write_file(mem, ar, parsed.timings_path, cast(string)jbuf[0..<wr.written], 420) {
+    if !ar[0].need_grow { HIO_err_ln3(mem, ar, "coax: cannot write timing report '", parsed.timings_path, "'"); }
+    return false;
+  }
+  return true;
+}
+
+HEM_write_evidence_report :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, parsed: DCA_Parsed, ok: bool
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  epath := ev_st[0].evidence_path;
+  if epath.count == 0 { return true; }
+  checked := f.count > 0 && f[0].ag_node_cnt > 0 && ds[0].error_count == 0;
+  ver := HIO_embedded(mem, ar, 0);
+  csha := HCC_compiler_hash(mem, ar, cc_st);
+  if ar[0].need_grow || !HEM_fill_hash_rows(mem, ar, src) { return false; }
+  cslots := ifx parsed.test_slots > 0 then parsed.test_slots else (ifx opts.check_slots > 0 then opts.check_slots else CB_test_slot_limit());
+  rsteps := ifx opts.run_steps_given || f.count == 0 || f[0].run_steps == 0 then opts.run_steps else f[0].run_steps;
+  spec := DCR_EvidenceSpec.{
+    command = HEM_cmd_name(parsed.cmd), input = parsed.input, compiler_version = ver, compiler_sha256 = csha,
+    wrapping = opts.wrapping, library = ifx f.count > 0 then f[0].library else opts.library,
+    has_only = parsed.has_only, only = parsed.only, list = parsed.list, root_only = parsed.root_only,
+    check_steps = ifx parsed.cmd == DCA_CMD_MUTATE || parsed.steps == 0 then cast(u64)20000000 else parsed.steps,
+    check_slots = cslots, check_containers = CB_test_container_limit(), run_steps = rsteps,
+    checked = checked || ok, has_mutation = parsed.cmd == DCA_CMD_MUTATE, mutation_outcome = 4,
+    mutation_detail = "", infrastructure = false, exit_status = ifx ok then 0 else 1
+  };
+  claims := ifx ev_st[0].evidence_cnt > 0 then ev_st[0].evidence_claims[0..<ev_st[0].evidence_cnt] else mem.dcr_eclaims[0..<0];
+  ob := HIO_bytes(mem, ar, 4096 + src.unit_count * 256 + claims.count * 512);
+  if ar[0].need_grow { return false; }
+  n := DCR_render_evidence_json(spec, mem.dcr_hrows[0..<src.unit_count], claims, ob);
+  if n < 0 { HIO_ask_grow(ar, CDRV_F_BYTES, ar[0].byte_pos + 65536); return false; }
+  if !HIO_write_file(mem, ar, epath, cast(string)ob[0..<n], 420) {
+    if !ar[0].need_grow { HIO_err_ln3(mem, ar, "coax: cannot write evidence record '", epath, "'"); }
+    return false;
+  }
+  ev_st[0].evidence_path = "";
+  return true;
+}
+
+HEM_write_reports :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState, ev_st: [] HEV_State,
+  src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, parsed: DCA_Parsed,
+  phases: [] const DDG_TimedPhase, gen_bytes: u64, inst_bytes: u64, decl_cnt: int,
+  artifact_path: string, header_path: string, ok: bool
+) -> bool #effects(all) {
+  HCC_finish(mem, ar, cc_st);
+  HSL_capacity_notes(mem, ar, ds);
+  pr := HEM_write_profile_report(mem, ar, ds, src, f, parsed, artifact_path, header_path, ok);
+  if ar[0].need_grow || pr == -2 { return false; }
+  tm_ok := HEM_write_timings_reports(mem, ar, ds, ev_st, f, parsed, phases, gen_bytes, inst_bytes, decl_cnt, ok);
+  ev_ok := HEM_write_evidence_report(mem, ar, cc_st, ds, ev_st, src, f, opts, parsed, ok);
+  if ar[0].need_grow { return false; }
+  return pr >= 0 && tm_ok && ev_ok;
+}

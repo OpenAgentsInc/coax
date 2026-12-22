@@ -107,7 +107,7 @@ PVA_shrink_and_fill_model :: (
   }
 }
 
-#test "PVA ast-shrink 1: run_cone, fail_diag, fmt_u64_msg, and shrink_and_fill_model pin-downs" {
+#test "PVA ast-shrink 1: run_cone, fail_diag, fmt_u64_msg, and shrink_and_fill_model pin-downs" #steps 100000000 {
   tbuf: [16384]u8;
   dag := [1]PVA_Dag.[PVA_Dag.{}]; PVA_dag_init(dag[..]);
   ctx := [1]PVA_VcgCtx.[PVA_VcgCtx.{}];

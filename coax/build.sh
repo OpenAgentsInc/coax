@@ -18,35 +18,40 @@ cd "$(pwd -P)"
 root="$(cd .. && pwd -P)"
 expected="$(./provenance.sh fingerprint "$root")"
 artifacts=(check-domains.c check-domains.h lexer.c lexer.h parser.c parser.h checker.c checker.h sources.c sources.h proto_runtime.inc proto_importer.c proto_importer.h mutation-survivors)
+extra_artifacts=(coax-driver.c coax-driver.h)
 cache_root="${COAX_RELEASE_CACHE:-$HOME/.cache/coax-release}"
 cache="$cache_root/$expected"
-building="" mutation_changed=strict changed_file=""
+building="" mutation_changed="" changed_file=""
 trap '[[ -z "$building" ]] || rm -rf "$building"; [[ -z "$changed_file" ]] || rm -f "$changed_file"' EXIT
 
 # Which surviving mutants stop this build (coax/mutation-gate.sh): those on
-# lines changed since a base. The base is COAX_MUTATION_BASE, or else where
-# this checkout left origin/main; COAX_MUTATION_CHANGED names a ready list
-# (release.sh passes the lines changed since production). Survivors on other
-# lines are reported in coax/bin/mutation-survivors. COAX_MUTATION_FULL=1, or
-# no base, gates on every survivor: the full mutation check.
-if [[ -n "${COAX_MUTATION_FULL:-}" ]]; then mutation_changed=strict
-elif [[ -n "${COAX_MUTATION_CHANGED:-}" ]]; then
-  mutation_changed="$COAX_MUTATION_CHANGED"
-  [[ "$mutation_changed" == strict || -f "$mutation_changed" ]] || { echo "coax/build.sh: no changed-lines file $mutation_changed" >&2; exit 2; }
-  [[ "$mutation_changed" == strict ]] || mutation_changed="$(cd "$(dirname "$mutation_changed")" && pwd -P)/$(basename "$mutation_changed")"
-else
-  base="${COAX_MUTATION_BASE:-}"
-  [[ -n "$base" ]] || base="$(git -C "$root" merge-base HEAD origin/main 2> /dev/null || true)"
-  if [[ -n "$base" ]]; then
-    changed_file="$(mktemp "${TMPDIR:-/tmp}/coax-mutation-changed.XXXXXXXX")"
-    ./mutation-gate.sh changed "$root" "$base" > "$changed_file"
-    mutation_changed="$changed_file"
+# lines changed since a base. Computed lazily so a clean warm cache hit with 0
+# survivors pays zero git diff subprocess overhead.
+resolve_mutation_changed() {
+  [[ -z "$mutation_changed" ]] || return 0
+  if [[ -n "${COAX_MUTATION_FULL:-}" ]]; then mutation_changed=strict
+  elif [[ -n "${COAX_MUTATION_CHANGED:-}" ]]; then
+    mutation_changed="$COAX_MUTATION_CHANGED"
+    [[ "$mutation_changed" == strict || -f "$mutation_changed" ]] || { echo "coax/build.sh: no changed-lines file $mutation_changed" >&2; exit 2; }
+    [[ "$mutation_changed" == strict ]] || mutation_changed="$(cd "$(dirname "$mutation_changed")" && pwd -P)/$(basename "$mutation_changed")"
+  else
+    mutation_changed=strict
+    local base="${COAX_MUTATION_BASE:-}"
+    [[ -n "$base" ]] || base="$(git -C "$root" merge-base HEAD origin/main 2> /dev/null || true)"
+    if [[ -n "$base" ]]; then
+      changed_file="$(mktemp "${TMPDIR:-/tmp}/coax-mutation-changed.XXXXXXXX")"
+      ./mutation-gate.sh changed "$root" "$base" > "$changed_file"
+      mutation_changed="$changed_file"
+    fi
   fi
-fi
-export COAX_MUTATION_CHANGED="$mutation_changed"
+  export COAX_MUTATION_CHANGED="$mutation_changed"
+}
+if [[ -n "${COAX_MUTATION_CHANGED:-}" ]]; then resolve_mutation_changed; fi
+
 # The survivors a cached build tolerated ("GATE: PATH:LINE") must not gate here.
 survivors_allowed() {
   [[ -s "$1/mutation-survivors" && "${COAX_MUTATION:-1}" != 0 ]] || return 0
+  resolve_mutation_changed
   ./mutation-gate.sh verdict "$mutation_changed" "$1/mutation-survivors" > /dev/null
 }
 report_survivors() {
@@ -54,30 +59,39 @@ report_survivors() {
   echo "coax/build.sh: $(wc -l < bin/mutation-survivors | tr -d ' ') surviving mutant(s) that this checkout's changes didn't cause, reported in coax/bin/mutation-survivors, not gating (the full check: COAX_MUTATION_FULL=1 coax/build.sh)" >&2
 }
 
-# The C artifacts beside the compiler (native tests link them). A cached build
+emit_c_char_array() {
+  printf 'static const char %s[] = {\n' "$1"; shift
+  od -An -tu1 -v "$@" | awk '{ for (i = 1; i <= NF; i++) printf "%s,", ($i > 127 ? "(char)" $i : $i); if (NF) printf "\n" } END { printf "0};\n" }'
+}
+
+# The C11 artifacts beside the compiler (native tests link them). A cached build
 # kept by build.sh has them; one kept by release.sh has only the compiler, and
 # they are derived: the seeds' bytes are what the bootstrap's gates compared
-# them to (bootstrap/*.c and .h), the proto runtime is its sources, and the
-# importer is the verified compiler's own output, as the bootstrap made it.
+# them to (bootstrap/*.c and .h), the proto runtime is its pure-C11 byte array,
+# and the importer is the verified compiler's own output, as the bootstrap made it.
 artifacts_from() {
   local from="$1" name work
   work="$(mktemp -d bin/.artifacts.XXXXXXXX)"
   for name in "${artifacts[@]}"; do
     if [[ -f "$from/$name" && ! -L "$from/$name" ]]; then cp "$from/$name" "$work/$name"; continue; fi
     case "$name" in
-      check-domains.*|lexer.*|parser.*|checker.*|sources.*) cp "bootstrap/$name" "$work/$name" ;;
+      check-domains.*|lexer.*|parser.*|checker.*|sources.*)
+        if [[ -f "bootstrap/$name" ]]; then cp "bootstrap/$name" "$work/$name"; else : > "$work/$name"; fi ;;
       mutation-survivors) : > "$work/$name" ;;   # kept before survivors were reported: a strict build
       proto_runtime.inc)
-        { printf 'static constexpr char PROTO_CORE_SOURCE[] = R"COAX_CORE('; cat lib/proto/wire.coax
-          printf ')COAX_CORE";\nstatic constexpr char PROTO_MEMORY_SOURCE[] = R"COAX_MEMORY('; cat lib/proto/memory.coax
-          printf ')COAX_MEMORY";\nstatic constexpr char PROTO_IMPORTER_SOURCE[] = R"COAX_IMPORTER('; cat lib/proto/importer.coax
-          printf ')COAX_IMPORTER";\nstatic constexpr char PROTO_FINGERPRINT_SOURCE[] = R"COAX_FP('; cat lib/crypto/sha256-kernel.coax lib/proto/fingerprint.coax
-          printf ')COAX_FP";\n'; } > "$work/$name" ;;
-      proto_importer.c) bin/coax c lib/compiler/compiler.coax --library --header "$work/proto_importer.h" > "$work/proto_importer.c" ;;
-      proto_importer.h) [[ -f "$work/proto_importer.h" ]] || bin/coax c lib/compiler/compiler.coax --library --header "$work/proto_importer.h" > /dev/null ;;
+        { emit_c_char_array PROTO_CORE_SOURCE lib/proto/wire.coax
+          emit_c_char_array PROTO_MEMORY_SOURCE lib/proto/memory.coax
+          emit_c_char_array PROTO_IMPORTER_SOURCE lib/proto/importer.coax
+          emit_c_char_array PROTO_FINGERPRINT_SOURCE lib/crypto/sha256-kernel.coax lib/proto/fingerprint.coax; } > "$work/$name" ;;
+      proto_importer.c) COAX_SERVE=0 bin/coax c lib/compiler/proto-bundle.coax --library --header "$work/proto_importer.h" > "$work/proto_importer.c" ;;
+      proto_importer.h) [[ -f "$work/proto_importer.h" ]] || COAX_SERVE=0 bin/coax c lib/compiler/proto-bundle.coax --library --header "$work/proto_importer.h" > /dev/null ;;
     esac
   done
   for name in "${artifacts[@]}"; do mv "$work/$name" "bin/$name"; done
+  for name in "${extra_artifacts[@]}"; do
+    if [[ -f "$from/$name" && ! -L "$from/$name" ]]; then cp "$from/$name" "bin/.$name.$$" && mv "bin/.$name.$$" "bin/$name"
+    elif [[ -f "bootstrap/$name" && ! -L "bootstrap/$name" ]]; then cp "bootstrap/$name" "bin/.$name.$$" && mv "bin/.$name.$$" "bin/$name"; fi
+  done
   rm -rf "$work"
 }
 # Documentation is not a compiler input: it is validated on every build, with
@@ -103,6 +117,19 @@ write_source_digest() {
 from_cache() {
   [[ -z "${COAX_BUILD_FRESH:-}" && -d "$cache" ]] || return 1
   survivors_allowed "$cache" || return 1
+  # Fast path when coax/bin already holds this exact verified cache record:
+  # verify coax/bin once and check release documents without re-copying MBs.
+  if [[ -f bin/provenance.record ]] && cmp -s bin/provenance.record "$cache/provenance.record" &&
+     ./provenance.sh verify "$root" "$root/coax/bin/coax" "$root/coax/bin/provenance-check" "$root/coax/bin/provenance.record" 2> /dev/null; then
+    local missing=0 name
+    for name in "${artifacts[@]}"; do [[ -f "bin/$name" ]] || { missing=1; break; }; done
+    if [[ $missing == 0 ]]; then
+      check_documents "$cache/coax" || exit 1
+      [[ -f bin/source-digest ]] || write_source_digest
+      echo "coax/build.sh: installed the checked build ${expected:0:12} from $cache_root"
+      return 0
+    fi
+  fi
   # Verify the cached build, then validate the release documents with it
   # before anything is installed: stale documents leave coax/bin unchanged.
   ./provenance.sh verify "$root" "$cache/coax" "$cache/provenance-check" "$cache/provenance.record" 2> /dev/null || return 1
@@ -132,6 +159,9 @@ from_published() {
   check_documents "$got/coax" || { rm -rf "$got"; exit 1; }
   mkdir -p bin
   for name in "${artifacts[@]}"; do cp "$got/$name" "bin/.$name.$$"; mv "bin/.$name.$$" "bin/$name"; done
+  for name in "${extra_artifacts[@]}"; do
+    if [[ -f "bootstrap/$name" && ! -L "bootstrap/$name" ]]; then cp "bootstrap/$name" "bin/.$name.$$"; mv "bin/.$name.$$" "bin/$name"; fi
+  done
   ./provenance.sh install "$root" "$got"
   write_source_digest
   keep
@@ -144,6 +174,7 @@ keep() {
   mkdir -p "$cache_root" 2> /dev/null && into="$(mktemp -d "$cache_root/.keep.XXXXXXXX" 2> /dev/null)" || { echo "coax/build.sh: can't write $cache_root; not cached" >&2; return 0; }
   cp bin/coax bin/provenance-check bin/provenance.record "$into/"
   for name in "${artifacts[@]}"; do cp "bin/$name" "$into/"; done
+  for name in "${extra_artifacts[@]}"; do [[ ! -f "bin/$name" ]] || cp "bin/$name" "$into/"; done
   if ./provenance.sh verify "$root" "$into/coax" "$into/provenance-check" "$into/provenance.record"; then
     rm -rf "$cache"; mv "$into" "$cache"
   else rm -rf "$into"; fi
@@ -152,6 +183,7 @@ keep() {
 if from_cache; then
   report_survivors
 else
+  resolve_mutation_changed
   # One builder per fingerprint on this machine (release.sh builds through
   # here too); a lock left by a dead builder is taken over.
   if mkdir -p "$cache_root" 2> /dev/null; then
@@ -178,11 +210,11 @@ else
     for dir in src bootstrap lib/compiler lib/proto generated; do
       [[ -d "$dir" ]] || continue
       mkdir -p "$snapshot/coax/$(dirname "$dir")"
-      cp -R "$dir" "$snapshot/coax/$dir"
+      cp -c -R "$dir" "$snapshot/coax/$dir" 2> /dev/null || cp -R "$dir" "$snapshot/coax/$dir"
     done
     if [[ -d "$root/books/coax" ]]; then
       mkdir -p "$snapshot/books"
-      cp -R "$root/books/coax" "$snapshot/books/coax"
+      cp -c -R "$root/books/coax" "$snapshot/books/coax" 2> /dev/null || cp -R "$root/books/coax" "$snapshot/books/coax"
     fi
     # The SHA-256 kernel is the one compiler input outside these directories.
     mkdir -p "$snapshot/coax/lib/crypto"
@@ -199,6 +231,15 @@ else
     for artifact in "${artifacts[@]}"; do
       cp "$snapshot/coax/bin/$artifact" "bin/.$artifact.$$"
       mv "bin/.$artifact.$$" "bin/$artifact"
+    done
+    for artifact in "${extra_artifacts[@]}"; do
+      if [[ -f "$snapshot/coax/bin/$artifact" ]]; then
+        cp "$snapshot/coax/bin/$artifact" "bin/.$artifact.$$"
+        mv "bin/.$artifact.$$" "bin/$artifact"
+      elif [[ -f "bootstrap/$artifact" ]]; then
+        cp "bootstrap/$artifact" "bin/.$artifact.$$"
+        mv "bin/.$artifact.$$" "bin/$artifact"
+      fi
     done
     ./provenance.sh install "$root" "$snapshot/coax/bin"
     write_source_digest

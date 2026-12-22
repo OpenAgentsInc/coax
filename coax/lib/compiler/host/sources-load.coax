@@ -1,0 +1,1303 @@
+// Source-unit graph loader, package resolver, proto expander & diagnostics (R25, #34).
+// Replaces coax/src/sources.cpp + coax/src/lex.cpp over sources.coax, lexer.coax,
+// driver/manifest.coax, driver/source-compose.coax, driver/diagnostics.coax, and driver/errors.coax.
+
+HSL_Source :: struct {
+  path:           string;
+  text:           string;
+  original_text:  string;
+  units:          [] HSL_Unit;
+  unit_count:     int;
+  load_targets:   [] s32;
+  load_checks:    [] bool;
+  aliases:        [] HSL_Alias;
+  exports:        [] HSL_Export;
+  unit_pkgs:      [] string;
+  blanks:         [] DAB_BlankSpan;
+  pkgs:           [] DMF_PkgEntry;
+  pkg_count:      int;
+  pkg_syms:       [] string;
+  pkg_sym_count:  int;
+  gens:           [] HSL_GenRegion;
+  gen_count:      int;
+  desc_paths:     [] string;
+  desc_shas:      [] string;
+  desc_count:     int;
+  provenance:     [] string;
+  prov_count:     int;
+  ps_tok_off:     int;
+  ps_tok_cnt:     int;
+}
+
+HSL_PendingNote :: struct {
+  has_loc: bool;
+  src:     HSL_Source;
+  loc:     AG_Loc;
+  message: string;
+}
+
+HSL_DiagState :: struct {
+  error_count:       int;
+  said_limit:        bool;
+  quiet:             bool;
+  json_errors:       bool;
+  diagnostics_json:  bool;
+  opt_notes:         bool;
+  near_pct_init:     bool;
+  near_pct:          u32;
+  capture_mode:      bool;
+  capture_refused:   bool;
+  captured:          [128] AG_Diag;
+  captured_count:    int;
+  pending_notes:     [16] HSL_PendingNote;
+  pending_note_cnt:  int;
+  has_pending_cap:   bool;
+  pending_cap:       DCR_CapRow;
+  pending_cap_cons:  [8] DCR_CapConsumer;
+  cap_rows:          [32] DCR_CapRow;
+  cap_row_cnt:       int;
+  cap_cons:          [256] DCR_CapConsumer;
+  cap_con_cnt:       int;
+  refused_names:     [32] string;
+  refused_cnt:       int;
+  git_dirs:          [64] string;
+  git_roots:         [64] string;
+  git_cnt:           int;
+}
+
+HSL_ddg_mode :: (ds: [] HSL_DiagState) -> int #effects(reads, traps) {
+  if ds[0].diagnostics_json { return 2; }
+  if ds[0].json_errors { return 1; }
+  return 0;
+}
+
+HSL_near_percent :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState) -> u32 #effects(foreign, io, reads, writes, traps) {
+  if !ds[0].near_pct_init {
+    v: u32 = 75;
+    ev := HIO_getenv(mem, ar, "COAX_NEAR_LIMIT");
+    if ev.ok {
+      p := DDG_parse_near_percent(ev.val);
+      if p.ok { v = p.percent; }
+      else { HIO_err(mem, ar, "coax: COAX_NEAR_LIMIT must be a whole percent from 1 to 100; using 75\n"); }
+    }
+    ds[0].near_pct = v;
+    ds[0].near_pct_init = true;
+  }
+  return ds[0].near_pct;
+}
+
+HSL_fill_ddg :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, u_off: int, g_off: int) -> bool #effects(reads, writes, traps) {
+  if !HIO_require(ar, CDRV_F_DDG_UNITS, mem.ddg_units.count, u_off + src.unit_count) ||
+     !HIO_require(ar, CDRV_F_DDG_GENS, mem.ddg_gens.count, g_off + src.gen_count) {
+    return false;
+  }
+  for i: 0..<src.unit_count {
+    u := src.units[i];
+    mem.ddg_units[u_off + i] = DDG_UnitSpan.{path = u.path, text = u.text, begin = u.begin_off, end_offset = u.end_off, first_line = u.first_line};
+  }
+  for i: 0..<src.gen_count {
+    g := src.gens[i];
+    mem.ddg_gens[g_off + i] = DDG_GenRegion.{start = g.start_off, end_offset = g.end_off, directive = DDG_Loc.{line = g.dir_loc.line, col = g.dir_loc.column, offset = g.dir_loc.offset}, prefix = g.prefix};
+  }
+  return true;
+}
+
+HSL_error_limit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState) -> bool #effects(foreign, io, reads, writes, traps) {
+  lim := PS_report_limit();
+  if ds[0].error_count < lim { return false; }
+  if !ds[0].said_limit && !ds[0].quiet {
+    ds[0].said_limit = true;
+    ob := HIO_bytes(mem, ar, 1024);
+    if !ar[0].need_grow {
+      r := DDG_render_error_limit(HSL_ddg_mode(ds), ds[0].error_count, ob);
+      if !r.overflow && r.written > 0 { _ = HIO_err_bytes(ob[0..<r.written]); }
+    }
+  }
+  return true;
+}
+
+HSL_error_at :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, loc: AG_Loc, code: string, message: string, given_fix: string) #effects(foreign, io, reads, writes, traps) {
+  if ds[0].capture_mode {
+    if ds[0].captured_count < 128 {
+      ds[0].captured[ds[0].captured_count] = AG_Diag.{loc = loc, code = code, message = message, fix = given_fix};
+      ds[0].captured_count += 1;
+    } else {
+      ds[0].capture_refused = true;
+    }
+    return;
+  }
+  ds[0].error_count += 1;
+  has_cap := ds[0].has_pending_cap;
+  cap_row := ds[0].pending_cap;
+  ds[0].has_pending_cap = false;
+  if ds[0].quiet { ds[0].pending_note_cnt = 0; return; }
+  if !HSL_fill_ddg(mem, ar, src, 0, 0) { return; }
+  u_view := mem.ddg_units[0..<src.unit_count];
+  g_view := mem.ddg_gens[0..<src.gen_count];
+  dloc := DDG_Loc.{line = loc.line, col = loc.column, offset = loc.offset};
+  prep := DDG_prepare_error(src.path, src.text, src.original_text, u_view, g_view, dloc, has_cap);
+  rep: DDG_Repair;
+  if prep.try_idiom_repair {
+    mb := HIO_bytes(mem, ar, 1024);
+    fb := HIO_bytes(mem, ar, 1024);
+    if !ar[0].need_grow {
+      ir := DRE_idiom_repair(prep.span.text, prep.span.offset, code, message, mb, fb);
+      if ir.applied && !ir.overflow {
+        rep = DDG_Repair.{
+          applied = true,
+          recode = ir.recode,
+          msg = cast(string)mb[0..<ir.msg_len],
+          fix = cast(string)fb[0..<ir.fix_len]
+        };
+      }
+    }
+  }
+  notes: [16] DDG_Note;
+  ncnt := 0;
+  if ds[0].diagnostics_json {
+    u_cur := src.unit_count;
+    g_cur := src.gen_count;
+    for i: 0..<ds[0].pending_note_cnt {
+      pn := ds[0].pending_notes[i];
+      nsp: DDG_FileSpan;
+      if pn.has_loc && HSL_fill_ddg(mem, ar, pn.src, u_cur, g_cur) {
+        nu := mem.ddg_units[u_cur ..< u_cur + pn.src.unit_count];
+        ng := mem.ddg_gens[g_cur ..< g_cur + pn.src.gen_count];
+        nsp = DDG_file_span(pn.src.path, pn.src.text, pn.src.original_text, nu, ng, DDG_Loc.{line = pn.loc.line, col = pn.loc.column, offset = pn.loc.offset});
+        u_cur += pn.src.unit_count;
+        g_cur += pn.src.gen_count;
+      }
+      notes[ncnt] = DDG_Note.{message = pn.message, has_span = pn.has_loc, span = nsp};
+      ncnt += 1;
+    }
+    ds[0].pending_note_cnt = 0;
+  }
+  cap: DDG_Capacity;
+  cons: [8] DDG_Consumer;
+  ccnt := 0;
+  if has_cap {
+    np := HSL_near_percent(mem, ar, ds);
+    cap = DDG_Capacity.{present = true, refused_already = false, resource = cap_row.name, code = "", unit = cap_row.unit, fix = cap_row.fix, used = cap_row.used, limit = cap_row.limit, near_percent = np};
+    ccnt = ifx cap_row.consumer_count <= 8 then cap_row.consumer_count else 8;
+    for i: 0..<ccnt {
+      v := ds[0].pending_cap_cons[i];
+      cons[i] = DDG_Consumer.{what = v.what, offset = 0, amount = v.amount, at = v.at, span_json = v.span_json, place_json = v.place_json};
+    }
+  }
+  ob := HIO_bytes(mem, ar, 16384);
+  if ar[0].need_grow { return; }
+  rr := DDG_render_error(HSL_ddg_mode(ds), prep, src.text, src.original_text, u_view, g_view, code, message, given_fix, rep, cap, cons[0..<ccnt], notes[0..<ncnt], ob);
+  if rr.overflow {
+    ob2 := HIO_bytes(mem, ar, 131072);
+    if !ar[0].need_grow {
+      rr2 := DDG_render_error(HSL_ddg_mode(ds), prep, src.text, src.original_text, u_view, g_view, code, message, given_fix, rep, cap, cons[0..<ccnt], notes[0..<ncnt], ob2);
+      if !rr2.overflow && rr2.written > 0 { _ = HIO_err_bytes(ob2[0..<rr2.written]); }
+    }
+  } else if rr.written > 0 {
+    _ = HIO_err_bytes(ob[0..<rr.written]);
+  }
+}
+
+HSL_error_after :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, loc: AG_Loc, code: string, message: string, fix: string, cause_src: HSL_Source, cause: AG_Loc) #effects(foreign, io, reads, writes, traps) {
+  if !HSL_fill_ddg(mem, ar, cause_src, 0, 0) { return; }
+  cpt := DDG_source_point(cause_src.path, mem.ddg_units[0..<cause_src.unit_count], mem.ddg_gens[0..<cause_src.gen_count], DDG_Loc.{line = cause.line, col = cause.column, offset = cause.offset});
+  nb := HIO_bytes(mem, ar, 1024);
+  if ar[0].need_grow { return; }
+  nr := DDG_after_note(cpt, nb);
+  note_s := ifx !nr.overflow then cast(string)nb[0..<nr.written] else "";
+  if ds[0].diagnostics_json && ds[0].pending_note_cnt < 16 {
+    ds[0].pending_notes[ds[0].pending_note_cnt] = HSL_PendingNote.{has_loc = true, src = cause_src, loc = cause, message = note_s};
+    ds[0].pending_note_cnt += 1;
+  }
+  HSL_error_at(mem, ar, ds, src, loc, code, message, fix);
+  if !ds[0].quiet && !ds[0].json_errors && !ds[0].capture_mode && note_s.count > 0 {
+    HIO_err_ln2(mem, ar, "  note: ", note_s);
+  }
+}
+
+HSL_capacity_use :: (ds: [] HSL_DiagState, name: string, code: string, used: u64, limit: u64) #effects(reads, writes, traps) {
+  if limit == 0 { return; }
+  for i: 0..<ds[0].cap_row_cnt {
+    if ds[0].cap_rows[i].name == name {
+      if DDG_capacity_more_urgent(used, limit, ds[0].cap_rows[i].used, ds[0].cap_rows[i].limit) {
+        ds[0].cap_rows[i] = DCR_CapRow.{name = name, code = code, used = used, limit = limit};
+      }
+      return;
+    }
+  }
+  if ds[0].cap_row_cnt < 32 {
+    pos := ds[0].cap_row_cnt;
+    while pos > 0 && DRR_str_less(name, ds[0].cap_rows[pos - 1].name) {
+      ds[0].cap_rows[pos] = ds[0].cap_rows[pos - 1];
+      pos -= 1;
+    }
+    ds[0].cap_rows[pos] = DCR_CapRow.{name = name, code = code, used = used, limit = limit};
+    ds[0].cap_row_cnt += 1;
+  }
+}
+
+HSL_capacity_notes :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState) #effects(foreign, io, reads, writes, traps) {
+  if ds[0].quiet || (ds[0].json_errors && !ds[0].diagnostics_json) { return; }
+  np := HSL_near_percent(mem, ar, ds);
+  for i: 0..<ds[0].cap_row_cnt {
+    r := ds[0].cap_rows[i];
+    if !DDG_capacity_near(r.used, r.limit, np) { continue; }
+    refused := false;
+    for k: 0..<ds[0].refused_cnt { if ds[0].refused_names[k] == r.name { refused = true; break; } }
+    cons: [8] DDG_Consumer;
+    cc := ifx r.consumer_count <= 8 then r.consumer_count else 8;
+    for k: 0..<cc {
+      v := ds[0].cap_cons[r.consumer_start + k];
+      cons[k] = DDG_Consumer.{what = v.what, amount = v.amount, at = v.at, span_json = v.span_json, place_json = v.place_json};
+    }
+    cap := DDG_Capacity.{present = true, refused_already = refused, resource = r.name, code = r.code, unit = r.unit, fix = r.fix, used = r.used, limit = r.limit, near_percent = np};
+    ob := HIO_bytes(mem, ar, 8192);
+    if ar[0].need_grow { return; }
+    wr := DDG_render_capacity_note(HSL_ddg_mode(ds), cap, cons[0..<cc], ob);
+    if !wr.overflow && wr.written > 0 { _ = HIO_err_bytes(ob[0..<wr.written]); }
+  }
+}
+
+HSL_tree_path :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, canonical: string) -> string #effects(foreign, io, reads, writes, traps) {
+  dir := DMF_path_parent(canonical);
+  if dir.count == 0 { return canonical; }
+  for i: 0..<ds[0].git_cnt {
+    if ds[0].git_dirs[i] == dir {
+      return DMF_tree_path(canonical, ds[0].git_roots[i]);
+    }
+  }
+  root := "";
+  at := dir;
+  while at.count > 0 {
+    gp := HIO_cat2(mem, ar, at, "/.git");
+    gb := HIO_str_to_bytes(mem, ar, gp);
+    if ar[0].need_grow { return canonical; }
+    if cxhost_access_mode(gb, 0) == 0 { root = at; break; }
+    nxt := DMF_path_parent(at);
+    if nxt == at { break; }
+    at = nxt;
+  }
+  if ds[0].git_cnt < 64 {
+    ds[0].git_dirs[ds[0].git_cnt] = dir;
+    ds[0].git_roots[ds[0].git_cnt] = root;
+    ds[0].git_cnt += 1;
+  }
+  return DMF_tree_path(canonical, root);
+}
+
+HSL_LexOut :: struct {
+  ok:          bool;
+  tok_off:     int;
+  tok_cnt:     int;
+  decoded:     string;
+  err_off:     int;
+  err_cnt:     int;
+}
+
+HSL_utok_to_pstok :: (src_text: string, base_off: int, first_line: int, decoded_buf: string, v: DAB_UnitToken) -> PS_Token #effects(reads, writes, traps) {
+  txt := ifx v.decoded >= 0 then decoded_buf[v.decoded ..< v.decoded + v.decoded_count]
+         else src_text[base_off + v.text_off ..< base_off + v.text_off + v.count];
+  return PS_Token.{
+    kind = cast(u32)v.kind,
+    text = txt,
+    loc = PS_Loc.{line = v.line + first_line - 1, column = v.col, offset = v.offset + base_off},
+    value = v.int_value,
+    floating = f64_from_bits(v.float_bits_u64),
+    width = cast(int)v.float_bits,
+    raw_count = v.count
+  };
+}
+
+HSL_lex_text :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, utok_base: int, err_base: int) -> HSL_LexOut #effects(foreign, io, reads, writes, traps) {
+  text := src.text;
+  caps := LX_capacities(text.count);
+  dec_tmp := HIO_bytes(mem, ar, caps.decoded);
+  msg_tmp := HIO_bytes(mem, ar, caps.diagnostic);
+  dec_acc_start := ar[0].byte_pos;
+  if ar[0].need_grow { return HSL_LexOut.{}; }
+  state := [1] LX_State.[LX_begin(text.count)];
+  failed := false;
+  tcnt := 0;
+  ecnt := 0;
+  dec_len := 0;
+  while true {
+    item := LX_next(text, state[..], dec_tmp, msg_tmp);
+    if item.diagnostic.code.count > 0 {
+      d := item.diagnostic;
+      failed = true;
+      at := AG_Loc.{line = d.loc.line, column = d.loc.column, offset = d.loc.offset};
+      if !HIO_require(ar, CDRV_F_AG_LOCS, mem.ag_locs.count, err_base + ecnt + 1) { return HSL_LexOut.{}; }
+      mem.ag_locs[err_base + ecnt] = at;
+      ecnt += 1;
+      if !HSL_error_limit(mem, ar, ds) {
+        HSL_error_at(mem, ar, ds, src, at, d.code, d.message, d.fix);
+      }
+    }
+    if !item.has_token { continue; }
+    v := item.token;
+    if !HIO_require(ar, CDRV_F_UNIT_TOKENS, mem.unit_tokens.count, utok_base + tcnt + 1) { return HSL_LexOut.{}; }
+    dpos := -1;
+    if v.decoded {
+      dpos = dec_len;
+      dst := HIO_bytes(mem, ar, v.decoded_count + 1);
+      if ar[0].need_grow { return HSL_LexOut.{}; }
+      for i: 0..<v.decoded_count { dst[i] = dec_tmp[i]; }
+      dst[v.decoded_count] = 0;
+      dec_len += v.decoded_count + 1;
+    }
+    mem.unit_tokens[utok_base + tcnt] = DAB_UnitToken.{
+      kind = cast,trunc(u8)cast(u32)v.kind,
+      float_bits = cast,trunc(u8)v.float_bits,
+      line = v.loc.line,
+      col = v.loc.column,
+      offset = v.loc.offset,
+      text_off = v.text_begin,
+      count = v.text_end - v.text_begin,
+      decoded = dpos,
+      decoded_count = v.decoded_count,
+      int_value = v.int_value,
+      float_bits_u64 = v.float_value
+    };
+    tcnt += 1;
+    if cast(u32)v.kind == 0 { break; }
+  }
+  return HSL_LexOut.{
+    ok = !failed,
+    tok_off = utok_base,
+    tok_cnt = tcnt,
+    decoded = cast(string)mem.bytes[dec_acc_start ..< dec_acc_start + dec_len],
+    err_off = err_base,
+    err_cnt = ecnt
+  };
+}
+
+HSL_parse_report :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, input: [] PS_Token, first: PS_State, first_msg: string, lex_errs: [] const AG_Loc, development: bool) #effects(foreign, io, reads, writes, traps) {
+  causes := HIO_ints(mem, ar, lex_errs.count);
+  caps := PS_caps(input.count, src.text.count);
+  msg_b := HIO_bytes(mem, ar, caps.message);
+  if ar[0].need_grow || !HIO_require(ar, CDRV_F_PS_NODES, mem.ps_nodes.count, caps.nodes) { return; }
+  for i: 0..<lex_errs.count { causes[i] = lex_errs[i].offset; }
+  state := [1] PS_State.[first];
+  text := first_msg;
+  at := PS_recover(input, 0, first.pos, causes, false);
+  previous: AG_Loc;
+  from := 0;
+  while true {
+    sloc := AG_Loc.{line = state[0].loc.line, column = state[0].loc.column, offset = state[0].loc.offset};
+    if at.cause >= 0 && at.cause < lex_errs.count {
+      HSL_error_after(mem, ar, ds, src, sloc, state[0].code, text, state[0].fix, src, lex_errs[at.cause]);
+    } else if at.follows {
+      HSL_error_after(mem, ar, ds, src, sloc, state[0].code, text, state[0].fix, src, previous);
+    } else {
+      HSL_error_at(mem, ar, ds, src, sloc, state[0].code, text, state[0].fix);
+    }
+    previous = sloc;
+    if at.next >= input.count - 1 || HSL_error_limit(mem, ar, ds) { return; }
+    from = at.next;
+    state[0] = PS_State.{};
+    pnodes := mem.ps_nodes[0..<caps.nodes];
+    cxhost_zero_field(cast,trunc(s32)ar[0].mem_idx, CDRV_F_PS_NODES);
+    res := PS_parse_build(src.text, input[from..<input.count], pnodes, state[..], msg_b, development);
+    if res.ok { return; }
+    text = cast(string)msg_b[0..<state[0].length];
+    at = PS_recover(input, from, from + state[0].pos, causes, !at.balanced);
+  }
+}
+
+HSL_unit_syntax :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, local_src: HSL_Source, utoks: [] const DAB_UnitToken, decoded: string, spans: [] const DSC_Span, lex_errs: [] const AG_Loc, ps_base: int) -> bool #effects(foreign, io, reads, writes, traps) {
+  has_proto := false;
+  for t: utoks {
+    if t.kind == 6 && local_src.text[t.text_off ..< t.text_off + t.count] == "import_proto" { has_proto = true; break; }
+  }
+  if !HIO_require(ar, CDRV_F_PS_TOKENS, mem.ps_tokens.count, ps_base + utoks.count * 2 + 2) { return false; }
+  full_ps := mem.ps_tokens[ps_base ..< ps_base + utoks.count];
+  for i: 0..<utoks.count { full_ps[i] = HSL_utok_to_pstok(local_src.text, 0, 1, decoded, utoks[i]); }
+  imp_cnt := 0;
+  if has_proto {
+    icaps := PS_caps(full_ps.count, local_src.text.count);
+    if !HIO_require(ar, CDRV_F_PS_IMPORTS, mem.ps_imports.count, icaps.imports) { return false; }
+    imps := mem.ps_imports[0..<icaps.imports];
+    scan := PS_imports(full_ps, imps, false);
+    if scan.code.count > 0 {
+      HSL_error_at(mem, ar, ds, local_src, AG_Loc.{line = scan.loc.line, column = scan.loc.column, offset = scan.loc.offset}, scan.code, scan.message, "");
+      return false;
+    }
+    imp_cnt = scan.count;
+  }
+  tot_spans := spans.count + imp_cnt;
+  use_ps := full_ps;
+  if tot_spans > 0 {
+    if !HIO_require(ar, CDRV_F_DSC_SPANS, mem.dsc_spans.count, spans.count + tot_spans) { return false; }
+    all_sp := mem.dsc_spans[spans.count ..< spans.count + tot_spans];
+    for i: 0..<spans.count { all_sp[i] = spans[i]; }
+    for i: 0..<imp_cnt { all_sp[spans.count + i] = DSC_Span.{from = mem.ps_imports[i].loc.offset, to = mem.ps_imports[i].end}; }
+    kinds := HIO_u32s(mem, ar, utoks.count);
+    offs := HIO_ints(mem, ar, utoks.count);
+    kept_idx := HIO_ints(mem, ar, utoks.count);
+    if ar[0].need_grow { return false; }
+    for i: 0..<utoks.count { kinds[i] = cast(u32)utoks[i].kind; offs[i] = utoks[i].offset; }
+    kcnt := DSC_filter_syntax_tokens(kinds, offs, all_sp, kept_idx);
+    use_ps = mem.ps_tokens[ps_base + utoks.count ..< ps_base + utoks.count + kcnt];
+    for i: 0..<kcnt { use_ps[i] = full_ps[kept_idx[i]]; }
+  }
+  caps := PS_caps(use_ps.count, local_src.text.count);
+  msg_b := HIO_bytes(mem, ar, caps.message);
+  if ar[0].need_grow || !HIO_require(ar, CDRV_F_PS_NODES, mem.ps_nodes.count, caps.nodes) { return false; }
+  pnodes := mem.ps_nodes[0..<caps.nodes];
+  cxhost_zero_field(cast,trunc(s32)ar[0].mem_idx, CDRV_F_PS_NODES);
+  state: [1] PS_State;
+  parsed := PS_parse(local_src.text, use_ps, pnodes, state[..], msg_b);
+  if !parsed.ok {
+    HSL_parse_report(mem, ar, ds, local_src, use_ps, state[0], cast(string)msg_b[0..<state[0].length], lex_errs, true);
+  }
+  return parsed.ok;
+}
+
+HSL_loc_at_offset :: (utoks: [] const DAB_UnitToken, off: int) -> AG_Loc #effects(reads, traps) {
+  for t: utoks {
+    if t.offset == off { return AG_Loc.{line = t.line, column = t.col, offset = off}; }
+  }
+  return AG_Loc.{line = 1, column = 1, offset = off};
+}
+
+HSL_load_toml :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, entry_path: string, cli_pkgs: [] const DCA_PkgEntry, src: [] HSL_Source) -> bool #effects(foreign, io, reads, writes, traps) {
+  has_toml := false;
+  toml_display := "";
+  toml_text := "";
+  base_dir := "";
+  ec := HIO_realpath(mem, ar, entry_path, false);
+  if ar[0].need_grow { return false; }
+  if ec.ok {
+    eb := HIO_str_to_bytes(mem, ar, ec.val);
+    em: [7] s64;
+    if !ar[0].need_grow && cxhost_file_meta(eb, 1, em[..]) == 0 && em[0] == 1 {
+      dir := DMF_path_parent(ec.val);
+      found := "";
+      while dir.count > 0 {
+        cand := HIO_cat2(mem, ar, dir, "/coax.toml");
+        cb := HIO_str_to_bytes(mem, ar, cand);
+        cm: [7] s64;
+        if ar[0].need_grow { return false; }
+        if cxhost_file_meta(cb, 1, cm[..]) == 0 && cm[0] == 1 { found = cand; break; }
+        nxt := DMF_path_parent(dir);
+        if nxt == dir { break; }
+        dir = nxt;
+      }
+      if found.count > 0 {
+        has_toml = true;
+        toml_display = found;
+        tc := HIO_realpath(mem, ar, found, false);
+        real_p := ifx tc.ok then tc.val else found;
+        rpb := HIO_str_to_bytes(mem, ar, real_p);
+        tm: [7] s64;
+        if ar[0].need_grow { return false; }
+        if cxhost_file_meta(rpb, 1, tm[..]) != 0 || tm[0] != 1 || tm[1] > 1048576 {
+          HSL_error_at(mem, ar, ds, src[0], AG_Loc.{line = 1, column = 1, offset = 0}, "E0601", HIO_cat3(mem, ar, "cannot read package manifest '", toml_display, "'"), "");
+          return false;
+        }
+        rf := HIO_read_file(mem, ar, real_p);
+        if ar[0].need_grow { return false; }
+        if !rf.ok {
+          HSL_error_at(mem, ar, ds, src[0], AG_Loc.{line = 1, column = 1, offset = 0}, "E0601", HIO_cat3(mem, ar, "cannot open package manifest '", toml_display, "'"), "");
+          return false;
+        }
+        toml_text = rf.val;
+        base_dir = DMF_path_parent(real_p);
+        src[0].original_text = real_p;
+      }
+    }
+  }
+  cwd := HIO_getcwd(mem, ar);
+  has_cwd := cwd.count > 0;
+  cli_view: [64] DMF_CliPkg;
+  ccnt := 0;
+  for k: 0..<cli_pkgs.count {
+    if ccnt >= 64 { break; }
+    spec := HIO_cat3(mem, ar, cli_pkgs[k].name, "=", cli_pkgs[k].raw_dir);
+    segs := HIO_strs(mem, ar, (cwd.count + spec.count) / 2 + 16);
+    jscr := HIO_bytes(mem, ar, cwd.count + spec.count + 32);
+    ob := HIO_bytes(mem, ar, cwd.count + spec.count + 32);
+    if ar[0].need_grow { return false; }
+    pr := DMF_parse_pkg_flag(spec, cwd, has_cwd, segs, jscr, ob);
+    if pr.ok && !pr.overflow {
+      cli_view[ccnt] = DMF_CliPkg.{name = pr.name, dir = cast(string)ob[0..<pr.dir_len]};
+      ccnt += 1;
+    }
+  }
+  if !HIO_require(ar, CDRV_F_DMF_PKGS, mem.dmf_pkgs.count, 260) { return false; }
+  segs := HIO_strs(mem, ar, toml_text.count / 2 + 64);
+  raw_syms := HIO_strs(mem, ar, 4100);
+  jscr := HIO_bytes(mem, ar, base_dir.count + toml_text.count + 256);
+  arena := HIO_bytes(mem, ar, (base_dir.count + 16) * 260 + toml_text.count * 2 + toml_display.count + 1024);
+  syms_out := HIO_strs(mem, ar, toml_text.count / 2 + 64 + ccnt * 4);
+  if ar[0].need_grow { return false; }
+  res := DMF_parse_coax_toml(has_toml, toml_text, toml_display, base_dir, cli_view[0..<ccnt], segs, raw_syms, jscr, arena, mem.dmf_pkgs[0..<260], syms_out);
+  if res.overflow {
+    HSL_error_at(mem, ar, ds, src[0], AG_Loc.{line = 1, column = 1, offset = 0}, "E0601", HIO_cat3(mem, ar, "package manifest '", toml_display, "' exceeds internal buffer capacity"), "");
+    return false;
+  }
+  if !res.ok {
+    HSL_error_at(mem, ar, ds, src[0], AG_Loc.{line = 1, column = 1, offset = 0}, "E0601", res.err_msg, "");
+    return false;
+  }
+  src[0].pkgs = mem.dmf_pkgs[0..<res.pkg_count];
+  src[0].pkg_count = res.pkg_count;
+  src[0].pkg_syms = syms_out[0..<res.sym_count];
+  src[0].pkg_sym_count = res.sym_count;
+  return true;
+}
+
+HSL_lex_norm_path :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, p: string) -> string #effects(reads, writes, traps) {
+  segs := HIO_strs(mem, ar, p.count / 2 + 8);
+  ob := HIO_bytes(mem, ar, p.count + 8);
+  if ar[0].need_grow { return p; }
+  r := DMF_path_lex_normal(p, segs, ob);
+  return ifx r.overflow then p else cast(string)ob[0..<r.written];
+}
+
+HSL_resolve_load_path :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, pkgs: [] const DMF_PkgEntry, cur_display: string, raw_path: string, pkg_idx_out: [] int, err_out: [] string) -> string #effects(reads, writes, traps) {
+  pkg_idx_out[0] = -1;
+  err_out[0] = "";
+  if raw_path.count > 0 && raw_path[0] == '@' {
+    max_d := 0;
+    for pc: pkgs { if pc.dir.count > max_d { max_d = pc.dir.count; } }
+    cap := max_d + raw_path.count * 2 + 256;
+    segs := HIO_strs(mem, ar, raw_path.count / 2 + max_d / 2 + 16);
+    jscr := HIO_bytes(mem, ar, cap);
+    ob := HIO_bytes(mem, ar, cap);
+    eb := HIO_bytes(mem, ar, cap);
+    if ar[0].need_grow { return ""; }
+    rv := DMF_resolve_pkg_path(pkgs, raw_path, segs, jscr, ob, eb);
+    if rv.overflow { err_out[0] = HIO_cat3(mem, ar, "package path '", raw_path, "' exceeds internal buffer capacity"); return ""; }
+    if !rv.ok { err_out[0] = cast(string)eb[0..<rv.err_len]; return ""; }
+    pkg_idx_out[0] = rv.pkg_index;
+    return cast(string)ob[0..<rv.resolved_len];
+  }
+  if !DMF_path_is_abs(raw_path) {
+    par := DMF_path_parent(cur_display);
+    if par.count > 0 {
+      jb := HIO_bytes(mem, ar, par.count + raw_path.count + 8);
+      if ar[0].need_grow { return ""; }
+      jr := DMF_path_join(par, raw_path, jb);
+      joined := ifx jr.overflow then HIO_cat3(mem, ar, par, "/", raw_path) else cast(string)jb[0..<jr.written];
+      return HSL_lex_norm_path(mem, ar, joined);
+    }
+  }
+  return HSL_lex_norm_path(mem, ar, raw_path);
+}
+
+HSL_MemoUnits :: struct {
+  ready:      bool;
+  unit_cnt:   int;
+  u_hashes:   [] const u64;
+  u_texts:    [] const string;
+  u_decs:     [] const string;
+  u_tshas:    [] const string;
+  u_tsums:    [] const string;
+  u_tok_offs: [] const int;
+  u_tok_cnts: [] const int;
+}
+
+HSL_LoadWork :: struct {
+  unit_cnt:    int;
+  total_bytes: int;
+  composition: bool;
+  exhausted:   bool;
+  utok_top:    int;
+  blank_top:   int;
+  exp_top:     int;
+  alias_top:   int;
+  edge_cnt:    int;
+  ledge_cnt:   int;
+  load_from:   [] int;
+  load_to:     [] int;
+  load_chk:    [] bool;
+  load_edge_n: int;
+  finished:    [] int;
+  fin_cnt:     int;
+  has_memo:    bool;
+  memo_utoks:  [] const DAB_UnitToken;
+  mu:          HSL_MemoUnits;
+  used_hashes: [] u64;
+  stats_io:    [] int;
+  memo_hits:   [] bool;
+}
+
+HSL_lex_or_memo :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, lw: [] HSL_LoadWork, self_u: int, local_src: HSL_Source) -> HSL_LexOut #effects(all) {
+  txt := local_src.text;
+  if lw[0].has_memo && lw[0].mu.ready {
+    h := DRV_hash(txt);
+    for k: 0..<lw[0].mu.unit_cnt {
+      if lw[0].mu.u_hashes[k] == h && lw[0].mu.u_texts[k] == txt {
+        tcnt := lw[0].mu.u_tok_cnts[k];
+        toff := lw[0].mu.u_tok_offs[k];
+        if !HIO_require(ar, CDRV_F_UNIT_TOKENS, mem.unit_tokens.count, lw[0].utok_top + tcnt + 2) {
+          return HSL_LexOut.{};
+        }
+        for ti: 0..<tcnt { mem.unit_tokens[lw[0].utok_top + ti] = lw[0].memo_utoks[toff + ti]; }
+        if lw[0].stats_io.count >= 4 && lw[0].stats_io[0] != 0 {
+          lw[0].stats_io[1] += 1;
+          uc := lw[0].stats_io[3];
+          if uc < lw[0].used_hashes.count {
+            lw[0].used_hashes[uc] = h;
+            lw[0].stats_io[3] = uc + 1;
+          }
+        }
+        if self_u < lw[0].memo_hits.count { lw[0].memo_hits[self_u] = true; }
+        mem.hsl_units[self_u].text_sha = HIO_dup_str(mem, ar, lw[0].mu.u_tshas[k]);
+        mem.hsl_units[self_u].token_sum = HIO_dup_str(mem, ar, lw[0].mu.u_tsums[k]);
+        dec_dup := HIO_dup_str(mem, ar, lw[0].mu.u_decs[k]);
+        return HSL_LexOut.{ok = !ar[0].need_grow, tok_off = lw[0].utok_top, tok_cnt = tcnt, decoded = dec_dup};
+      }
+    }
+    if lw[0].stats_io.count >= 4 && lw[0].stats_io[0] != 0 { lw[0].stats_io[2] += 1; }
+  }
+  return HSL_lex_text(mem, ar, ds, local_src, lw[0].utok_top, 0);
+}
+
+HSL_PendingLoad :: struct {
+  path:        string;
+  alias:       string;
+  at:          AG_Loc;
+  alias_begin: int;
+  checks:      bool;
+  edge_pkg:    int;
+  err_msg:     string;
+}
+
+HSL_visit_unit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: [] HSL_Source, lw: [] HSL_LoadWork, display: string, depth: int, parent_src: HSL_Source, directive: AG_Loc, from_u: int, checks: bool, edge_pkg: int) -> bool #effects(all) {
+  canon_opt := HIO_realpath(mem, ar, display, false);
+  if ar[0].need_grow { return false; }
+  if !canon_opt.ok {
+    HSL_error_at(mem, ar, ds, parent_src, directive, "E0601", HIO_cat3(mem, ar, "cannot read source unit '", display, "'"), "");
+    return false;
+  }
+  key := canon_opt.val;
+  kb := HIO_str_to_bytes(mem, ar, key);
+  km: [7] s64;
+  if ar[0].need_grow { return false; }
+  if cxhost_file_meta(kb, 1, km[..]) != 0 || km[0] != 1 {
+    HSL_error_at(mem, ar, ds, parent_src, directive, "E0601", HIO_cat3(mem, ar, "cannot read source unit '", display, "'"), "");
+    return false;
+  }
+  cnames := HIO_strs(mem, ar, lw[0].unit_cnt);
+  cstates := HIO_bytes(mem, ar, lw[0].unit_cnt);
+  if ar[0].need_grow { return false; }
+  for i: 0..<lw[0].unit_cnt {
+    cnames[i] = mem.hsl_units[i].canonical;
+    cstates[i] = mem.hsl_units[i].state;
+  }
+  found := SU_visit(cnames, cstates, key);
+  if found.action == 1 {
+    if from_u >= 0 {
+      if !HIO_require(ar, CDRV_F_DSC_LEDGES, mem.dsc_ledges.count, lw[0].ledge_cnt + 1) ||
+         !HIO_require(ar, CDRV_F_SU_EDGES, mem.su_edges.count, lw[0].edge_cnt + 1) ||
+         lw[0].load_edge_n >= lw[0].load_from.count {
+        HIO_ask_grow(ar, CDRV_F_INTS, ar[0].int_pos + 16384);
+        return false;
+      }
+      mem.dsc_ledges[lw[0].ledge_cnt] = DSC_LoaderEdge.{loaded_unit = found.index, from_unit = from_u, directive_offset = directive.offset};
+      lw[0].ledge_cnt += 1;
+      mem.su_edges[lw[0].edge_cnt] = SU_PkgEdge.{from_unit = from_u, to_unit = found.index, edge_pkg = edge_pkg};
+      lw[0].edge_cnt += 1;
+      lw[0].load_from[lw[0].load_edge_n] = from_u;
+      lw[0].load_to[lw[0].load_edge_n] = found.index;
+      lw[0].load_chk[lw[0].load_edge_n] = checks;
+      lw[0].load_edge_n += 1;
+    }
+    return true;
+  }
+  if found.action == 2 {
+    HSL_error_at(mem, ar, ds, parent_src, directive, "E0602", HIO_cat3(mem, ar, "source cycle loads active unit '", display, "'"), "");
+    return false;
+  }
+  fbytes := cast(int)km[1];
+  if fbytes < 0 || !SU_admit(lw[0].unit_cnt, depth, lw[0].total_bytes, fbytes) {
+    HSL_error_at(mem, ar, ds, parent_src, directive, "E0603", "source graph exceeds its unit, depth or byte budget", "");
+    lw[0].exhausted = true;
+    return false;
+  }
+  rf := HIO_read_file(mem, ar, key);
+  if ar[0].need_grow { return false; }
+  if !rf.ok {
+    HSL_error_at(mem, ar, ds, parent_src, directive, "E0601", HIO_cat3(mem, ar, "cannot open source unit '", display, "'"), "");
+    return false;
+  }
+  if !SU_admit(lw[0].unit_cnt, depth, lw[0].total_bytes, rf.val.count) {
+    HSL_error_at(mem, ar, ds, parent_src, directive, "E0603", "source bytes grew beyond the graph budget", "");
+    lw[0].exhausted = true;
+    return false;
+  }
+  if !HIO_require(ar, CDRV_F_HSL_UNITS, mem.hsl_units.count, lw[0].unit_cnt + 1) { return false; }
+  self_u := lw[0].unit_cnt;
+  lw[0].unit_cnt += 1;
+  lw[0].total_bytes += rf.val.count;
+  mem.hsl_units[self_u] = HSL_Unit.{
+    path = display,
+    canonical = key,
+    tree_path = HSL_tree_path(mem, ar, ds, key),
+    text = rf.val,
+    masked = rf.val,
+    state = 1,
+    balanced = true
+  };
+  HSL_capacity_use(ds, "source units", "E0603", cast(u64)lw[0].unit_cnt, cast(u64)SU_unit_limit());
+  HSL_capacity_use(ds, "source bytes", "E0603", cast(u64)lw[0].total_bytes, cast(u64)SU_byte_limit());
+  HSL_capacity_use(ds, "source load depth", "E0603", cast(u64)(depth + 1), cast(u64)SU_depth_limit());
+  if from_u >= 0 {
+    if !HIO_require(ar, CDRV_F_DSC_LEDGES, mem.dsc_ledges.count, lw[0].ledge_cnt + 1) ||
+       !HIO_require(ar, CDRV_F_SU_EDGES, mem.su_edges.count, lw[0].edge_cnt + 1) ||
+       lw[0].load_edge_n >= lw[0].load_from.count {
+      HIO_ask_grow(ar, CDRV_F_INTS, ar[0].int_pos + 16384);
+      mem.hsl_units[self_u].state = 2;
+      return false;
+    }
+    mem.dsc_ledges[lw[0].ledge_cnt] = DSC_LoaderEdge.{loaded_unit = self_u, from_unit = from_u, directive_offset = directive.offset};
+    lw[0].ledge_cnt += 1;
+    mem.su_edges[lw[0].edge_cnt] = SU_PkgEdge.{from_unit = from_u, to_unit = self_u, edge_pkg = edge_pkg};
+    lw[0].edge_cnt += 1;
+    lw[0].load_from[lw[0].load_edge_n] = from_u;
+    lw[0].load_to[lw[0].load_edge_n] = self_u;
+    lw[0].load_chk[lw[0].load_edge_n] = checks;
+    lw[0].load_edge_n += 1;
+  }
+  local_src := HSL_Source.{path = display, text = rf.val, units = mem.hsl_units[0..<0], load_targets = mem.s32s[0..<0], load_checks = mem.bools[0..<0], aliases = mem.hsl_aliases[0..<0], exports = mem.hsl_exports[0..<0], unit_pkgs = mem.strs[0..<0], blanks = mem.dab_blanks[0..<0], pkgs = mem.dmf_pkgs[0..<0], pkg_syms = mem.strs[0..<0], gens = mem.hsl_gens[0..<0], desc_paths = mem.strs[0..<0], desc_shas = mem.strs[0..<0], provenance = mem.strs[0..<0]};
+  lx := HSL_lex_or_memo(mem, ar, ds, lw, self_u, local_src);
+  if ar[0].need_grow { return false; }
+  lw[0].utok_top = lx.tok_off + lx.tok_cnt;
+  mem.hsl_units[self_u].tok_off = lx.tok_off;
+  mem.hsl_units[self_u].tok_cnt = lx.tok_cnt;
+  mem.hsl_units[self_u].decoded = lx.decoded;
+  mem.hsl_units[self_u].lex_ok = lx.ok;
+  utoks := mem.unit_tokens[lx.tok_off ..< lx.tok_off + lx.tok_cnt];
+  if !HIO_require(ar, CDRV_F_SU_TOKENS, mem.su_tokens.count, utoks.count) ||
+     !HIO_require(ar, CDRV_F_SU_LOADS, mem.su_loads.count, SU_load_limit()) ||
+     !HIO_require(ar, CDRV_F_SU_EXPORTS, mem.su_exports.count, SU_export_limit()) {
+    return false;
+  }
+  sutoks := mem.su_tokens[0..<utoks.count];
+  for i: 0..<utoks.count {
+    vt := utoks[i];
+    txt := ifx vt.kind == 5 && vt.decoded >= 0 then lx.decoded[vt.decoded ..< vt.decoded + vt.decoded_count]
+           else rf.val[vt.text_off ..< vt.text_off + vt.count];
+    sutoks[i] = SU_Token.{kind = cast(u32)vt.kind, text = txt, begin = vt.offset, end = vt.offset + vt.count};
+  }
+  suloads := mem.su_loads[0..<SU_load_limit()];
+  scan := SU_scan(sutoks, suloads);
+  if scan.error != 0 {
+    at := HSL_loc_at_offset(utoks, scan.offset);
+    dt := DSC_scan_error_diag(1, cast(int)scan.error);
+    HSL_error_at(mem, ar, ds, local_src, at, dt.code, dt.message, dt.fix);
+    mem.hsl_units[self_u].state = 2;
+    return false;
+  }
+  HSL_capacity_use(ds, "loads in one source unit", "E0603", cast(u64)scan.count, cast(u64)SU_load_limit());
+  if scan.claims {
+    claims := HIO_strs(mem, ar, lw[0].unit_cnt);
+    if ar[0].need_grow { return false; }
+    for i: 0..<lw[0].unit_cnt - 1 {
+      claims[i] = ifx mem.hsl_units[i].claims then mem.hsl_units[i].module_name else "";
+    }
+    claims[lw[0].unit_cnt - 1] = "";
+    prior := SU_claim_index(claims, scan.owner);
+    if prior >= 0 {
+      at := HSL_loc_at_offset(utoks, scan.owner_begin);
+      msg := HIO_cat4(mem, ar, "logical module '", scan.owner, "' is already claimed by '", HIO_cat2(mem, ar, mem.hsl_units[prior].path, "'"));
+      HSL_error_at(mem, ar, ds, local_src, at, "E0606", msg, "");
+      mem.hsl_units[self_u].state = 2;
+      return false;
+    }
+    mem.hsl_units[self_u].claims = true;
+    mem.hsl_units[self_u].module_name = HIO_dup_str(mem, ar, scan.owner);
+  }
+  suexps := mem.su_exports[0..<SU_export_limit()];
+  elist := SU_exports(sutoks, suexps);
+  if elist.error != 0 {
+    at := HSL_loc_at_offset(utoks, elist.offset);
+    dt := DSC_scan_error_diag(2, cast(int)elist.error);
+    HSL_error_at(mem, ar, ds, local_src, at, dt.code, dt.message, dt.fix);
+    mem.hsl_units[self_u].state = 2;
+    return false;
+  }
+  HSL_capacity_use(ds, "exports in one source unit", "E0613", cast(u64)elist.count, cast(u64)SU_export_limit());
+  return HSL_visit_unit_tail(mem, ar, ds, src, lw, self_u, depth, display, local_src, lx, scan, elist);
+}
+
+HSL_visit_unit_tail :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: [] HSL_Source, lw: [] HSL_LoadWork, self_u: int, depth: int, display: string, local_src: HSL_Source, lx: HSL_LexOut, scan: SU_Scan, elist: SU_Exports) -> bool #effects(all) {
+  utoks := mem.unit_tokens[lx.tok_off ..< lx.tok_off + lx.tok_cnt];
+  sutoks := mem.su_tokens[0..<utoks.count];
+  suloads := mem.su_loads[0..<SU_load_limit()];
+  suexps := mem.su_exports[0..<SU_export_limit()];
+  has_script_span := false;
+  script_b := 0;
+  script_e := 0;
+  core_s := HIO_embedded(mem, ar, 5);
+  if ar[0].need_grow { return false; }
+  if core_s.count > 0 {
+    sc := SP_scan(sutoks);
+    if sc.error != 0 {
+      at := HSL_loc_at_offset(utoks, sc.offset);
+      dt := DSC_scan_error_diag(3, cast(int)sc.error);
+      HSL_error_at(mem, ar, ds, local_src, at, dt.code, dt.message, dt.fix);
+      mem.hsl_units[self_u].state = 2;
+      return false;
+    }
+    if sc.kind != 0 {
+      mem.hsl_units[self_u].script_kind = cast,trunc(u8)sc.kind;
+      mem.hsl_units[self_u].script_name = HIO_dup_str(mem, ar, sc.name);
+      mem.hsl_units[self_u].script_at = HSL_loc_at_offset(utoks, sc.begin);
+      has_script_span = true;
+      script_b = sc.begin;
+      script_e = sc.end;
+    }
+  }
+  span_need := scan.count + elist.count + 4;
+  if !HIO_require(ar, CDRV_F_DSC_SPANS, mem.dsc_spans.count, span_need) ||
+     !HIO_require(ar, CDRV_F_DAB_BLANKS, mem.dab_blanks.count, lw[0].blank_top + span_need) {
+    return false;
+  }
+  scnt := 0;
+  for i: 0..<scan.count {
+    mem.dsc_spans[scnt] = DSC_Span.{from = suloads[i].begin, to = suloads[i].end};
+    scnt += 1;
+  }
+  if scan.claims {
+    mem.dsc_spans[scnt] = DSC_Span.{from = scan.owner_begin, to = scan.owner_end};
+    scnt += 1;
+  }
+  if has_script_span {
+    mem.dsc_spans[scnt] = DSC_Span.{from = script_b, to = script_e};
+    scnt += 1;
+  }
+  for i: 0..<elist.count {
+    mem.dsc_spans[scnt] = DSC_Span.{from = suexps[i].begin, to = suexps[i].end};
+    scnt += 1;
+  }
+  lex_errs := mem.ag_locs[lx.err_off ..< lx.err_off + lx.err_cnt];
+  if !lx.ok {
+    _ = HSL_unit_syntax(mem, ar, ds, local_src, utoks, lx.decoded, mem.dsc_spans[0..<scnt], lex_errs, 0);
+    mem.hsl_units[self_u].state = 2;
+    return false;
+  }
+  mem.hsl_units[self_u].authority = scan.authority;
+  mem.hsl_units[self_u].balanced = scan.balanced;
+  mem.hsl_units[self_u].blank_off = lw[0].blank_top;
+  mem.hsl_units[self_u].blank_cnt = scnt;
+  for i: 0..<scnt {
+    mem.dab_blanks[lw[0].blank_top + i] = DAB_BlankSpan.{from = mem.dsc_spans[i].from, to = mem.dsc_spans[i].to};
+  }
+  lw[0].blank_top += scnt;
+  lw[0].composition = lw[0].composition || scan.count != 0;
+  if lw[0].composition && !scan.balanced {
+    HSL_error_at(mem, ar, ds, local_src, AG_Loc.{line = 1, column = 1, offset = 0}, "E0604", "source delimiters must balance within a unit and fit depth 128", "");
+    mem.hsl_units[self_u].state = 2;
+    return false;
+  }
+  if lw[0].composition {
+    if !HSL_unit_syntax(mem, ar, ds, local_src, utoks, lx.decoded, mem.dsc_spans[0..<scnt], lex_errs, 0) {
+      mem.hsl_units[self_u].state = 2;
+      return false;
+    }
+    mem.hsl_units[self_u].syntax_ok = true;
+  }
+  if !HIO_require(ar, CDRV_F_HSL_EXPORTS, mem.hsl_exports.count, lw[0].exp_top + elist.count) { return false; }
+  mem.hsl_units[self_u].export_off = lw[0].exp_top;
+  mem.hsl_units[self_u].export_cnt = elist.count;
+  for i: 0..<elist.count {
+    e := suexps[i];
+    mem.hsl_exports[lw[0].exp_top + i] = HSL_Export.{name = HIO_dup_str(mem, ar, e.name), loc = HSL_loc_at_offset(utoks, e.at)};
+  }
+  lw[0].exp_top += elist.count;
+  mb := HIO_bytes(mem, ar, local_src.text.count);
+  if ar[0].need_grow { return false; }
+  _ = DSC_blank_spans(local_src.text, mem.dsc_spans[0..<scnt], mb);
+  mem.hsl_units[self_u].masked = cast(string)mb;
+  ploads: [512] HSL_PendingLoad;
+  pl_cnt := scan.count;
+  for i: 0..<pl_cnt {
+    r := suloads[i];
+    at := HSL_loc_at_offset(utoks, r.begin);
+    raw_p := HIO_dup_str(mem, ar, r.path);
+    al_s := HIO_dup_str(mem, ar, r.alias);
+    pidx: [1] int;
+    perr: [1] string;
+    res_p := HSL_resolve_load_path(mem, ar, src[0].pkgs, display, raw_p, pidx[..], perr[..]);
+    if ar[0].need_grow { return false; }
+    ploads[i] = HSL_PendingLoad.{path = res_p, alias = al_s, at = at, alias_begin = r.alias_begin, checks = r.checks, edge_pkg = pidx[0], err_msg = perr[0]};
+  }
+  loaded := true;
+  for i: 0..<pl_cnt {
+    pl := ploads[i];
+    if pl.err_msg.count > 0 {
+      HSL_error_at(mem, ar, ds, local_src, pl.at, "E0601", pl.err_msg, "");
+      loaded = false;
+      if lw[0].exhausted || HSL_error_limit(mem, ar, ds) { break; }
+      continue;
+    }
+    edge_before := lw[0].load_edge_n;
+    if !HSL_visit_unit(mem, ar, ds, src, lw, pl.path, depth + 1, local_src, pl.at, self_u, pl.checks, pl.edge_pkg) {
+      loaded = false;
+      if lw[0].exhausted || HSL_error_limit(mem, ar, ds) || ar[0].need_grow { break; }
+      continue;
+    }
+    if pl.alias.count > 0 && lw[0].load_edge_n > edge_before {
+      tgt := lw[0].load_to[edge_before];
+      if !HIO_require(ar, CDRV_F_DSC_ALIASES, mem.dsc_aliases.count, lw[0].alias_top + 1) { return false; }
+      mem.dsc_aliases[lw[0].alias_top] = DSC_AliasEntry.{from_unit = self_u, target_unit = tgt, offset = pl.alias_begin, name = pl.alias};
+      lw[0].alias_top += 1;
+    }
+  }
+  mem.hsl_units[self_u].state = 2;
+  lw[0].finished[lw[0].fin_cnt] = self_u;
+  lw[0].fin_cnt += 1;
+  return loaded;
+}
+
+HSL_load_sources_memo :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, entry_path: string, cli_pkgs: [] const DCA_PkgEntry, has_memo: bool, memo_utoks: [] const DAB_UnitToken, mu: HSL_MemoUnits, used_hashes: [] u64, stats_io: [] int, memo_hits: [] bool, out_src: [] HSL_Source) -> bool #effects(all) {
+  out_src[0] = HSL_Source.{
+    path = entry_path,
+    units = mem.hsl_units[0..<0],
+    load_targets = mem.s32s[0..<0],
+    load_checks = mem.bools[0..<0],
+    aliases = mem.hsl_aliases[0..<0],
+    exports = mem.hsl_exports[0..<0],
+    unit_pkgs = mem.strs[0..<0],
+    blanks = mem.dab_blanks[0..<0],
+    pkgs = mem.dmf_pkgs[0..<0],
+    pkg_syms = mem.strs[0..<0],
+    gens = mem.hsl_gens[0..<0],
+    desc_paths = mem.strs[0..<0],
+    desc_shas = mem.strs[0..<0],
+    provenance = mem.strs[0..<0]
+  };
+  if !HSL_load_toml(mem, ar, ds, entry_path, cli_pkgs, out_src) { return false; }
+  max_e := 32768;
+  lw := [1] HSL_LoadWork.[HSL_LoadWork.{
+    load_from = HIO_ints(mem, ar, max_e),
+    load_to = HIO_ints(mem, ar, max_e),
+    load_chk = HIO_bools(mem, ar, max_e),
+    finished = HIO_ints(mem, ar, SU_MAX_UNITS + 4),
+    has_memo = has_memo,
+    memo_utoks = memo_utoks,
+    mu = mu,
+    used_hashes = used_hashes,
+    stats_io = stats_io,
+    memo_hits = memo_hits
+  }];
+  if ar[0].need_grow { return false; }
+  if !HSL_visit_unit(mem, ar, ds, out_src, lw[..], entry_path, 0, out_src[0], AG_Loc.{line = 1, column = 1, offset = 0}, -1, false, -1) {
+    out_src[0].units = mem.hsl_units[0..<lw[0].unit_cnt];
+    out_src[0].unit_count = lw[0].unit_cnt;
+    return false;
+  }
+  ucnt := lw[0].unit_cnt;
+  ecnt := lw[0].load_edge_n;
+  acnt := lw[0].alias_top;
+  ltgts := HIO_s32s(mem, ar, ecnt);
+  lchks := HIO_bools(mem, ar, ecnt);
+  if ar[0].need_grow || !HIO_require(ar, CDRV_F_HSL_ALIASES, mem.hsl_aliases.count, acnt) { return false; }
+  lcur := 0;
+  acur := 0;
+  for u: 0..<ucnt {
+    mem.hsl_units[u].load_off = lcur;
+    for e: 0..<ecnt {
+      if lw[0].load_from[e] == u {
+        ltgts[lcur] = cast,trunc(s32)lw[0].load_to[e];
+        lchks[lcur] = lw[0].load_chk[e];
+        lcur += 1;
+      }
+    }
+    mem.hsl_units[u].load_cnt = lcur - mem.hsl_units[u].load_off;
+    mem.hsl_units[u].alias_off = acur;
+    for a: 0..<acnt {
+      ae := mem.dsc_aliases[a];
+      if ae.from_unit == u {
+        mem.hsl_aliases[acur] = HSL_Alias.{name = ae.name, target = ae.target_unit, offset = ae.offset};
+        acur += 1;
+      }
+    }
+    mem.hsl_units[u].alias_cnt = acur - mem.hsl_units[u].alias_off;
+  }
+  pkg_str_start := ar[0].str_pos;
+  if out_src[0].pkg_count > 0 && ucnt > 0 {
+    reached := HIO_bools(mem, ar, ucnt);
+    upkgs := HIO_strs(mem, ar, ucnt * out_src[0].pkg_count);
+    if ar[0].need_grow { return false; }
+    pcur := 0;
+    edges := mem.su_edges[0..<lw[0].edge_cnt];
+    for u: 0..<ucnt {
+      mem.hsl_units[u].pkg_off = pcur;
+      for pi: 0..<out_src[0].pkg_count {
+        for k: 0..<ucnt { reached[k] = false; }
+        if SU_pkg_propagate(ucnt, edges, pi, reached) && reached[u] {
+          upkgs[pcur] = out_src[0].pkgs[pi].name;
+          pcur += 1;
+        }
+      }
+      mem.hsl_units[u].pkg_cnt = pcur - mem.hsl_units[u].pkg_off;
+    }
+    out_src[0].unit_pkgs = upkgs[0..<pcur];
+  } else {
+    _ = pkg_str_start;
+  }
+  wbuf := HIO_ints(mem, ar, ucnt + 4);
+  chk_out := HIO_bools(mem, ar, ucnt);
+  masked_s := HIO_strs(mem, ar, ucnt);
+  ubeg := HIO_ints(mem, ar, ucnt);
+  uend := HIO_ints(mem, ar, ucnt);
+  ufln := HIO_ints(mem, ar, ucnt);
+  comp_b := HIO_bytes(mem, ar, lw[0].total_bytes + ucnt + 8);
+  if ar[0].need_grow { return false; }
+  _ = DSC_product_units(ucnt, lw[0].load_from[0..<ecnt], lw[0].load_to[0..<ecnt], lw[0].load_chk[0..<ecnt], wbuf, chk_out);
+  for u: 0..<ucnt {
+    mem.hsl_units[u].check_unit = chk_out[u];
+    masked_s[u] = mem.hsl_units[u].masked;
+  }
+  cr := DSC_compose_texts(masked_s, lw[0].composition, comp_b, ubeg, uend, ufln);
+  if !cr.ok { return false; }
+  comp_txt := cast(string)comp_b[0..<cr.written];
+  for u: 0..<ucnt {
+    mem.hsl_units[u].begin_off = ubeg[u];
+    mem.hsl_units[u].end_off = uend[u];
+    mem.hsl_units[u].first_line = ufln[u];
+  }
+  out_src[0].text = comp_txt;
+  out_src[0].units = mem.hsl_units[0..<ucnt];
+  out_src[0].unit_count = ucnt;
+  out_src[0].load_targets = ltgts;
+  out_src[0].load_checks = lchks;
+  out_src[0].aliases = mem.hsl_aliases[0..<acur];
+  out_src[0].exports = mem.hsl_exports[0..<lw[0].exp_top];
+  out_src[0].blanks = mem.dab_blanks[0..<lw[0].blank_top];
+
+  ps_cnt := 0;
+  if LX_capacities(comp_txt.count).decoded > 0 {
+    if !HIO_require(ar, CDRV_F_PS_TOKENS, mem.ps_tokens.count, lw[0].utok_top + 4) { return false; }
+    for u: 0..<ucnt {
+      hu := mem.hsl_units[u];
+      utoks := mem.unit_tokens[hu.tok_off ..< hu.tok_off + hu.tok_cnt];
+      bl := mem.dab_blanks[hu.blank_off ..< hu.blank_off + hu.blank_cnt];
+      for v: utoks {
+        if v.kind == 0 { continue; }
+        blanked := false;
+        for sp: bl { if v.offset >= sp.from && v.offset < sp.to { blanked = true; break; } }
+        if blanked { continue; }
+        mem.ps_tokens[ps_cnt] = HSL_utok_to_pstok(comp_txt, hu.begin_off, hu.first_line, hu.decoded, v);
+        ps_cnt += 1;
+      }
+    }
+    eof_d := DAB_composed_eof_token(comp_txt, cr.final_line);
+    mem.ps_tokens[ps_cnt] = PS_Token.{kind = 0, text = eof_d.text, loc = PS_Loc.{line = eof_d.loc.line, column = eof_d.loc.column, offset = eof_d.loc.offset}};
+    ps_cnt += 1;
+  }
+  out_src[0].ps_tok_off = 0;
+  out_src[0].ps_tok_cnt = ps_cnt;
+
+  if !HIO_require(ar, CDRV_F_DSC_OWNERS, mem.dsc_owners.count, ucnt) ||
+     !HIO_require(ar, CDRV_F_AG_DIAGS, mem.ag_diags.count, 64) {
+    return false;
+  }
+  owners_idx := HIO_ints(mem, ar, ucnt);
+  diag_b := HIO_bytes(mem, ar, 16384);
+  if ar[0].need_grow { return false; }
+  for u: 0..<ucnt {
+    hu := mem.hsl_units[u];
+    fexp := ifx hu.export_cnt > 0 then mem.hsl_exports[hu.export_off].loc else AG_Loc.{};
+    mem.dsc_owners[u] = DSC_OwnerUnit.{
+      path = hu.path,
+      claimed_module = hu.module_name,
+      claims = hu.claims,
+      begin = hu.begin_off,
+      first_line = hu.first_line,
+      has_exports = hu.export_cnt > 0,
+      first_export_loc = fexp
+    };
+  }
+  ow := DSC_resolve_owners_and_aliases(comp_txt, mem.dsc_owners[0..<ucnt], lw[0].finished[0..<lw[0].fin_cnt], mem.dsc_ledges[0..<lw[0].ledge_cnt], mem.dsc_aliases[0..<acnt], owners_idx, mem.ag_diags[0..<64], diag_b);
+  if ow.overflow {
+    HIO_ask_grow(ar, CDRV_F_BYTES, ar[0].byte_pos + 65536);
+    HIO_ask_grow(ar, CDRV_F_AG_DIAGS, 256);
+    return false;
+  }
+  for i: 0..<ow.diag_count {
+    d := mem.ag_diags[i];
+    HSL_error_at(mem, ar, ds, out_src[0], d.loc, d.code, d.message, d.fix);
+  }
+  if !ow.ok { return false; }
+  for u: 0..<ucnt {
+    if owners_idx[u] >= 0 {
+      mem.hsl_units[u].module_name = mem.hsl_units[owners_idx[u]].module_name;
+    }
+  }
+  return true;
+}
+
+HSL_sync_serve_units :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, rq: [] HSV_ReqState, has_memo: bool, toml_p: string, ucnt: int, memo_hits: [] const bool, stats: [] const int) #effects(foreign, io, reads, writes, traps) {
+  if rq.count == 0 { return; }
+  if stats.count >= 4 {
+    rq[0].hits = cast(u64)stats[1];
+    rq[0].misses = cast(u64)stats[2];
+    rq[0].used_cnt = stats[3];
+  }
+  if !has_memo { return; }
+  if toml_p.count > 0 {
+    trf := HIO_read_file(mem, ar, toml_p);
+    if trf.ok { HSV_watch_file(mem, ar, rq, toml_p, trf.val, false); }
+  }
+  for u: 0..<ucnt {
+    hu := mem.hsl_units[u];
+    if hu.canonical.count > 0 {
+      HSV_watch_file(mem, ar, rq, hu.canonical, hu.text, true);
+    }
+    hit := u < memo_hits.count && memo_hits[u];
+    if !ar[0].need_grow && rq[0].in_request && hu.lex_ok && !hit {
+      enc := HSV_encode_unit_lex(mem, ar, hu);
+      if !ar[0].need_grow && enc.count > 0 { HSV_queue_report(mem, ar, rq, 3, enc); }
+    }
+  }
+}
+
+HSL_load_sources :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, entry_path: string, cli_pkgs: [] const DCA_PkgEntry, out_src: [] HSL_Source) -> bool #effects(all) {
+  emu: HSL_MemoUnits;
+  euh: [1] u64;
+  est: [1] int;
+  emh: [1] bool;
+  ok := HSL_load_sources_memo(mem, ar, ds, entry_path, cli_pkgs, false, mem.unit_tokens[0..<0], emu, euh[0..<0], est[0..<0], emh[0..<0], out_src);
+  out_src[0].original_text = "";
+  return ok;
+}
+
+HSL_expand_proto_imports :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: [] HSL_Source, is_metal: bool, capture_desc: bool) -> bool #effects(all) {
+  ptoks := mem.ps_tokens[src[0].ps_tok_off ..< src[0].ps_tok_off + src[0].ps_tok_cnt];
+  has_proto := false;
+  for t: ptoks {
+    if t.kind == 6 && t.text == "import_proto" { has_proto = true; break; }
+  }
+  if !has_proto { return true; }
+  caps := PS_caps(ptoks.count, src[0].text.count);
+  if !HIO_require(ar, CDRV_F_PS_IMPORTS, mem.ps_imports.count, caps.imports) { return false; }
+  imps := mem.ps_imports[0..<caps.imports];
+  scan := PS_imports(ptoks, imps, is_metal);
+  if scan.code.count > 0 {
+    HSL_error_at(mem, ar, ds, src[0], AG_Loc.{line = scan.loc.line, column = scan.loc.column, offset = scan.loc.offset}, scan.code, scan.message, "");
+    return false;
+  }
+  if scan.count == 0 { return true; }
+  icnt := scan.count;
+  if !HIO_require(ar, CDRV_F_HSL_GENS, mem.hsl_gens.count, icnt) { return false; }
+  rstarts := HIO_ints(mem, ar, icnt);
+  rends := HIO_ints(mem, ar, icnt);
+  chunks := HIO_strs(mem, ar, icnt);
+  dpaths := HIO_strs(mem, ar, icnt);
+  dshas := HIO_strs(mem, ar, icnt);
+  provs := HIO_strs(mem, ar, icnt);
+  gstarts := HIO_ints(mem, ar, icnt);
+  gends := HIO_ints(mem, ar, icnt);
+  if ar[0].need_grow { return false; }
+  gen_total := 0;
+  for i: 0..<icnt {
+    imp := imps[i];
+    rloc := AG_Loc.{line = imp.loc.line, column = imp.loc.column, offset = imp.loc.offset};
+    u_idx := 0;
+    for u: 0..<src[0].unit_count {
+      if rloc.offset >= src[0].units[u].begin_off { u_idx = u; }
+    }
+    base_disp := ifx src[0].unit_count > 0 then src[0].units[u_idx].path else src[0].path;
+    pidx: [1] int;
+    perr: [1] string;
+    res_p := HSL_resolve_load_path(mem, ar, src[0].pkgs, base_disp, imp.path, pidx[..], perr[..]);
+    if ar[0].need_grow { return false; }
+    if perr[0].count > 0 {
+      HSL_error_at(mem, ar, ds, src[0], rloc, "E0502", perr[0], "");
+      return false;
+    }
+    pr := HSC_proto_import_file(mem, ar, res_p, imp.prefix, capture_desc);
+    if ar[0].need_grow { return false; }
+    if pr.error.count > 0 {
+      HSL_error_at(mem, ar, ds, src[0], rloc, "E0502", pr.error, "");
+      return false;
+    }
+    gen_total += pr.source.count + 1;
+    if gen_total > 16777216 {
+      HSL_error_at(mem, ar, ds, src[0], rloc, "E0502", "generated import exceeds source budget", "");
+      return false;
+    }
+    abs_dp := ifx DMF_path_is_abs(res_p) then res_p else HSL_lex_norm_path(mem, ar, HIO_cat3(mem, ar, HIO_getcwd(mem, ar), "/", res_p));
+    if ar[0].need_grow { return false; }
+    rstarts[i] = rloc.offset;
+    rends[i] = imp.end;
+    chunks[i] = pr.source;
+    dpaths[i] = abs_dp;
+    dshas[i] = pr.descriptor_sha256;
+    provs[i] = pr.provenance;
+    mem.hsl_gens[i] = HSL_GenRegion.{dir_loc = rloc, prefix = imp.prefix};
+  }
+  out_b := HIO_bytes(mem, ar, src[0].text.count + gen_total + 16);
+  if ar[0].need_grow { return false; }
+  ap := DSC_append_proto_text(src[0].text, rstarts, rends, chunks, out_b, gstarts, gends);
+  if !ap.ok { return false; }
+  src[0].original_text = src[0].text;
+  src[0].text = cast(string)out_b[0..<ap.written];
+  for i: 0..<icnt {
+    mem.hsl_gens[i].start_off = gstarts[i];
+    mem.hsl_gens[i].end_off = gends[i];
+  }
+  src[0].gens = mem.hsl_gens[0..<icnt];
+  src[0].gen_count = icnt;
+  src[0].desc_paths = dpaths;
+  src[0].desc_shas = dshas;
+  src[0].desc_count = icnt;
+  src[0].provenance = provs;
+  src[0].prov_count = icnt;
+
+  ut_base := 0;
+  for u: 0..<src[0].unit_count {
+    e := src[0].units[u].tok_off + src[0].units[u].tok_cnt;
+    if e > ut_base { ut_base = e; }
+  }
+  lx := HSL_lex_text(mem, ar, ds, src[0], ut_base, 0);
+  if ar[0].need_grow || !lx.ok { return false; }
+  if !HIO_require(ar, CDRV_F_PS_TOKENS, mem.ps_tokens.count, lx.tok_cnt + 2) { return false; }
+  for i: 0..<lx.tok_cnt {
+    mem.ps_tokens[i] = HSL_utok_to_pstok(src[0].text, 0, 1, lx.decoded, mem.unit_tokens[lx.tok_off + i]);
+  }
+  src[0].ps_tok_off = 0;
+  src[0].ps_tok_cnt = lx.tok_cnt;
+  return true;
+}
+
+HSL_package_foreign_admit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, nodes: [] const AG_Node, procs: [] const int, generics: [] const int) -> bool #effects(foreign, io, reads, writes, traps) {
+  if src.pkg_count == 0 { return true; }
+  pols: [260] SU_PkgPolicy;
+  pcnt := ifx src.pkg_count <= 260 then src.pkg_count else 260;
+  for i: 0..<pcnt {
+    pe := src.pkgs[i];
+    pols[i] = SU_PkgPolicy.{name = pe.name, allow_foreign = pe.allow_foreign, has_foreign_symbols = pe.has_foreign_symbols, sym_offset = pe.sym_offset, sym_count = pe.sym_count};
+  }
+  ok := true;
+  for pass_k: 0..<2 {
+    list := ifx pass_k == 0 then procs else generics;
+    for pid: list {
+      pn := nodes[pid];
+      if pn.origin != 0 || !AG_has_flag(pn.flags, AG_F_FLAG2) { continue; }
+      u := -1;
+      for ui: 0..<src.unit_count {
+        if pn.loc.offset >= src.units[ui].begin_off && pn.loc.offset <= src.units[ui].end_off { u = ui; }
+      }
+      if u < 0 || src.units[u].pkg_cnt == 0 { continue; }
+      up := src.unit_pkgs[src.units[u].pkg_off ..< src.units[u].pkg_off + src.units[u].pkg_cnt];
+      for pkg_nm: up {
+        verdict := SU_pkg_admit_foreign(pols[0..<pcnt], src.pkg_syms, pkg_nm, pn.name);
+        if verdict == 0 { continue; }
+        ok = false;
+        mb := HIO_bytes(mem, ar, pkg_nm.count + pn.name.count + 256);
+        fb := HIO_bytes(mem, ar, pkg_nm.count + pn.name.count + 256);
+        if ar[0].need_grow { return false; }
+        dg := DMF_format_e0617(verdict, pkg_nm, pn.name, mb, fb);
+        HSL_error_at(mem, ar, ds, src, pn.loc, "E0617", cast(string)mb[0..<dg.msg_len], cast(string)fb[0..<dg.fix_len]);
+        break;
+      }
+    }
+  }
+  return ok;
+}

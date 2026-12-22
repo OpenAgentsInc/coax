@@ -1,0 +1,1757 @@
+// Pure-Coax resident compiler daemon (`coax serve`) & changed-bodies skeleton driver (R25, #34).
+// Replaces coax/src/serve.cpp + coax/src/skeleton.cpp + resident/skeleton glue in coax/src/main.cpp.
+
+HSV_ReqState :: struct {
+  in_request:        bool;
+  answered:          bool;
+  has_captured_hdr:  bool;
+  captured_hdr:      string;
+  executable:        string;
+  ckey:              string;
+  hdr_path:          string;
+  orig_out:          s32 = -1;
+  orig_err:          s32 = -1;
+  cap_out:           s32 = -1;
+  cap_err:           s32 = -1;
+  report_fd:         s32 = -1;
+  client_fd:         s32 = -1;
+  hits:              u64;
+  misses:            u64;
+  used_hashes:       [] u64;
+  used_cnt:          int;
+  fresh_frames:      [] string;
+  fresh_kinds:       [] int;
+  fresh_cnt:         int;
+  watched_paths:     [] string;
+  watched_sizes:     [] u64;
+  watched_hashes:    [] u64;
+  watched_cnt:       int;
+  watched_units:     u64;
+}
+
+HSV_MemoBank :: struct {
+  ready:         bool;
+  unit_cnt:      int;
+  unit_bytes:    u64;
+  utok_top:      int;
+  u_hashes:      [] u64;
+  u_used:        [] u64;
+  u_sizes:       [] u64;
+  u_texts:       [] string;
+  u_decs:        [] string;
+  u_tshas:       [] string;
+  u_tsums:       [] string;
+  u_tok_offs:    [] int;
+  u_tok_cnts:    [] int;
+  u_syntax:      [] bool;
+  pass_cnt:      int;
+  p_entries:     [] string;
+  p_opts:        [] string;
+  p_records:     [] string;
+  p_used:        [] u64;
+  comp_cnt:      int;
+  comp_bytes:    u64;
+  c_keys:        [] string;
+  c_records:     [] string;
+  c_used:        [] u64;
+  c_sizes:       [] u64;
+}
+
+HSV_SkeletonNow :: struct {
+  made:          bool;
+  entry_tree:    string;
+  options:       string;
+  units:         string;
+  bytes:         string;
+  tok_cnt:       int;
+  range_cnt:     int;
+}
+
+HSV_Outcome :: struct {
+  handled: bool;
+  status:  int;
+}
+
+HSV_init_req :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, rq: [] HSV_ReqState) #effects(reads, writes, traps) {
+  uh := HIO_u64s(mem, ar, 4096);
+  ff := HIO_strs(mem, ar, 4096);
+  fk := HIO_ints(mem, ar, 4096);
+  wp := HIO_strs(mem, ar, 4096);
+  ws := HIO_u64s(mem, ar, 4096);
+  wh := HIO_u64s(mem, ar, 4096);
+  rq[0].used_hashes = uh;
+  rq[0].fresh_frames = ff;
+  rq[0].fresh_kinds = fk;
+  rq[0].watched_paths = wp;
+  rq[0].watched_sizes = ws;
+  rq[0].watched_hashes = wh;
+}
+
+HSV_init_bank :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, bk: [] HSV_MemoBank) -> bool #effects(reads, writes, traps) {
+  if bk[0].ready { return true; }
+  ucap := 2048;
+  pcap := 256;
+  ccap := 512;
+  if !HIO_require(ar0, CDRV_F_UNIT_TOKENS, mem0.unit_tokens.count, 524288) { return false; }
+  bk[0] = HSV_MemoBank.{
+    ready = true,
+    u_hashes = HIO_u64s(mem0, ar0, ucap),
+    u_used = HIO_u64s(mem0, ar0, ucap),
+    u_sizes = HIO_u64s(mem0, ar0, ucap),
+    u_texts = HIO_strs(mem0, ar0, ucap),
+    u_decs = HIO_strs(mem0, ar0, ucap),
+    u_tshas = HIO_strs(mem0, ar0, ucap),
+    u_tsums = HIO_strs(mem0, ar0, ucap),
+    u_tok_offs = HIO_ints(mem0, ar0, ucap),
+    u_tok_cnts = HIO_ints(mem0, ar0, ucap),
+    u_syntax = HIO_bools(mem0, ar0, ucap),
+    p_entries = HIO_strs(mem0, ar0, pcap),
+    p_opts = HIO_strs(mem0, ar0, pcap),
+    p_records = HIO_strs(mem0, ar0, pcap),
+    p_used = HIO_u64s(mem0, ar0, pcap),
+    c_keys = HIO_strs(mem0, ar0, ccap),
+    c_records = HIO_strs(mem0, ar0, ccap),
+    c_used = HIO_u64s(mem0, ar0, ccap),
+    c_sizes = HIO_u64s(mem0, ar0, ccap)
+  };
+  return !ar0[0].need_grow;
+}
+
+HSV_write_str_fd :: (fd: s32, s: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  if fd < 0 { return false; }
+  if s.count == 0 { return true; }
+  chunk: [4096] u8;
+  off := 0;
+  while off < s.count {
+    n := ifx s.count - off < 4096 then s.count - off else 4096;
+    for i: 0..<n { chunk[i] = s[off + i]; }
+    if cxhost_write_fd(fd, chunk[0..<n]) != n { return false; }
+    off += n;
+  }
+  return true;
+}
+
+HSV_send_frame :: (fd: s32, kind: u32, payload: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  if fd < 0 { return false; }
+  head: [16] u8;
+  hr := DRV_encode_head(kind, cast(u64)payload.count, head[..]);
+  if !hr.ok || cxhost_write_fd(fd, head[..]) != 16 { return false; }
+  return HSV_write_str_fd(fd, payload);
+}
+
+HSV_queue_report :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, rq: [] HSV_ReqState, kind: int, payload: string) #effects(reads, writes, traps) {
+  if !rq[0].in_request || rq[0].fresh_cnt >= rq[0].fresh_frames.count { return; }
+  idx := rq[0].fresh_cnt;
+  rq[0].fresh_kinds[idx] = kind;
+  rq[0].fresh_frames[idx] = HIO_dup_str(mem, ar, payload);
+  rq[0].fresh_cnt += 1;
+}
+
+HSV_watch_file :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, rq: [] HSV_ReqState, canonical: string, content: string, is_unit: bool) #effects(reads, writes, traps) {
+  if !rq[0].in_request || canonical.count == 0 { return; }
+  for i: 0..<rq[0].watched_cnt {
+    if rq[0].watched_paths[i] == canonical { return; }
+  }
+  if rq[0].watched_cnt < rq[0].watched_paths.count {
+    idx := rq[0].watched_cnt;
+    rq[0].watched_paths[idx] = HIO_dup_str(mem, ar, canonical);
+    rq[0].watched_sizes[idx] = cast(u64)content.count;
+    rq[0].watched_hashes[idx] = DRV_hash(content);
+    rq[0].watched_cnt += 1;
+  }
+  if is_unit { rq[0].watched_units += 1; }
+}
+
+HSV_stat_id :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, path: string, with_ctime: bool, sz_out: [] u64) -> string #effects(foreign, io, reads, writes, traps) {
+  pb := HIO_str_to_bytes(mem, ar, path);
+  m: [7] s64;
+  if ar[0].need_grow || cxhost_file_meta(pb, 1, m[..]) != 0 || m[0] != 1 { return ""; }
+  sz := cast(u64)m[1];
+  if sz_out.count > 0 { sz_out[0] = sz; }
+  ob := HIO_bytes(mem, ar, 160);
+  if ar[0].need_grow { return ""; }
+  r := DRV_format_stat_id(cast(u64)m[2], cast(u64)m[3], sz, m[4], m[5], with_ctime, ob);
+  return ifx r.ok then cast(string)ob[0..<r.written] else "";
+}
+
+HSV_serve_dir_of_image :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, image: string) -> string #effects(foreign, reads, writes, traps) {
+  sdir := HIO_getenv_or(mem, ar, "COAX_SERVE_DIR", "");
+  home := HIO_getenv_or(mem, ar, "HOME", "");
+  ob := HIO_bytes(mem, ar, 512);
+  if ar[0].need_grow { return ""; }
+  r := DRV_serve_dir(sdir, home, DRV_hash(image), cast(u64)image.count, cast(int)cxhost_unix_path_cap(), ob);
+  return ifx r.ok then cast(string)ob[0..<r.written] else "";
+}
+
+HSV_serve_dir_for_exe :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, exe: string) -> string #effects(foreign, io, reads, writes, traps) {
+  sdir := HIO_getenv_or(mem, ar, "COAX_SERVE_DIR", "");
+  home := HIO_getenv_or(mem, ar, "HOME", "");
+  bbuf := HIO_bytes(mem, ar, 512);
+  cpath := HIO_bytes(mem, ar, 512);
+  ob := HIO_bytes(mem, ar, 512);
+  if ar[0].need_grow { return ""; }
+  br := DRV_base_dir(sdir, home, bbuf);
+  if !br.ok { return ""; }
+  sz: [1] u64;
+  id := HSV_stat_id(mem, ar, exe, true, sz[..]);
+  if id.count == 0 || sz[0] == 0 { return ""; }
+  base := cast(string)bbuf[0..<br.written];
+  pr := DRV_id_cache_path(base, exe, cpath);
+  if !pr.ok { return ""; }
+  cf := cast(string)cpath[0..<pr.written];
+  rf := HIO_read_file(mem, ar, cf);
+  if rf.ok && rf.val.count > 0 && rf.val.count <= 256 {
+    lk := DRV_lookup_id_cache(rf.val, id, base, cast(int)cxhost_unix_path_cap(), ob);
+    if lk.ok { return cast(string)ob[0..<lk.written]; }
+  }
+  img_rf := HIO_read_file(mem, ar, exe);
+  if !img_rf.ok || img_rf.val.count == 0 { return ""; }
+  h := DRV_hash(img_rf.val);
+  lbuf: [64] u8;
+  rec: [384] u8;
+  lr := DRV_format_leaf(h, cast(u64)img_rf.val.count, lbuf[..]);
+  base_b := HIO_str_to_bytes(mem, ar, base);
+  if !ar[0].need_grow && lr.ok && cxhost_dir_usable_bytes(base_b) != 0 {
+    er := DRV_encode_id_cache(id, cast(string)lbuf[0..<lr.written], rec[..]);
+    if er.ok {
+      tmp := HIO_cat3(mem, ar, cf, ".", HIO_u64_str(mem, ar, cast(u64)cxhost_getpid_self()));
+      _ = HIO_write_atomic(mem, ar, cf, tmp, cast(string)rec[0..<er.written]);
+    }
+  }
+  sr := DRV_serve_dir(sdir, home, h, cast(u64)img_rf.val.count, cast(int)cxhost_unix_path_cap(), ob);
+  return ifx sr.ok then cast(string)ob[0..<sr.written] else "";
+}
+
+
+HSV_put_u64_le :: (b: [] u8, off: int, v: u64) #effects(writes, traps) {
+  for i: 0..<8 { b[off + i] = cast,trunc(u8)((v >> cast(u64)(i * 8)) & 255); }
+}
+
+HSV_get_u64_le :: (s: string, off: int) -> u64 #effects(reads, traps) {
+  v: u64 = 0;
+  for i: 0..<8 { v |= cast(u64)s[off + i] << cast(u64)(i * 8); }
+  return v;
+}
+
+HSV_pack_unit_tokens :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, utoks: [] const DAB_UnitToken) -> string #effects(reads, writes, traps) {
+  nb2 := utoks.count * 72;
+  ob2 := HIO_bytes(mem, ar, ifx nb2 > 0 then nb2 else 1);
+  if ar[0].need_grow { return ""; }
+  for i: 0..<utoks.count {
+    t := utoks[i];
+    p := i * 72;
+    ob2[p] = t.kind;
+    ob2[p + 1] = t.float_bits;
+    for z: 2..<8 { ob2[p + z] = 0; }
+    HSV_put_u64_le(ob2, p + 8, cast,trunc(u64)t.line);
+    HSV_put_u64_le(ob2, p + 16, cast,trunc(u64)t.col);
+    HSV_put_u64_le(ob2, p + 24, cast,trunc(u64)t.offset);
+    HSV_put_u64_le(ob2, p + 32, cast,trunc(u64)t.text_off);
+    HSV_put_u64_le(ob2, p + 40, cast,trunc(u64)t.count);
+    HSV_put_u64_le(ob2, p + 48, (cast(u64)cast,trunc(u32)t.decoded) | (cast(u64)cast,trunc(u32)t.decoded_count << 32));
+    HSV_put_u64_le(ob2, p + 56, t.int_value);
+    HSV_put_u64_le(ob2, p + 64, t.float_bits_u64);
+  }
+  return cast(string)ob2[0..<nb2];
+}
+
+HSV_unpack_unit_tokens :: (raw: string, count: int, dst: [] DAB_UnitToken) -> bool #effects(reads, writes, traps) {
+  if raw.count != count * 72 || dst.count < count { return false; }
+  for i: 0..<count {
+    p := i * 72;
+    dec_w := HSV_get_u64_le(raw, p + 48);
+    dec_lo := cast(int)cast,trunc(s32)cast,trunc(u32)(dec_w & 0xFFFFFFFF);
+    dec_hi := cast(int)cast,trunc(s32)cast,trunc(u32)(dec_w >> 32);
+    dst[i] = DAB_UnitToken.{
+      kind = raw[p],
+      float_bits = raw[p + 1],
+      line = cast(int)cast,trunc(s64)HSV_get_u64_le(raw, p + 8),
+      col = cast(int)cast,trunc(s64)HSV_get_u64_le(raw, p + 16),
+      offset = cast(int)cast,trunc(s64)HSV_get_u64_le(raw, p + 24),
+      text_off = cast(int)cast,trunc(s64)HSV_get_u64_le(raw, p + 32),
+      count = cast(int)cast,trunc(s64)HSV_get_u64_le(raw, p + 40),
+      decoded = dec_lo,
+      decoded_count = dec_hi,
+      int_value = HSV_get_u64_le(raw, p + 56),
+      float_bits_u64 = HSV_get_u64_le(raw, p + 64)
+    };
+  }
+  return true;
+}
+
+HSV_encode_unit_lex :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, u: HSL_Unit) -> string #effects(reads, writes, traps) {
+  utoks := mem.unit_tokens[u.tok_off ..< u.tok_off + u.tok_cnt];
+  tb := HSV_pack_unit_tokens(mem, ar, utoks);
+  if ar[0].need_grow { return ""; }
+  cap := cast(int)DRV_unit_bytes(cast(u64)u.text.count, cast(u64)u.tok_cnt, 72, cast(u64)u.decoded.count) + 128;
+  for _att: 0..<8 {
+    ob := HIO_bytes(mem, ar, cap);
+    if ar[0].need_grow { return ""; }
+    r := DRV_encode_unit_record(u.lex_ok, u.text, cast(u64)u.tok_cnt, tb, u.decoded, u.text_sha, u.token_sum, ob);
+    if !r.overflow { return ifx r.ok then cast(string)ob[0..<r.written] else ""; }
+    cap *= 2;
+  }
+  return "";
+}
+
+HSV_request_finish :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, rq: [] HSV_ReqState, status: int) #effects(foreign, io, reads, writes, traps) {
+  if !rq[0].in_request { return; }
+  if rq[0].report_fd >= 0 { _ = HSV_send_frame(rq[0].report_fd, 2, ""); }
+  if rq[0].client_fd >= 0 {
+    rep: [5] u8;
+    _ = DRV_encode_done_exit(status, rep[..]);
+    _ = cxhost_write_fd(rq[0].client_fd, rep[..]);
+    _ = cxhost_close_fd(rq[0].client_fd);
+    rq[0].client_fd = -1;
+  }
+  if rq[0].report_fd >= 0 {
+    _ = cxhost_set_sock_timeout(rq[0].report_fd, 1, 10);
+    for i: 0..<rq[0].fresh_cnt {
+      if !HSV_send_frame(rq[0].report_fd, cast(u32)rq[0].fresh_kinds[i], rq[0].fresh_frames[i]) { break; }
+    }
+    if rq[0].answered { _ = HSV_send_frame(rq[0].report_fd, 8, ""); }
+    ubuf := HIO_bytes(mem, ar, 16 + rq[0].used_cnt * 8);
+    if !ar[0].need_grow {
+      ur := DRV_encode_used(rq[0].hits, rq[0].misses, rq[0].used_hashes[0..<rq[0].used_cnt], ubuf);
+      if ur.ok { _ = HSV_send_frame(rq[0].report_fd, 5, cast(string)ubuf[0..<ur.written]); }
+    }
+    _ = HSV_send_frame(rq[0].report_fd, 6, "");
+    _ = cxhost_close_fd(rq[0].report_fd);
+    rq[0].report_fd = -1;
+  }
+}
+
+HSV_skeleton_off :: (mem: CDRV_HostMem, ar: [] HIO_Alloc) -> bool #effects(foreign, reads, writes, traps) {
+  ev := HIO_getenv(mem, ar, "COAX_SKELETON");
+  return ev.ok && DRS_is_off(ev.val);
+}
+
+HSV_fill_drs_tokens :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source) -> bool #effects(reads, writes, traps) {
+  n := src.ps_tok_cnt;
+  if !HIO_require(ar, CDRV_F_DRS_TOKS, mem.drs_toks.count, n) { return false; }
+  ptoks := mem.ps_tokens[src.ps_tok_off ..< src.ps_tok_off + n];
+  for i: 0..<n {
+    pt := ptoks[i];
+    k := cast(u8)pt.kind;
+    raw_t := ifx pt.raw_count > 0 && pt.loc.offset >= 0 && pt.loc.offset + pt.raw_count <= src.text.count
+             then src.text[pt.loc.offset ..< pt.loc.offset + pt.raw_count]
+             else pt.text;
+    sval := ifx k == 5 then pt.text else "";
+    mem.drs_toks[i] = DRS_Tok.{
+      kind = k,
+      offset = pt.loc.offset,
+      text = raw_t,
+      int_val = pt.value,
+      float_bits_val = f64_bits(pt.floating),
+      float_bits_width = cast,trunc(u8)pt.width,
+      str_val = sval
+    };
+  }
+  return true;
+}
+
+HSV_fill_drs_decls_ps :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, root: int, used: int) -> int #effects(reads, writes, traps) {
+  dcap := used + 4;
+  if !HIO_require(ar, CDRV_F_DRS_DECLS, mem.drs_decls.count, dcap) { return -1; }
+  cnt := 0;
+  cur := mem.ps_nodes[root].head;
+  while cur > 0 && cur <= used {
+    pv := mem.ps_nodes[cur];
+    pk := cast(u32)pv.kind;
+    if pk == 66 || pk == 67 || pk == 77 || pk == 65 {
+      mem.drs_decls[cnt] = DRS_Decl.{kind = 0, offset = pv.loc.offset};
+      cnt += 1;
+    } else if pk == 73 {
+      cp := pv.a;
+      hb := cp > 0 && cp <= used && mem.ps_nodes[cp].b > 0 && mem.ps_nodes[cp].b <= used && cast(u32)mem.ps_nodes[mem.ps_nodes[cp].b].kind == 40;
+      mem.drs_decls[cnt] = DRS_Decl.{
+        kind = 1, offset = pv.loc.offset, has_proc = cp > 0,
+        proc_offset = ifx cp > 0 then mem.ps_nodes[cp].loc.offset else 0,
+        proc_name = ifx cp > 0 then mem.ps_nodes[cp].name else "",
+        proc_generic = false, proc_foreign = false, has_block_body = hb,
+        body_offset = ifx hb then mem.ps_nodes[mem.ps_nodes[cp].b].loc.offset else 0
+      };
+      cnt += 1;
+    } else if pk == 64 {
+      hb := pv.b > 0 && pv.b <= used && cast(u32)mem.ps_nodes[pv.b].kind == 40;
+      mem.drs_decls[cnt] = DRS_Decl.{
+        kind = 2, offset = pv.loc.offset, has_proc = true, proc_offset = pv.loc.offset,
+        proc_name = pv.name, proc_generic = false, proc_foreign = pv.flag2, has_block_body = hb,
+        body_offset = ifx hb then mem.ps_nodes[pv.b].loc.offset else 0
+      };
+      cnt += 1;
+    }
+    cur = pv.next;
+  }
+  return cnt;
+}
+
+
+HSV_fill_drs_decls_ag :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, f: [] HFE_File) -> int #effects(reads, writes, traps) {
+  dcap := f[0].structs.count + f[0].generic_structs.count + f[0].enums.count + f[0].unions.count + f[0].constants.count + f[0].checks.count + f[0].procs.count + f[0].generics.count + 8;
+  if !HIO_require(ar, CDRV_F_DRS_DECLS, mem.drs_decls.count, dcap) { return -1; }
+  cnt := 0;
+  nodes := mem.ag_nodes[0..<f[0].ag_node_cnt];
+  for id: f[0].structs {
+    if nodes[id].origin == 0 { mem.drs_decls[cnt] = DRS_Decl.{kind = 0, offset = nodes[id].loc.offset}; cnt += 1; }
+  }
+  for id: f[0].generic_structs { mem.drs_decls[cnt] = DRS_Decl.{kind = 0, offset = nodes[id].loc.offset}; cnt += 1; }
+  for id: f[0].enums { mem.drs_decls[cnt] = DRS_Decl.{kind = 0, offset = nodes[id].loc.offset}; cnt += 1; }
+  for id: f[0].unions { mem.drs_decls[cnt] = DRS_Decl.{kind = 0, offset = nodes[id].loc.offset}; cnt += 1; }
+  for id: f[0].constants { mem.drs_decls[cnt] = DRS_Decl.{kind = 0, offset = nodes[id].loc.offset}; cnt += 1; }
+  for cid: f[0].checks {
+    cp := nodes[cid].a;
+    hb := cp > 0 && nodes[cp].b > 0 && nodes[nodes[cp].b].kind == 40;
+    mem.drs_decls[cnt] = DRS_Decl.{
+      kind = 1, offset = nodes[cid].loc.offset, has_proc = cp > 0,
+      proc_offset = ifx cp > 0 then nodes[cp].loc.offset else 0,
+      proc_name = ifx cp > 0 then nodes[cp].name else "",
+      proc_generic = cp > 0 && (AG_has_flag(nodes[cp].flags, AG_F_GENERIC) || nodes[cp].origin > 0),
+      proc_foreign = cp > 0 && AG_has_flag(nodes[cp].flags, AG_F_FLAG2),
+      has_block_body = hb, body_offset = ifx hb then nodes[nodes[cp].b].loc.offset else 0
+    };
+    cnt += 1;
+  }
+  for pid: f[0].procs {
+    if nodes[pid].origin > 0 { continue; }
+    hb := nodes[pid].b > 0 && nodes[nodes[pid].b].kind == 40;
+    mem.drs_decls[cnt] = DRS_Decl.{
+      kind = 2, offset = nodes[pid].loc.offset, has_proc = true, proc_offset = nodes[pid].loc.offset,
+      proc_name = nodes[pid].name, proc_generic = AG_has_flag(nodes[pid].flags, AG_F_GENERIC),
+      proc_foreign = AG_has_flag(nodes[pid].flags, AG_F_FLAG2),
+      has_block_body = hb, body_offset = ifx hb then nodes[nodes[pid].b].loc.offset else 0
+    };
+    cnt += 1;
+  }
+  for pid: f[0].generics {
+    if nodes[pid].origin > 0 { continue; }
+    hb := nodes[pid].b > 0 && nodes[nodes[pid].b].kind == 40;
+    mem.drs_decls[cnt] = DRS_Decl.{
+      kind = 2, offset = nodes[pid].loc.offset, has_proc = true, proc_offset = nodes[pid].loc.offset,
+      proc_name = nodes[pid].name, proc_generic = true,
+      proc_foreign = AG_has_flag(nodes[pid].flags, AG_F_FLAG2),
+      has_block_body = hb, body_offset = ifx hb then nodes[nodes[pid].b].loc.offset else 0
+    };
+    cnt += 1;
+  }
+  return cnt;
+}
+
+HSV_b01 :: (v: bool) -> string #pure { return ifx v then "1" else "0"; }
+
+HSV_skeleton_options :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, opts: HFE_EmitOpts, library_mode: int, near_pct: u32, lib_checks: bool, run_checks: bool) -> string #effects(reads, writes, traps) {
+  pkg_s := "";
+  for p: 0..<src.pkg_count {
+    pc := src.pkgs[p];
+    p0 := HIO_cat4(mem, ar, pkg_s, ";", pc.name, ifx pc.allow_foreign then ":1:" else ":0:");
+    if pc.has_foreign_symbols {
+      sym_s := "[";
+      for si: 0..<pc.sym_count {
+        sep := ifx si > 0 then "," else "";
+        sym_s = HIO_cat3(mem, ar, sym_s, sep, src.pkg_syms[pc.sym_offset + si]);
+      }
+      pkg_s = HIO_cat2(mem, ar, p0, HIO_cat2(mem, ar, sym_s, "]"));
+    } else {
+      pkg_s = HIO_cat2(mem, ar, p0, "*");
+    }
+  }
+  s0 := HIO_cat4(mem, ar, "library=", HIO_u64_str(mem, ar, cast(u64)library_mode), " metal=", HSV_b01(opts.metal));
+  s1 := HIO_cat4(mem, ar, " quantity_device=", HSV_b01(opts.quantity_device), " freestanding=", HSV_b01(opts.freestanding));
+  s2 := HIO_cat4(mem, ar, " no_float=", HSV_b01(opts.no_float), " bpf=", HSV_b01(opts.bpf));
+  s3 := HIO_cat4(mem, ar, " development=", HSV_b01(opts.development), " profile=", HIO_u64_str(mem, ar, cast(u64)opts.profile_identity));
+  s4 := HIO_cat4(mem, ar, " near=", HIO_u64_str(mem, ar, cast(u64)near_pct), " library_checks=", HSV_b01(lib_checks));
+  s5 := HIO_cat4(mem, ar, " run_checks=", HSV_b01(run_checks), " pkg_foreign=", pkg_s);
+  return HIO_cat3(mem, ar, HIO_cat3(mem, ar, s0, s1, s2), s3, HIO_cat2(mem, ar, s4, s5));
+}
+
+HSV_skeleton_make :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, options: string, out: [] HSV_SkeletonNow) -> bool #effects(reads, writes, traps) {
+  ucnt := src.unit_count;
+  tcnt := src.ps_tok_cnt;
+  if ucnt == 0 || tcnt == 0 || !HSV_fill_drs_tokens(mem, ar, src) { return false; }
+  if !HIO_require(ar, CDRV_F_DRS_USPANS, mem.drs_uspans.count, ucnt) ||
+     !HIO_require(ar, CDRV_F_DRS_UMETAS, mem.drs_umetas.count, ucnt) {
+    return false;
+  }
+  for u: 0..<ucnt {
+    mem.drs_uspans[u] = DRS_UnitSpan.{begin = src.units[u].begin_off, end_offset = src.units[u].end_off};
+  }
+  uord := HIO_ints(mem, ar, ucnt);
+  if ar[0].need_grow { return false; }
+  rcap := ifx tcnt / 4 + 4 > 64 then tcnt / 4 + 4 else 64;
+  rcnt := 0;
+  for _att: 0..<10 {
+    if !HIO_require(ar, CDRV_F_DRS_RANGES, mem.drs_ranges.count, rcap) { return false; }
+    sr := DRS_split_items(mem.drs_uspans[0..<ucnt], mem.drs_toks[0..<tcnt], uord, mem.drs_ranges[0..<rcap]);
+    if !sr.overflow {
+      if !sr.ok { return false; }
+      rcnt = sr.count;
+      break;
+    }
+    rcap *= 2;
+  }
+  if rcnt == 0 { return false; }
+  loads := HIO_ints(mem, ar, src.load_targets.count);
+  anames := HIO_strs(mem, ar, src.aliases.count);
+  atgts := HIO_ints(mem, ar, src.aliases.count);
+  enames := HIO_strs(mem, ar, src.exports.count);
+  if ar[0].need_grow || !HIO_require(ar, CDRV_F_DRS_ITEMS, mem.drs_items.count, rcnt * 2 + 8) { return false; }
+  for i: 0..<src.load_targets.count { loads[i] = cast(int)src.load_targets[i]; }
+  for i: 0..<src.aliases.count { anames[i] = src.aliases[i].name; atgts[i] = src.aliases[i].target; }
+  for i: 0..<src.exports.count { enames[i] = src.exports[i].name; }
+  for u: 0..<ucnt {
+    su := src.units[u];
+    mem.drs_umetas[u] = DRS_UnitMeta.{
+      tree_path = su.tree_path, module_name = su.module_name, claims = su.claims, authority = su.authority,
+      load_start = su.load_off, load_count = su.load_cnt, alias_start = su.alias_off, alias_count = su.alias_cnt,
+      exp_start = su.export_off, exp_count = su.export_cnt
+    };
+  }
+  ustr := "";
+  ucap := 1024;
+  for _att: 0..<10 {
+    ubuf := HIO_bytes(mem, ar, ucap);
+    if ar[0].need_grow { return false; }
+    ur := DRS_format_units(mem.drs_umetas[0..<ucnt], loads, src.load_checks, anames, atgts, enames, ubuf);
+    if !ur.overflow { ustr = cast(string)ubuf[0..<ur.written]; break; }
+    ucap *= 2;
+  }
+  bstr := "";
+  bcap := ifx tcnt * 16 > 512 then tcnt * 16 else 512;
+  for _att: 0..<10 {
+    bbuf := HIO_bytes(mem, ar, bcap);
+    if ar[0].need_grow { return false; }
+    er := DRS_encode_items(mem.drs_toks[0..<tcnt], mem.drs_ranges[0..<rcnt], mem.drs_items[0..<rcnt], bbuf);
+    if !er.overflow { bstr = cast(string)bbuf[0..<er.written]; break; }
+    bcap *= 2;
+  }
+  out[0] = HSV_SkeletonNow.{
+    made = true, entry_tree = src.units[0].tree_path, options = options,
+    units = ustr, bytes = bstr, tok_cnt = tcnt, range_cnt = rcnt
+  };
+  return true;
+}
+
+HSV_skeleton_passed :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, rq: [] HSV_ReqState, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, sk: HSV_SkeletonNow) #effects(foreign, io, reads, writes, traps) {
+  if !sk.made || !rq[0].in_request { return; }
+  dcnt := HSV_fill_drs_decls_ag(mem, ar, f);
+  if dcnt < 0 || !HSV_fill_drs_tokens(mem, ar, src) { return; }
+  n := sk.range_cnt;
+  by_item := HIO_ints(mem, ar, n);
+  claims := HIO_bytes(mem, ar, n);
+  elid := HIO_bools(mem, ar, n);
+  if ar[0].need_grow { return; }
+  if DRS_mark_bodies(mem.drs_toks[0..<sk.tok_cnt], mem.drs_ranges[0..<n], mem.drs_decls[0..<dcnt], by_item, claims, elid) {
+    for k: 0..<n { mem.drs_items[k].elidable = elid[k]; }
+  }
+  np := HSL_near_percent(mem, ar, ds);
+  settled := true;
+  for i: 0..<ds[0].cap_row_cnt {
+    cr := ds[0].cap_rows[i];
+    if DRS_near(cr.used, cr.limit, np) { settled = false; break; }
+  }
+  rcap := sk.bytes.count + sk.units.count + sk.options.count + n * 64 + 256;
+  for _att: 0..<8 {
+    rbuf := HIO_bytes(mem, ar, rcap);
+    if ar[0].need_grow { return; }
+    er := DRS_passed_encode(sk.entry_tree, sk.options, sk.units, settled, f[0].check_usage, mem.drs_items[0..<n], sk.bytes, rbuf);
+    if !er.overflow {
+      if er.ok { HSV_queue_report(mem, ar, rq, 7, cast(string)rbuf[0..<er.written]); }
+      return;
+    }
+    rcap *= 2;
+  }
+}
+
+
+HSV_run_emptied_check :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds_orig: [] HSL_DiagState, src: HSL_Source, opts: HFE_EmitOpts, library_mode: int, sk: HSV_SkeletonNow, was_items: [] const DRS_Item, was_used: DRS_Usage, changed: [] const int, eout: [] DRS_Error) -> int #effects(foreign, io, reads, writes, traps) {
+  nr := sk.range_cnt;
+  tk_cnt := sk.tok_cnt;
+  is_ch := HIO_bytes(mem, ar, ifx nr > 0 then nr else 1);
+  kidx := HIO_ints(mem, ar, ifx tk_cnt > 0 then tk_cnt else 1);
+  if ar[0].need_grow || !HIO_require(ar, CDRV_F_PS_TOKENS, mem.ps_tokens.count, src.ps_tok_off + tk_cnt * 2 + 8) { return -1; }
+  for i: 0..<is_ch.count { is_ch[i] = 0; }
+  kn := DRS_filter_kept(tk_cnt, mem.drs_ranges[0..<nr], was_items, changed, is_ch, kidx);
+  if kn < 0 { return 0; }
+  koff := src.ps_tok_off + tk_cnt;
+  for i: 0..<kn { mem.ps_tokens[koff + i] = mem.ps_tokens[src.ps_tok_off + kidx[i]]; }
+  sub_src := src;
+  sub_src.ps_tok_off = koff;
+  sub_src.ps_tok_cnt = kn;
+  sub_ds: [1] HSL_DiagState;
+  sub_ds[0].capture_mode = true;
+  sub_ds[0].quiet = true;
+  sub_f: [1] HFE_File;
+  if !HFE_parse_file(mem, ar, sub_ds[..], sub_src, opts, sub_f[..], false) { return ifx ar[0].need_grow then -1 else 0; }
+  dcnt := HSV_fill_drs_decls_ps(mem, ar, sub_f[0].parsed_root, sub_f[0].parsed_used);
+  if dcnt < 0 || !HSV_fill_drs_tokens(mem, ar, src) { return -1; }
+  by_item := HIO_ints(mem, ar, nr);
+  claims := HIO_bytes(mem, ar, nr);
+  elid := HIO_bools(mem, ar, nr);
+  if ar[0].need_grow { return -1; }
+  if !DRS_mark_bodies(mem.drs_toks[0..<tk_cnt], mem.drs_ranges[0..<nr], mem.drs_decls[0..<dcnt], by_item, claims, elid) ||
+     !DRS_bodies_agree(was_items, elid) {
+    return 0;
+  }
+  passed := HFE_check_file(mem, ar, sub_ds[..], sub_src, opts, library_mode, false, sub_f[..]);
+  if ar[0].need_grow { return -1; }
+  np := HSL_near_percent(mem, ar, ds_orig);
+  ccnt := sub_ds[0].cap_row_cnt;
+  ecnt := sub_ds[0].captured_count;
+  if !HIO_require(ar, CDRV_F_DRS_CAPS, mem.drs_caps.count, ccnt + 1) ||
+     !HIO_require(ar, CDRV_F_DRS_ERRS, mem.drs_errs.count, ecnt + eout.count + 4) {
+    return -1;
+  }
+  for i: 0..<ccnt {
+    cr := sub_ds[0].cap_rows[i];
+    mem.drs_caps[i] = DRS_CapEntry.{name = cr.name, used = cr.used, limit = cr.limit};
+  }
+  for i: 0..<ecnt {
+    ce := sub_ds[0].captured[i];
+    mem.drs_errs[i] = DRS_Error.{line = ce.loc.line, col = ce.loc.column, offset = ce.loc.offset, code = ce.code, message = ce.message, fix = ce.fix};
+  }
+  wbuf := HIO_bytes(mem, ar, 4096);
+  if ar[0].need_grow { return -1; }
+  v := DRS_judge_child(
+    passed, sub_ds[0].capture_refused, np, mem.drs_caps[0..<ccnt],
+    sub_f[0].check_usage, was_used, mem.drs_toks[0..<tk_cnt],
+    mem.drs_ranges[0..<nr], was_items, is_ch,
+    changed.count, kn, mem.drs_errs[0..<ecnt], eout, wbuf
+  );
+  if v.overflow || !v.definite || v.error_count <= 0 { return 0; }
+  return v.error_count;
+}
+
+HSV_skeleton_try_changed_bodies :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, bk: [] HSV_MemoBank, rq: [] HSV_ReqState, ds: [] HSL_DiagState, src: HSL_Source, opts: HFE_EmitOpts, library_mode: int, sk: HSV_SkeletonNow) -> int #effects(foreign, io, reads, writes, traps) {
+  if !sk.made || !rq[0].in_request || !bk[0].ready || HSV_skeleton_off(mem, ar) { return 0; }
+  nr := sk.range_cnt;
+  if !HIO_require(ar, CDRV_F_DRS_ITEMS, mem.drs_items.count, nr * 2 + 8) { return -1; }
+  was_items := mem.drs_items[nr ..< nr * 2];
+  changed := HIO_ints(mem, ar, ifx nr > 0 then nr else 1);
+  wbuf := HIO_bytes(mem, ar, 4096);
+  if ar[0].need_grow { return -1; }
+  found := false;
+  ch_cnt := 0;
+  was_cnt := 0;
+  was_used: DRS_Usage;
+  // Walk backwards so most recently recorded skeleton for this entry is tried first.
+  pi := bk[0].pass_cnt;
+  while pi > 0 {
+    pi -= 1;
+    if bk[0].p_entries[pi] != sk.entry_tree { continue; }
+    dp := DRS_passed_decode(bk[0].p_records[pi], was_items);
+    if !dp.ok || dp.overflow { continue; }
+    cr := DRS_changed(
+      dp.settled, dp.options, dp.units, was_items[0..<dp.item_count], dp.bytes,
+      sk.options, sk.units, mem.drs_items[0..<nr], sk.bytes, changed, wbuf
+    );
+    if cr.ok {
+      found = true;
+      ch_cnt = cr.count;
+      was_cnt = dp.item_count;
+      was_used = dp.used;
+      break;
+    }
+  }
+  if !found || ch_cnt <= 0 { return 0; }
+  saved_ar := ar[0];
+  eout: [128] DRS_Error;
+  ecnt := HSV_run_emptied_check(mem, ar, ds, src, opts, library_mode, sk, was_items[0..<was_cnt], was_used, changed[0..<ch_cnt], eout[..]);
+  if ar[0].need_grow { return -1; }
+  if ecnt <= 0 { ar[0] = saved_ar; return 0; }
+  verify_ar := ar[0];
+  v_ev := HIO_getenv(mem, ar, "COAX_SKELETON_VERIFY");
+  if v_ev.ok && v_ev.val.count > 0 {
+    w_ds: [1] HSL_DiagState;
+    w_ds[0].capture_mode = true;
+    w_ds[0].quiet = true;
+    w_f: [1] HFE_File;
+    if HFE_parse_file(mem, ar, w_ds[..], src, opts, w_f[..], false) {
+      _ = HFE_check_file(mem, ar, w_ds[..], src, opts, library_mode, false, w_f[..]);
+    }
+    if ar[0].need_grow { return -1; }
+    same := w_ds[0].captured_count == ecnt;
+    for i: 0..<ecnt {
+      if !same { break; }
+      we := w_ds[0].captured[i];
+      be := eout[i];
+      same = we.loc.line == be.line && we.loc.column == be.col && we.loc.offset == be.offset &&
+             we.code == be.code && we.message == be.message && we.fix == be.fix;
+    }
+    ar[0] = verify_ar;
+    if !same {
+      HSV_child_restore_and_cache(mem, ar, rq, 70);
+      HIO_err(mem, ar, "coax: internal error: the changed bodies' check and the whole check differ (COAX_SKELETON_VERIFY)\n");
+      HSV_request_finish(mem, ar, rq, 70);
+      cxhost_exit_now(70);
+    }
+  }
+  for i: 0..<ecnt {
+    be := eout[i];
+    HSL_error_at(mem, ar, ds, src, AG_Loc.{line = be.line, column = be.col, offset = be.offset}, be.code, be.message, be.fix);
+  }
+  rq[0].answered = true;
+  return 1;
+}
+
+HSV_bank_keep_unit :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, bk: [] HSV_MemoBank, req_seq: u64, limit_bytes: u64, evicted_out: [] u64, payload: string) #effects(reads, writes, traps) {
+  du := DRV_decode_unit_record(payload, 72, 16777216);
+  if !du.ok { return; }
+  tcnt := cast(int)du.token_count;
+  h := DRV_hash(du.text);
+  for i: 0..<bk[0].unit_cnt {
+    if bk[0].u_hashes[i] == h && bk[0].u_texts[i] == du.text {
+      if du.syntax { bk[0].u_syntax[i] = true; }
+      if bk[0].u_tshas[i].count == 0 && du.text_sha.count > 0 { bk[0].u_tshas[i] = HIO_dup_str(mem0, ar0, du.text_sha); }
+      if bk[0].u_tsums[i].count == 0 && du.token_sum.count > 0 { bk[0].u_tsums[i] = HIO_dup_str(mem0, ar0, du.token_sum); }
+      bk[0].u_used[i] = req_seq;
+      return;
+    }
+  }
+  if bk[0].unit_cnt >= bk[0].u_hashes.count || bk[0].utok_top + tcnt > mem0.unit_tokens.count ||
+     !HIO_require(ar0, CDRV_F_DRV_TSPANS, mem0.drv_tspans.count, tcnt) {
+    return;
+  }
+  dst_toks := mem0.unit_tokens[bk[0].utok_top ..< bk[0].utok_top + tcnt];
+  if !HSV_unpack_unit_tokens(du.token_bytes, tcnt, dst_toks) { return; }
+  for i: 0..<tcnt {
+    ut := dst_toks[i];
+    mem0.drv_tspans[i] = DRV_TokenSpan.{text_off = cast,trunc(s32)ut.text_off, text_len = cast,trunc(s32)ut.count, dec_off = cast,trunc(s32)ut.decoded, dec_len = cast,trunc(s32)ut.decoded_count};
+  }
+  if !DRV_validate_unit_tokens(mem0.drv_tspans[0..<tcnt], cast(u64)du.text.count, cast(u64)du.decoded.count) { return; }
+  txt_c := HIO_dup_str(mem0, ar0, du.text);
+  dec_c := HIO_dup_str(mem0, ar0, du.decoded);
+  sha_c := HIO_dup_str(mem0, ar0, du.text_sha);
+  sum_c := HIO_dup_str(mem0, ar0, du.token_sum);
+  if ar0[0].need_grow { return; }
+  sz := DRV_unit_bytes(cast(u64)du.text.count, du.token_count, 72, cast(u64)du.decoded.count);
+  idx := bk[0].unit_cnt;
+  bk[0].u_hashes[idx] = h;
+  bk[0].u_used[idx] = req_seq;
+  bk[0].u_sizes[idx] = sz;
+  bk[0].u_texts[idx] = txt_c;
+  bk[0].u_decs[idx] = dec_c;
+  bk[0].u_tshas[idx] = sha_c;
+  bk[0].u_tsums[idx] = sum_c;
+  bk[0].u_tok_offs[idx] = bk[0].utok_top;
+  bk[0].u_tok_cnts[idx] = tcnt;
+  bk[0].u_syntax[idx] = du.syntax;
+  bk[0].utok_top += tcnt;
+  bk[0].unit_cnt += 1;
+  bk[0].unit_bytes += sz;
+  if bk[0].unit_bytes > limit_bytes {
+    ev := HIO_bools(mem0, ar0, bk[0].unit_cnt);
+    if !ar0[0].need_grow {
+      plan := DRV_plan_unit_evict(bk[0].u_used[0..<bk[0].unit_cnt], bk[0].u_sizes[0..<bk[0].unit_cnt], bk[0].unit_bytes, limit_bytes, ev);
+      w := 0;
+      for k: 0..<bk[0].unit_cnt {
+        if !ev[k] {
+          if w != k {
+            bk[0].u_hashes[w] = bk[0].u_hashes[k]; bk[0].u_used[w] = bk[0].u_used[k]; bk[0].u_sizes[w] = bk[0].u_sizes[k];
+            bk[0].u_texts[w] = bk[0].u_texts[k]; bk[0].u_decs[w] = bk[0].u_decs[k]; bk[0].u_tshas[w] = bk[0].u_tshas[k];
+            bk[0].u_tsums[w] = bk[0].u_tsums[k]; bk[0].u_tok_offs[w] = bk[0].u_tok_offs[k]; bk[0].u_tok_cnts[w] = bk[0].u_tok_cnts[k];
+            bk[0].u_syntax[w] = bk[0].u_syntax[k];
+          }
+          w += 1;
+        }
+      }
+      bk[0].unit_cnt = w;
+      bk[0].unit_bytes = ifx plan.freed_bytes <= bk[0].unit_bytes then bk[0].unit_bytes - plan.freed_bytes else 0;
+      evicted_out[0] += cast(u64)plan.count;
+    }
+  }
+}
+
+
+HSV_bank_keep_passed :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, bk: [] HSV_MemoBank, req_seq: u64, payload: string) #effects(reads, writes, traps) {
+  probe: [1] DRS_Item;
+  dp := DRS_passed_decode(payload, probe[0..<0]);
+  if !dp.ok && !dp.overflow { return; }
+  // Extract entry & options from header via full decode into drs_items
+  icap := ifx payload.count / 56 + 4 > 16 then payload.count / 56 + 4 else 16;
+  if !HIO_require(ar0, CDRV_F_DRS_ITEMS, mem0.drs_items.count, icap) { return; }
+  dp = DRS_passed_decode(payload, mem0.drs_items[0..<icap]);
+  if !dp.ok || dp.entry.count == 0 { return; }
+  // Replace matching (entry, options) if present, else append; cap 4 per entry
+  ent_c := HIO_dup_str(mem0, ar0, dp.entry);
+  opt_c := HIO_dup_str(mem0, ar0, dp.options);
+  rec_c := HIO_dup_str(mem0, ar0, payload);
+  if ar0[0].need_grow { return; }
+  rep_idx := -1;
+  same_ent_cnt := 0;
+  oldest_same := -1;
+  for i: 0..<bk[0].pass_cnt {
+    if bk[0].p_entries[i] == ent_c {
+      same_ent_cnt += 1;
+      if oldest_same < 0 { oldest_same = i; }
+      if bk[0].p_opts[i] == opt_c { rep_idx = i; break; }
+    }
+  }
+  drop_idx := ifx rep_idx >= 0 then rep_idx else (ifx same_ent_cnt >= 4 then oldest_same else (ifx bk[0].pass_cnt >= bk[0].p_entries.count then 0 else -1));
+  if drop_idx >= 0 {
+    for k: drop_idx ..< bk[0].pass_cnt - 1 {
+      bk[0].p_entries[k] = bk[0].p_entries[k + 1];
+      bk[0].p_opts[k] = bk[0].p_opts[k + 1];
+      bk[0].p_records[k] = bk[0].p_records[k + 1];
+      bk[0].p_used[k] = bk[0].p_used[k + 1];
+    }
+    bk[0].pass_cnt -= 1;
+  }
+  if bk[0].pass_cnt < bk[0].p_entries.count {
+    idx := bk[0].pass_cnt;
+    bk[0].p_entries[idx] = ent_c;
+    bk[0].p_opts[idx] = opt_c;
+    bk[0].p_records[idx] = rec_c;
+    bk[0].p_used[idx] = req_seq;
+    bk[0].pass_cnt += 1;
+  }
+}
+
+HSV_bank_keep_compile :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, bk: [] HSV_MemoBank, req_seq: u64, payload: string) #effects(reads, writes, traps) {
+  wcap := 64;
+  for _att: 0..<8 {
+    if !HIO_require(ar0, CDRV_F_DRV_WATCHED, mem0.drv_watched.count, wcap) { return; }
+    dc := DRV_decode_compile_record(payload, mem0.drv_watched[0..<wcap], 16384, cast(u64)33554432);
+    if dc.overflow { wcap *= 2; continue; }
+    if !dc.ok { return; }
+    key_c := HIO_dup_str(mem0, ar0, dc.key);
+    rec_c := HIO_dup_str(mem0, ar0, payload);
+    if ar0[0].need_grow { return; }
+    for i: 0..<bk[0].comp_cnt {
+      if bk[0].c_keys[i] == key_c {
+        bk[0].comp_bytes = ifx bk[0].c_sizes[i] <= bk[0].comp_bytes then bk[0].comp_bytes - bk[0].c_sizes[i] else 0;
+        for k: i ..< bk[0].comp_cnt - 1 {
+          bk[0].c_keys[k] = bk[0].c_keys[k + 1]; bk[0].c_records[k] = bk[0].c_records[k + 1];
+          bk[0].c_used[k] = bk[0].c_used[k + 1]; bk[0].c_sizes[k] = bk[0].c_sizes[k + 1];
+        }
+        bk[0].comp_cnt -= 1;
+        break;
+      }
+    }
+    if bk[0].comp_cnt > 0 {
+      ev := HIO_bools(mem0, ar0, bk[0].comp_cnt);
+      if !ar0[0].need_grow {
+        ep := DRV_plan_compile_evict(bk[0].c_used[0..<bk[0].comp_cnt], bk[0].c_sizes[0..<bk[0].comp_cnt], bk[0].comp_bytes, dc.total_bytes, ev);
+        w := 0;
+        for k: 0..<bk[0].comp_cnt {
+          if !ev[k] {
+            if w != k {
+              bk[0].c_keys[w] = bk[0].c_keys[k]; bk[0].c_records[w] = bk[0].c_records[k];
+              bk[0].c_used[w] = bk[0].c_used[k]; bk[0].c_sizes[w] = bk[0].c_sizes[k];
+            }
+            w += 1;
+          }
+        }
+        bk[0].comp_cnt = w;
+        bk[0].comp_bytes = ifx ep.freed_bytes <= bk[0].comp_bytes then bk[0].comp_bytes - ep.freed_bytes else 0;
+      }
+    }
+    if bk[0].comp_cnt < bk[0].c_keys.count {
+      idx := bk[0].comp_cnt;
+      bk[0].c_keys[idx] = key_c;
+      bk[0].c_records[idx] = rec_c;
+      bk[0].c_used[idx] = req_seq;
+      bk[0].c_sizes[idx] = dc.total_bytes;
+      bk[0].comp_cnt += 1;
+      bk[0].comp_bytes += dc.total_bytes;
+    }
+    return;
+  }
+}
+
+HSV_try_compile_cache :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, bk: [] HSV_MemoBank, rq: [] HSV_ReqState, ckey: string, hdr_path: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  if ckey.count == 0 || !bk[0].ready { return false; }
+  rec_s := "";
+  for i: 0..<bk[0].comp_cnt {
+    if bk[0].c_keys[i] == ckey { rec_s = bk[0].c_records[i]; break; }
+  }
+  if rec_s.count == 0 { return false; }
+  wcap := 64;
+  for _att: 0..<8 {
+    if !HIO_require(ar, CDRV_F_DRV_WATCHED, mem.drv_watched.count, wcap) { return false; }
+    dc := DRV_decode_compile_record(rec_s, mem.drv_watched[0..<wcap], 16384, cast(u64)33554432);
+    if dc.overflow { wcap *= 2; continue; }
+    if !dc.ok || dc.watched_count <= 0 { return false; }
+    if dc.had_check_cache {
+      cdb := HIO_str_to_bytes(mem, ar, dc.check_cache_dir);
+      if ar[0].need_grow || cxhost_dir_nonempty_bytes(cdb) == 0 { return false; }
+    }
+    for i: 0..<dc.watched_count {
+      w := mem.drv_watched[i];
+      wpb := HIO_str_to_bytes(mem, ar, w.path);
+      m: [7] s64;
+      if ar[0].need_grow || cxhost_file_meta(wpb, 1, m[..]) != 0 || m[0] != 1 || cast(u64)m[1] != w.size { return false; }
+      rf := HIO_read_file(mem, ar, w.path);
+      if !rf.ok || !DRV_watched_valid(true, true, cast(u64)m[1], w.size, w.hash, rf.val) { return false; }
+    }
+    if hdr_path.count > 0 && !HIO_write_file(mem, ar, hdr_path, dc.header_bytes, 420) { return false; }
+    if dc.stdout_bytes.count > 0 { _ = HSV_write_str_fd(1, dc.stdout_bytes); }
+    if dc.stderr_bytes.count > 0 { _ = HSV_write_str_fd(2, dc.stderr_bytes); }
+    rq[0].hits += dc.unit_count;
+    return true;
+  }
+  return false;
+}
+
+HSV_save_compile_cache :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, rq: [] HSV_ReqState, ckey: string, hdr_path: string, out_s: string, err_s: string) #effects(foreign, io, reads, writes, traps) {
+  if !rq[0].in_request || ckey.count == 0 || rq[0].watched_cnt <= 0 { return; }
+  if (hdr_path.count == 0) == rq[0].has_captured_hdr { return; }
+  hb := ifx rq[0].has_captured_hdr then rq[0].captured_hdr else "";
+  if out_s.count + err_s.count + hb.count > 25165824 { return; }
+  if !HIO_require(ar, CDRV_F_DRV_WATCHED, mem.drv_watched.count, rq[0].watched_cnt) { return; }
+  for i: 0..<rq[0].watched_cnt {
+    mem.drv_watched[i] = DRV_Watched.{path = rq[0].watched_paths[i], size = rq[0].watched_sizes[i], hash = rq[0].watched_hashes[i]};
+  }
+  cce := HIO_getenv(mem, ar, "COAX_CHECK_CACHE");
+  home := HIO_getenv_or(mem, ar, "HOME", "");
+  ccb := HIO_bytes(mem, ar, 512);
+  if ar[0].need_grow { return; }
+  ccr := DRV_check_cache_dir(cce.ok, cce.val, home, ccb);
+  cc_dir := ifx ccr.ok && ccr.written > 0 then cast(string)ccb[0..<ccr.written] else "";
+  had_cc := false;
+  if cc_dir.count > 0 {
+    cdb := HIO_str_to_bytes(mem, ar, cc_dir);
+    if !ar[0].need_grow { had_cc = cxhost_dir_nonempty_bytes(cdb) != 0; }
+  }
+  tot := DRV_compile_bytes(cast(u64)ckey.count, cast(u64)out_s.count, cast(u64)err_s.count, cast(u64)hb.count, cast(u64)cc_dir.count, mem.drv_watched[0..<rq[0].watched_cnt]);
+  cap := cast(int)tot + 512;
+  for _att: 0..<6 {
+    ob := HIO_bytes(mem, ar, cap);
+    if ar[0].need_grow { return; }
+    er := DRV_encode_compile_record(ckey, out_s, err_s, hb, rq[0].watched_units, had_cc, cc_dir, mem.drv_watched[0..<rq[0].watched_cnt], ob);
+    if !er.overflow {
+      if er.ok { HSV_queue_report(mem, ar, rq, 10, cast(string)ob[0..<er.written]); }
+      return;
+    }
+    cap *= 2;
+  }
+}
+
+
+HSV_Resident :: struct {
+  dir:            string;
+  sock_path:      string;
+  own_exe:        string;
+  image:          string;
+  log_fd:         s32 = -1;
+  listener_fd:    s32 = -1;
+  lock_fd:        s32 = -1;
+  wake_fd:        s32 = -1;
+  requests:       u64;
+  hits:           u64;
+  misses:         u64;
+  evicted:        u64;
+  limit_bytes:    u64;
+  idle_sec:       u64;
+  answered:       u64;
+  cap:            u64 = 1;
+  timeout_sec:    u64;
+  queued_total:   u64;
+  timed_out:      u64;
+  lingered:       u64;
+  log_lines:      u64;
+  draining:       bool;
+  stop:           bool;
+  began_ns:       u64;
+  active_ns:      u64;
+  bin_chk_ns:     u64;
+  live_cnt:       int;
+  lv_pids:        [] s32;
+  lv_clients:     [] s32;
+  lv_reports:     [] s32;
+  lv_in_bufs:     [] string;
+  lv_whats:       [] string;
+  lv_running:     [] bool;
+  lv_replied:     [] bool;
+  lv_ended:       [] bool;
+  lv_killed:      [] bool;
+  lv_began_ns:    [] u64;
+  lv_replied_ns:  [] u64;
+  wait_cnt:       int;
+  wt_clients:     [] s32;
+  wt_s0:          [] s32;
+  wt_s1:          [] s32;
+  wt_s2:          [] s32;
+  wt_payloads:    [] string;
+  wt_whats:       [] string;
+  ver_cnt:        int;
+  ver_paths:      [] string;
+  ver_ids:        [] string;
+}
+
+HSV_env_strings :: (mem: CDRV_HostMem, ar: [] HIO_Alloc) -> [] string #effects(foreign, reads, writes, traps) {
+  ec := cast(int)cxhost_env_count();
+  if ec <= 0 { return mem.strs[0..<0]; }
+  out := HIO_strs(mem, ar, ec);
+  if ar[0].need_grow { return mem.strs[0..<0]; }
+  probe: [1] u8;
+  for i: 0..<ec {
+    n := cxhost_env_at(cast(s32)i, probe[0..<0]);
+    if n <= 0 { out[i] = ""; continue; }
+    b := HIO_bytes(mem, ar, cast(int)n);
+    if ar[0].need_grow { return mem.strs[0..<0]; }
+    _ = cxhost_env_at(cast(s32)i, b);
+    out[i] = cast(string)b;
+  }
+  return out;
+}
+
+HSV_close3 :: (s0: s32, s1: s32, s2: s32) #effects(foreign, io) {
+  if s0 >= 0 { _ = cxhost_close_fd(s0); }
+  if s1 >= 0 { _ = cxhost_close_fd(s1); }
+  if s2 >= 0 { _ = cxhost_close_fd(s2); }
+}
+
+HSV_kill_group :: (pid: s32) #effects(foreign, io, traps) {
+  if pid > 1 { _ = cxhost_kill_pid(-pid, 9); }
+  if pid > 0 { _ = cxhost_kill_pid(pid, 9); }
+}
+
+HSV_log_open :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, r: [] HSV_Resident, keep_last: bool) #effects(foreign, io, reads, writes, traps) {
+  saved := ar[0].byte_pos;
+  lp := HIO_cat2(mem, ar, r[0].dir, "/log");
+  lpb := HIO_str_to_bytes(mem, ar, lp);
+  if !ar[0].need_grow {
+    m: [7] s64;
+    if keep_last && cxhost_file_meta(lpb, 1, m[..]) == 0 && m[1] > 0 {
+      lp1 := HIO_str_to_bytes(mem, ar, HIO_cat2(mem, ar, lp, ".1"));
+      if !ar[0].need_grow { _ = cxhost_rename_bytes(lpb, lp1); }
+    }
+    if r[0].log_fd >= 0 { _ = cxhost_close_fd(r[0].log_fd); }
+    r[0].log_fd = cxhost_open_append_fd(lpb, 384);
+  }
+  ar[0].byte_pos = saved;
+}
+
+HSV_log :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, r: [] HSV_Resident, msg: string) #effects(foreign, io, reads, writes, traps) {
+  if r[0].log_fd < 0 { return; }
+  r[0].log_lines += 1;
+  saved := ar[0].byte_pos;
+  mb := HIO_str_to_bytes(mem, ar, msg);
+  if !ar[0].need_grow { _ = cxhost_log_line_bytes(r[0].log_fd, mb); }
+  ar[0].byte_pos = saved;
+}
+
+HSV_same_binary :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, r: [] HSV_Resident, path: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  sz: [1] u64;
+  id := HSV_stat_id(mem1, ar1, path, false, sz[..]);
+  if id.count == 0 { return false; }
+  for i: 0..<r[0].ver_cnt {
+    if r[0].ver_paths[i] == path {
+      if r[0].ver_ids[i] == id { return true; }
+      rf := HIO_read_file(mem1, ar1, path);
+      if !rf.ok || rf.val != r[0].image || HSV_stat_id(mem1, ar1, path, false, sz[..]) != id { return false; }
+      id_c := HIO_dup_str(mem0, ar0, id);
+      if !ar0[0].need_grow { r[0].ver_ids[i] = id_c; } else { ar0[0].need_grow = false; }
+      return true;
+    }
+  }
+  rf := HIO_read_file(mem1, ar1, path);
+  if !rf.ok || rf.val != r[0].image || HSV_stat_id(mem1, ar1, path, false, sz[..]) != id { return false; }
+  if r[0].ver_cnt < r[0].ver_paths.count {
+    p_c := HIO_dup_str(mem0, ar0, path);
+    i_c := HIO_dup_str(mem0, ar0, id);
+    if !ar0[0].need_grow {
+      idx := r[0].ver_cnt;
+      r[0].ver_paths[idx] = p_c;
+      r[0].ver_ids[idx] = i_c;
+      r[0].ver_cnt += 1;
+    } else {
+      ar0[0].need_grow = false;
+    }
+  }
+  return true;
+}
+
+HSV_resident_report :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, r: [] HSV_Resident, li: int, kind: u32, payload: string) #effects(foreign, io, reads, writes, traps) {
+  if kind == 1 { r[0].lv_running[li] = true; return; }
+  if kind == 2 {
+    r[0].lv_replied[li] = true;
+    if r[0].lv_clients[li] >= 0 { _ = cxhost_close_fd(r[0].lv_clients[li]); r[0].lv_clients[li] = -1; }
+    return;
+  }
+  if kind == 3 {
+    ev: [1] u64;
+    HSV_bank_keep_unit(mem0, ar0, bk, r[0].requests, r[0].limit_bytes, ev[..], payload);
+    ar0[0].need_grow = false;
+    r[0].evicted += ev[0];
+    return;
+  }
+  if kind == 8 { r[0].answered += 1; return; }
+  if kind == 6 { r[0].lv_ended[li] = true; return; }
+  if kind == 7 { HSV_bank_keep_passed(mem0, ar0, bk, r[0].requests, payload); ar0[0].need_grow = false; return; }
+  if kind == 10 { HSV_bank_keep_compile(mem0, ar0, bk, r[0].requests, payload); ar0[0].need_grow = false; return; }
+  if kind == 5 {
+    hcap := ifx payload.count / 8 + 4 > 16 then payload.count / 8 + 4 else 16;
+    hs := HIO_u64s(mem1, ar1, hcap);
+    if !ar1[0].need_grow {
+      ur := DRV_decode_used(payload, hs);
+      if ur.ok {
+        r[0].hits += ur.hits;
+        r[0].misses += ur.misses;
+        for i: 0..<ur.hash_count {
+          uh := hs[i];
+          for k: 0..<bk[0].unit_cnt { if bk[0].u_hashes[k] == uh { bk[0].u_used[k] = r[0].requests; } }
+        }
+      }
+    }
+  }
+}
+
+HSV_resident_read :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, r: [] HSV_Resident, li: int) -> bool #effects(foreign, io, reads, writes, traps) {
+  rfd := r[0].lv_reports[li];
+  if rfd < 0 { return false; }
+  cur := r[0].lv_in_bufs[li];
+  for _rd: 0..<8 {
+    chunk := HIO_bytes(mem1, ar1, 65536);
+    if ar1[0].need_grow { break; }
+    n := cxhost_read_fd_some(rfd, chunk, 1);
+    if n <= 0 {
+      if n < 0 { r[0].lv_ended[li] = true; }
+      break;
+    }
+    cur = HIO_cat2(mem1, ar1, cur, cast(string)chunk[0..<cast(int)n]);
+    if n < 65536 { break; }
+  }
+  at := 0;
+  for _fr: 0..<512 {
+    st := DRV_next_report_frame(cur, at);
+    if st.state != 1 {
+      if st.state == 2 { r[0].lv_ended[li] = true; }
+      break;
+    }
+    HSV_resident_report(mem0, ar0, mem1, ar1, bk, r, li, st.kind, cur[st.payload_off ..< st.payload_off + st.payload_len]);
+    at = st.next_at;
+  }
+  rem := ifx at < cur.count then cur[at..<cur.count] else "";
+  if r[0].lv_ended[li] {
+    _ = cxhost_close_fd(rfd);
+    r[0].lv_reports[li] = -1;
+    r[0].lv_in_bufs[li] = "";
+    return false;
+  }
+  rem_c := HIO_dup_str(mem0, ar0, rem);
+  if !ar0[0].need_grow { r[0].lv_in_bufs[li] = rem_c; } else { ar0[0].need_grow = false; r[0].lv_in_bufs[li] = ""; }
+  return true;
+}
+
+HSV_resident_status_text :: (mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, r: [] HSV_Resident) -> string #effects(clock, foreign, io, reads, writes, traps) {
+  now_ns := cxhost_clock_monotonic();
+  up_sec := cast(s64)(DR_clock_delta_ns(r[0].began_ns, now_ns) / 1000000000);
+  ob := HIO_bytes(mem1, ar1, 1536);
+  if ar1[0].need_grow { return ""; }
+  sr := DRV_render_status(
+    cast(s64)cxhost_getpid_self(), up_sec, r[0].requests,
+    cast(u64)r[0].live_cnt, cast(u64)r[0].wait_cnt, r[0].cap,
+    r[0].timeout_sec, r[0].timed_out, r[0].queued_total, r[0].lingered,
+    r[0].draining, cast(u64)bk[0].unit_cnt, bk[0].unit_bytes, r[0].limit_bytes,
+    r[0].evicted, r[0].hits, r[0].misses, cast(u64)bk[0].pass_cnt, r[0].answered,
+    r[0].idle_sec, r[0].dir, ob
+  );
+  return ifx sr.ok then cast(string)ob[0..<sr.written] else "";
+}
+
+HSV_erase_live :: (r: [] HSV_Resident, idx: int) #effects(reads, writes, traps) {
+  for k: idx ..< r[0].live_cnt - 1 {
+    r[0].lv_pids[k] = r[0].lv_pids[k + 1]; r[0].lv_clients[k] = r[0].lv_clients[k + 1];
+    r[0].lv_reports[k] = r[0].lv_reports[k + 1]; r[0].lv_in_bufs[k] = r[0].lv_in_bufs[k + 1];
+    r[0].lv_whats[k] = r[0].lv_whats[k + 1]; r[0].lv_running[k] = r[0].lv_running[k + 1];
+    r[0].lv_replied[k] = r[0].lv_replied[k + 1]; r[0].lv_ended[k] = r[0].lv_ended[k + 1];
+    r[0].lv_killed[k] = r[0].lv_killed[k + 1]; r[0].lv_began_ns[k] = r[0].lv_began_ns[k + 1];
+    r[0].lv_replied_ns[k] = r[0].lv_replied_ns[k + 1];
+  }
+  r[0].live_cnt -= 1;
+}
+
+HSV_erase_wait :: (r: [] HSV_Resident, idx: int) #effects(reads, writes, traps) {
+  for k: idx ..< r[0].wait_cnt - 1 {
+    r[0].wt_clients[k] = r[0].wt_clients[k + 1];
+    r[0].wt_s0[k] = r[0].wt_s0[k + 1]; r[0].wt_s1[k] = r[0].wt_s1[k + 1]; r[0].wt_s2[k] = r[0].wt_s2[k + 1];
+    r[0].wt_payloads[k] = r[0].wt_payloads[k + 1]; r[0].wt_whats[k] = r[0].wt_whats[k + 1];
+  }
+  r[0].wait_cnt -= 1;
+}
+
+HSV_resident_reap :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, r: [] HSV_Resident) #effects(foreign, io, reads, writes, traps) {
+  for _rp: 0..<64 {
+    st4: [4] s32;
+    pid := cxhost_reap_any_bytes(st4[..]);
+    if pid <= 0 { break; }
+    for i: 0..<r[0].live_cnt {
+      if r[0].lv_pids[i] == pid {
+        for _rd: 0..<64 {
+          if r[0].lv_reports[i] < 0 || !HSV_resident_read(mem0, ar0, mem1, ar1, bk, r, i) { break; }
+        }
+        if r[0].lv_reports[i] >= 0 { _ = cxhost_close_fd(r[0].lv_reports[i]); r[0].lv_reports[i] = -1; }
+        if r[0].lv_clients[i] >= 0 {
+          rep: [5] u8;
+          rn := DRV_encode_reap_reply(r[0].lv_running[i], st4[0] != 0, cast(int)st4[1], st4[2] != 0, cast(int)st4[3], rep[..]);
+          if rn > 0 { _ = cxhost_write_fd(r[0].lv_clients[i], rep[0..<rn]); }
+          _ = cxhost_close_fd(r[0].lv_clients[i]);
+          r[0].lv_clients[i] = -1;
+        }
+        HSV_erase_live(r, i);
+        break;
+      }
+    }
+  }
+}
+
+
+HSV_fwd_fd :: (mem1: CDRV_HostMem, ar1: [] HIO_Alloc, sfd: s32, dfd: s32) #effects(foreign, io, reads, writes, traps) {
+  saved := ar1[0].byte_pos;
+  probe: [1] u8;
+  _ = cxhost_pread_fd_all(sfd, probe[0..<0]);
+  buf := HIO_bytes(mem1, ar1, 65536);
+  if !ar1[0].need_grow {
+    for _it: 0..<1024 {
+      n := cxhost_read_fd_some(sfd, buf, 0);
+      if n <= 0 { break; }
+      _ = cxhost_write_fd(dfd, buf[0..<cast(int)n]);
+    }
+  }
+  ar1[0].byte_pos = saved;
+}
+
+HSV_read_cap_fd :: (mem1: CDRV_HostMem, ar1: [] HIO_Alloc, fd: s32, big_out: [] bool) -> string #effects(foreign, io, reads, writes, traps) {
+  rem := mem1.bytes.count - ar1[0].byte_pos;
+  cap := ifx rem < 25165825 then rem else 25165825;
+  if cap <= 1 { big_out[0] = true; return ""; }
+  n := cxhost_pread_fd_all(fd, mem1.bytes[ar1[0].byte_pos ..< ar1[0].byte_pos + cap]);
+  if n < 0 || n >= cap || n > 25165824 { big_out[0] = true; return ""; }
+  s := cast(string)mem1.bytes[ar1[0].byte_pos ..< ar1[0].byte_pos + cast(int)n];
+  ar1[0].byte_pos += cast(int)n;
+  return s;
+}
+
+HSV_child_restore_and_cache :: (mem1: CDRV_HostMem, ar1: [] HIO_Alloc, rq: [] HSV_ReqState, status: int) #effects(foreign, io, reads, writes, traps) {
+  if !rq[0].in_request || rq[0].orig_out < 0 { return; }
+  _ = cxhost_dup2_fd(rq[0].orig_out, 1);
+  _ = cxhost_dup2_fd(rq[0].orig_err, 2);
+  _ = cxhost_close_fd(rq[0].orig_out);
+  _ = cxhost_close_fd(rq[0].orig_err);
+  rq[0].orig_out = -1;
+  rq[0].orig_err = -1;
+  hb_len := ifx rq[0].has_captured_hdr then rq[0].captured_hdr.count else 0;
+  can_cache := status == 0 && rq[0].watched_cnt > 0 && ((rq[0].hdr_path.count == 0) != rq[0].has_captured_hdr);
+  if can_cache {
+    big: [1] bool;
+    out_s := HSV_read_cap_fd(mem1, ar1, rq[0].cap_out, big[..]);
+    err_s := HSV_read_cap_fd(mem1, ar1, rq[0].cap_err, big[..]);
+    if !big[0] && !ar1[0].need_grow && out_s.count + err_s.count + hb_len <= 25165824 {
+      if out_s.count > 0 { _ = HSV_write_str_fd(1, out_s); }
+      if err_s.count > 0 { _ = HSV_write_str_fd(2, err_s); }
+      HSV_save_compile_cache(mem1, ar1, rq, rq[0].ckey, rq[0].hdr_path, out_s, err_s);
+      ar1[0].need_grow = false;
+    } else {
+      ar1[0].need_grow = false;
+      HSV_fwd_fd(mem1, ar1, rq[0].cap_out, 1);
+      HSV_fwd_fd(mem1, ar1, rq[0].cap_err, 2);
+    }
+  } else {
+    HSV_fwd_fd(mem1, ar1, rq[0].cap_out, 1);
+    HSV_fwd_fd(mem1, ar1, rq[0].cap_err, 2);
+  }
+  _ = cxhost_close_fd(rq[0].cap_out);
+  _ = cxhost_close_fd(rq[0].cap_err);
+  rq[0].cap_out = -1;
+  rq[0].cap_err = -1;
+}
+
+HSV_child_enter :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, rq: [] HSV_ReqState, r: [] HSV_Resident, client_fd: s32, rep_fd: s32, res_pid: s32, streams: [] const s32, payload: string) #effects(clock, foreign, io, reads, writes, traps) {
+  if r[0].listener_fd >= 0 { _ = cxhost_close_fd(r[0].listener_fd); }
+  if r[0].lock_fd >= 0 { _ = cxhost_close_fd(r[0].lock_fd); }
+  if r[0].log_fd >= 0 { _ = cxhost_close_fd(r[0].log_fd); }
+  cxhost_resident_signals_close_child();
+  for i: 0..<r[0].live_cnt {
+    if r[0].lv_clients[i] >= 0 { _ = cxhost_close_fd(r[0].lv_clients[i]); }
+    if r[0].lv_reports[i] >= 0 { _ = cxhost_close_fd(r[0].lv_reports[i]); }
+  }
+  for i: 0..<r[0].wait_cnt {
+    _ = cxhost_close_fd(r[0].wt_clients[i]);
+    HSV_close3(r[0].wt_s0[i], r[0].wt_s1[i], r[0].wt_s2[i]);
+  }
+  _ = cxhost_set_sock_timeout(client_fd, 0, 0);
+  args_s := HIO_strs(mem1, ar1, 4096);
+  envs_s := HIO_strs(mem1, ar1, 4096);
+  rr := DRV_decode_run_req(payload, args_s, envs_s);
+  if ar1[0].need_grow || !rr.ok { cxhost_exit_now(125); }
+  cxhost_die_with_parent(res_pid);
+  ab := HIO_pack_nul(mem1, ar1, args_s[0..<rr.argc]);
+  eb := HIO_pack_nul(mem1, ar1, envs_s[0..<rr.envc]);
+  exb := HIO_str_to_bytes(mem1, ar1, rr.exe);
+  cwb := HIO_str_to_bytes(mem1, ar1, rr.cwd);
+  if ar1[0].need_grow || cxhost_adopt_serve_env(exb, cwb, cast(s32)rr.mask, ab, cast(s32)rr.argc, eb, cast(s32)rr.envc, streams) != 0 {
+    cxhost_exit_now(125);
+  }
+  ack := [1] u8.['A'];
+  go: [1] u8;
+  if cxhost_write_fd(client_fd, ack[..]) != 1 || cxhost_read_fd_exact(client_fd, go[..]) != 1 || go[0] != 'G' {
+    cxhost_exit_now(125);
+  }
+  _ = HSV_send_frame(rep_fd, 1, "");
+  hold_ev := HIO_getenv(mem1, ar1, "COAX_SERVE_TEST_HOLD_MS");
+  if hold_ev.ok && hold_ev.val.count > 0 {
+    ms := DRV_env_u64(hold_ev.val, 0);
+    cxhost_sleep_ms(cast(s32)(ifx ms <= 60000 then ms else 60000));
+  }
+  canon_ent := "";
+  if rr.argc >= 3 && args_s[2].count > 0 && args_s[2][0] != '-' {
+    rp := HIO_realpath(mem1, ar1, args_s[2], true);
+    canon_ent = ifx rp.ok then rp.val else args_s[2];
+  }
+  esc := HIO_strs(mem1, ar1, ifx rr.envc > 0 then rr.envc else 1);
+  kbuf := HIO_bytes(mem1, ar1, 16384);
+  ckey := "";
+  hdr_p := "";
+  if !ar1[0].need_grow {
+    kr := DRV_compile_cache_key(rr.cwd, rr.mask, args_s[0..<rr.argc], canon_ent, envs_s[0..<rr.envc], esc, kbuf);
+    if kr.ok {
+      ckey = cast(string)kbuf[0..<kr.key_len];
+      hdr_p = kr.header_path;
+    }
+  }
+  ar1[0].need_grow = false;
+  HSV_init_req(mem0, ar0, rq);
+  rq[0].in_request = true;
+  rq[0].executable = HIO_dup_str(mem0, ar0, rr.exe);
+  rq[0].ckey = HIO_dup_str(mem0, ar0, ckey);
+  rq[0].hdr_path = HIO_dup_str(mem0, ar0, hdr_p);
+  rq[0].report_fd = rep_fd;
+  rq[0].client_fd = client_fd;
+  ar0[0].need_grow = false;
+  if ckey.count > 0 && HSV_try_compile_cache(mem1, ar1, bk, rq, ckey, hdr_p) {
+    ar1[0].need_grow = false;
+    HSV_request_finish(mem1, ar1, rq, 0);
+    cxhost_exit_now(0);
+  }
+  ar1[0].need_grow = false;
+  if ckey.count > 0 {
+    co := cxhost_mkstemp_anon();
+    ce := cxhost_mkstemp_anon();
+    oo := cxhost_dup2_fd(1, -1);
+    oe := cxhost_dup2_fd(2, -1);
+    if co >= 0 && ce >= 0 && oo >= 0 && oe >= 0 && cxhost_dup2_fd(co, 1) == 0 && cxhost_dup2_fd(ce, 2) == 0 {
+      rq[0].cap_out = co; rq[0].cap_err = ce; rq[0].orig_out = oo; rq[0].orig_err = oe;
+    } else {
+      if co >= 0 { _ = cxhost_close_fd(co); }
+      if ce >= 0 { _ = cxhost_close_fd(ce); }
+      if oo >= 0 { _ = cxhost_close_fd(oo); }
+      if oe >= 0 { _ = cxhost_close_fd(oe); }
+    }
+  }
+}
+
+HSV_resident_start :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, rq: [] HSV_ReqState, r: [] HSV_Resident, fd: s32, s0: s32, s1: s32, s2: s32, payload: string, what: string) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  pair: [2] s32;
+  if r[0].live_cnt >= r[0].lv_pids.count || cxhost_report_pair_bytes(pair[..]) != 0 {
+    ref := [1] u8.['R'];
+    _ = cxhost_write_fd(fd, ref[..]);
+    _ = cxhost_close_fd(fd);
+    HSV_close3(s0, s1, s2);
+    return false;
+  }
+  r[0].requests += 1;
+  res_pid := cxhost_getpid_self();
+  pid := cxhost_fork_child();
+  if pid < 0 {
+    _ = cxhost_close_fd(pair[0]);
+    _ = cxhost_close_fd(pair[1]);
+    ref := [1] u8.['R'];
+    _ = cxhost_write_fd(fd, ref[..]);
+    _ = cxhost_close_fd(fd);
+    HSV_close3(s0, s1, s2);
+    return false;
+  }
+  if pid == 0 {
+    _ = cxhost_close_fd(pair[0]);
+    st3 := [3] s32.[s0, s1, s2];
+    HSV_child_enter(mem0, ar0, mem1, ar1, bk, rq, r, fd, pair[1], res_pid, st3[..], payload);
+    return true;
+  }
+  _ = cxhost_close_fd(pair[1]);
+  HSV_close3(s0, s1, s2);
+  idx := r[0].live_cnt;
+  what_c := HIO_dup_str(mem0, ar0, what);
+  ar0[0].need_grow = false;
+  r[0].lv_pids[idx] = pid;
+  r[0].lv_clients[idx] = fd;
+  r[0].lv_reports[idx] = pair[0];
+  r[0].lv_in_bufs[idx] = "";
+  r[0].lv_whats[idx] = what_c;
+  r[0].lv_running[idx] = false;
+  r[0].lv_replied[idx] = false;
+  r[0].lv_ended[idx] = false;
+  r[0].lv_killed[idx] = false;
+  r[0].lv_began_ns[idx] = cxhost_clock_monotonic();
+  r[0].lv_replied_ns[idx] = 0;
+  r[0].live_cnt += 1;
+  HSV_log(mem1, ar1, r, HIO_cat3(mem1, ar1, "pid ", HIO_u64_str(mem1, ar1, cast(u64)pid), ": started"));
+  return false;
+}
+
+
+HSV_resident_accept :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, rq: [] HSV_ReqState, r: [] HSV_Resident) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  fd := cxhost_unix_accept(r[0].listener_fd, 2);
+  if fd < 0 { return false; }
+  hraw: [16] u8;
+  streams: [3] s32;
+  rcv_ok := cxhost_recv_head_bytes(fd, hraw[..], streams[..]) != 0;
+  hc := ifx rcv_ok then DRV_check_client_head(cast(string)hraw[..]) else DRV_HeadCheck.{};
+  head_ok := hc.ok;
+  payload := "";
+  if head_ok && hc.length > 0 {
+    pb := HIO_bytes(mem1, ar1, cast(int)hc.length);
+    if ar1[0].need_grow || cxhost_read_fd_exact(fd, pb) != cast(s64)hc.length {
+      head_ok = false;
+    } else {
+      payload = cast(string)pb;
+    }
+  }
+  args_s := HIO_strs(mem1, ar1, 4096);
+  envs_s := HIO_strs(mem1, ar1, 4096);
+  rr := ifx head_ok && hc.kind == 1 && !ar1[0].need_grow then DRV_decode_run_req(payload, args_s, envs_s) else DRV_RunReq.{};
+  same_b := ifx rr.ok then HSV_same_binary(mem0, ar0, mem1, ar1, r, rr.exe) else false;
+  dec := DRV_accept_decide(head_ok, hc.kind, rr.ok, streams[0] >= 0, same_b, r[0].draining, cast(u64)r[0].live_cnt, cast(u64)r[0].wait_cnt, r[0].cap);
+  if dec.action == 0 {
+    rep := [1] u8.['R'];
+    _ = cxhost_write_fd(fd, rep[..]);
+    _ = cxhost_close_fd(fd);
+    HSV_close3(streams[0], streams[1], streams[2]);
+    HSV_log(mem1, ar1, r, HIO_cat2(mem1, ar1, "refused: ", dec.why));
+    return false;
+  }
+  if dec.action == 1 || dec.action == 2 {
+    txt := HSV_resident_status_text(mem1, ar1, bk, r);
+    if txt.count > 0 { _ = HSV_write_str_fd(fd, txt); }
+    if dec.action == 2 {
+      r[0].stop = true;
+      r[0].draining = true;
+      if r[0].listener_fd >= 0 { _ = cxhost_close_fd(r[0].listener_fd); r[0].listener_fd = -1; }
+      _ = cxhost_unlink_bytes(HIO_str_to_bytes(mem1, ar1, r[0].sock_path));
+      _ = cxhost_unlink_bytes(HIO_str_to_bytes(mem1, ar1, HIO_cat2(mem1, ar1, r[0].dir, "/pid")));
+      if r[0].lock_fd >= 0 { _ = cxhost_close_fd(r[0].lock_fd); r[0].lock_fd = -1; }
+    }
+    _ = cxhost_close_fd(fd);
+    HSV_close3(streams[0], streams[1], streams[2]);
+    return false;
+  }
+  wbuf: [512] u8;
+  wr := DRV_format_what(args_s[0..<rr.argc], wbuf[..]);
+  what := ifx wr.ok then cast(string)wbuf[0..<wr.written] else "";
+  if dec.action == 3 {
+    qb := [1] u8.['Q'];
+    if r[0].wait_cnt >= r[0].wt_clients.count || cxhost_write_fd(fd, qb[..]) != 1 {
+      _ = cxhost_close_fd(fd);
+      HSV_close3(streams[0], streams[1], streams[2]);
+      return false;
+    }
+    pay_c := HIO_dup_str(mem0, ar0, payload);
+    wht_c := HIO_dup_str(mem0, ar0, what);
+    if ar0[0].need_grow {
+      ar0[0].need_grow = false;
+      _ = cxhost_close_fd(fd);
+      HSV_close3(streams[0], streams[1], streams[2]);
+      return false;
+    }
+    wi := r[0].wait_cnt;
+    r[0].wt_clients[wi] = fd;
+    r[0].wt_s0[wi] = streams[0]; r[0].wt_s1[wi] = streams[1]; r[0].wt_s2[wi] = streams[2];
+    r[0].wt_payloads[wi] = pay_c;
+    r[0].wt_whats[wi] = wht_c;
+    r[0].wait_cnt += 1;
+    r[0].queued_total += 1;
+    return false;
+  }
+  return HSV_resident_start(mem0, ar0, mem1, ar1, bk, rq, r, fd, streams[0], streams[1], streams[2], payload, what);
+}
+
+HSV_resident_step :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, rq: [] HSV_ReqState, r: [] HSV_Resident) -> int #effects(clock, foreign, io, reads, writes, traps) {
+  nfds := 2 + 2 * r[0].live_cnt + r[0].wait_cnt;
+  fds := HIO_s32s(mem1, ar1, nfds);
+  rdy := HIO_bytes(mem1, ar1, nfds);
+  if ar1[0].need_grow { ar1[0].need_grow = false; return -1; }
+  fds[0] = r[0].listener_fd;
+  fds[1] = r[0].wake_fd;
+  for i: 0..<r[0].live_cnt {
+    fds[2 + 2 * i] = r[0].lv_reports[i];
+    fds[2 + 2 * i + 1] = r[0].lv_clients[i];
+  }
+  wbase := 2 + 2 * r[0].live_cnt;
+  for i: 0..<r[0].wait_cnt { fds[wbase + i] = r[0].wt_clients[i]; }
+  for i: 0..<nfds { rdy[i] = 0; }
+  ready := cxhost_poll_in_bytes(fds, rdy, 1000);
+  if ready == -2 { return -1; }
+  if ready > 0 && rdy[1] != 0 && cxhost_resident_wake_drain() != 0 { r[0].stop = true; }
+  for i: 0..<r[0].live_cnt {
+    if ready > 0 && r[0].lv_reports[i] >= 0 && rdy[2 + 2 * i] != 0 {
+      _ = HSV_resident_read(mem0, ar0, mem1, ar1, bk, r, i);
+    }
+  }
+  now_ns := cxhost_clock_monotonic();
+  for i: 0..<r[0].live_cnt {
+    if r[0].lv_replied[i] && r[0].lv_replied_ns[i] == 0 { r[0].lv_replied_ns[i] = now_ns; }
+    age_ms := DR_clock_delta_ns(r[0].lv_began_ns[i], now_ns) / 1000000;
+    rep_ms := ifx r[0].lv_replied[i] then DR_clock_delta_ns(r[0].lv_replied_ns[i], now_ns) / 1000000 else 0;
+    wd := DRV_live_watchdog(r[0].lv_replied[i], r[0].lv_killed[i], age_ms, rep_ms, r[0].timeout_sec);
+    if wd == 1 {
+      if r[0].lv_clients[i] >= 0 {
+        rep: [5] u8;
+        _ = DRV_encode_done_timeout(cast,trunc(u32)r[0].timeout_sec, rep[..]);
+        _ = cxhost_write_fd(r[0].lv_clients[i], rep[..]);
+        _ = cxhost_close_fd(r[0].lv_clients[i]);
+        r[0].lv_clients[i] = -1;
+      }
+      r[0].timed_out += 1;
+      r[0].lv_killed[i] = true;
+      HSV_kill_group(r[0].lv_pids[i]);
+      continue;
+    }
+    if wd == 2 {
+      r[0].lingered += 1;
+      r[0].lv_killed[i] = true;
+      HSV_kill_group(r[0].lv_pids[i]);
+      continue;
+    }
+    if r[0].lv_killed[i] || ready <= 0 || r[0].lv_clients[i] < 0 || rdy[2 + 2 * i + 1] == 0 { continue; }
+    if r[0].lv_reports[i] >= 0 { _ = HSV_resident_read(mem0, ar0, mem1, ar1, bk, r, i); }
+    if r[0].lv_clients[i] < 0 { continue; }
+    pk := cxhost_peek_state(r[0].lv_clients[i]);
+    if pk > 0 { cxhost_sleep_ms(1); continue; }
+    if pk == 0 { continue; }
+    _ = cxhost_close_fd(r[0].lv_clients[i]);
+    r[0].lv_clients[i] = -1;
+    r[0].lv_killed[i] = true;
+    HSV_kill_group(r[0].lv_pids[i]);
+  }
+  wi := r[0].wait_cnt - 1;
+  while ready > 0 && wi >= 0 {
+    if rdy[wbase + wi] != 0 {
+      _ = cxhost_close_fd(r[0].wt_clients[wi]);
+      HSV_close3(r[0].wt_s0[wi], r[0].wt_s1[wi], r[0].wt_s2[wi]);
+      HSV_erase_wait(r, wi);
+    }
+    wi -= 1;
+  }
+  HSV_resident_reap(mem0, ar0, mem1, ar1, bk, r);
+  while r[0].wait_cnt > 0 && cast(u64)r[0].live_cnt < r[0].cap {
+    wc := r[0].wt_clients[0];
+    ws0 := r[0].wt_s0[0]; ws1 := r[0].wt_s1[0]; ws2 := r[0].wt_s2[0];
+    wp := r[0].wt_payloads[0]; ww := r[0].wt_whats[0];
+    HSV_erase_wait(r, 0);
+    if HSV_resident_start(mem0, ar0, mem1, ar1, bk, rq, r, wc, ws0, ws1, ws2, wp, ww) { return 1; }
+  }
+  if ready > 0 && r[0].listener_fd >= 0 && rdy[0] != 0 {
+    if HSV_resident_accept(mem0, ar0, mem1, ar1, bk, rq, r) { return 1; }
+  }
+  if r[0].live_cnt > 0 || r[0].wait_cnt > 0 { r[0].active_ns = now_ns; }
+  idle_el := DR_clock_delta_ns(r[0].active_ns, now_ns) / 1000000000;
+  bin_el := DR_clock_delta_ns(r[0].bin_chk_ns, now_ns) / 1000000000;
+  hk := DRV_housekeep(cast(u64)r[0].live_cnt, cast(u64)r[0].wait_cnt, r[0].draining, idle_el, r[0].idle_sec, bin_el);
+  if hk.exit_now { return -1; }
+  if hk.check_binary {
+    r[0].bin_chk_ns = now_ns;
+    if !HSV_same_binary(mem0, ar0, mem1, ar1, r, r[0].own_exe) {
+      if r[0].live_cnt == 0 && r[0].wait_cnt == 0 { return -1; }
+      r[0].draining = true;
+      _ = cxhost_close_fd(r[0].listener_fd);
+      r[0].listener_fd = -1;
+      _ = cxhost_unlink_bytes(HIO_str_to_bytes(mem1, ar1, r[0].sock_path));
+      _ = cxhost_unlink_bytes(HIO_str_to_bytes(mem1, ar1, HIO_cat2(mem1, ar1, r[0].dir, "/pid")));
+      _ = cxhost_close_fd(r[0].lock_fd);
+      r[0].lock_fd = -1;
+    }
+  }
+  return ifx r[0].stop then -1 else 0;
+}
+
+HSV_resident_main :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, rq: [] HSV_ReqState, dir_in: string) -> int #effects(clock, foreign, io, reads, writes, traps) {
+  if !HSV_init_bank(mem0, ar0, bk) { return -2; }
+  own := HIO_exe_path(mem0, ar0);
+  img_rf := HIO_read_file(mem0, ar0, own);
+  dir_c := HIO_dup_str(mem0, ar0, dir_in);
+  sock_c := HIO_cat2(mem0, ar0, dir_c, "/s");
+  lv_cap := 256;
+  wt_cap := 512;
+  now0 := cxhost_clock_monotonic();
+  r: [1] HSV_Resident;
+  r[0] = HSV_Resident.{
+    dir = dir_c, sock_path = sock_c, own_exe = own, image = img_rf.val,
+    limit_bytes = DRV_env_u64(HIO_getenv_or(mem1, ar1, "COAX_SERVE_MEMORY_MB", ""), 4096) << 20,
+    idle_sec = DRV_env_u64(HIO_getenv_or(mem1, ar1, "COAX_SERVE_IDLE", ""), 900),
+    timeout_sec = DRV_env_u64(HIO_getenv_or(mem1, ar1, "COAX_SERVE_TIMEOUT", ""), 3600),
+    began_ns = now0, active_ns = now0, bin_chk_ns = now0,
+    lv_pids = HIO_s32s(mem0, ar0, lv_cap), lv_clients = HIO_s32s(mem0, ar0, lv_cap),
+    lv_reports = HIO_s32s(mem0, ar0, lv_cap), lv_in_bufs = HIO_strs(mem0, ar0, lv_cap),
+    lv_whats = HIO_strs(mem0, ar0, lv_cap), lv_running = HIO_bools(mem0, ar0, lv_cap),
+    lv_replied = HIO_bools(mem0, ar0, lv_cap), lv_ended = HIO_bools(mem0, ar0, lv_cap),
+    lv_killed = HIO_bools(mem0, ar0, lv_cap), lv_began_ns = HIO_u64s(mem0, ar0, lv_cap),
+    lv_replied_ns = HIO_u64s(mem0, ar0, lv_cap),
+    wt_clients = HIO_s32s(mem0, ar0, wt_cap), wt_s0 = HIO_s32s(mem0, ar0, wt_cap),
+    wt_s1 = HIO_s32s(mem0, ar0, wt_cap), wt_s2 = HIO_s32s(mem0, ar0, wt_cap),
+    wt_payloads = HIO_strs(mem0, ar0, wt_cap), wt_whats = HIO_strs(mem0, ar0, wt_cap),
+    ver_paths = HIO_strs(mem0, ar0, 16), ver_ids = HIO_strs(mem0, ar0, 16)
+  };
+  if ar0[0].need_grow || ar1[0].need_grow { return -2; }
+  j_raw := DRV_env_u64(HIO_getenv_or(mem1, ar1, "COAX_SERVE_JOBS", ""), cxhost_available_cores());
+  r[0].cap = ifx j_raw >= 1 then j_raw else 1;
+  _ = cxhost_mkdir_p_bytes(HIO_str_to_bytes(mem1, ar1, dir_c), 448);
+  if !img_rf.ok || img_rf.val.count == 0 || HSV_serve_dir_of_image(mem1, ar1, img_rf.val) != dir_c || sock_c.count >= cast(int)cxhost_unix_path_cap() {
+    HIO_err_ln3(mem1, ar1, "coax serve: '", dir_c, "' is not this compiler's resident directory");
+    return 1;
+  }
+  empty_u8: [1] u8;
+  r[0].lock_fd = cxhost_token_try_lock_bytes(HIO_str_to_bytes(mem1, ar1, HIO_cat2(mem1, ar1, dir_c, "/lock")), empty_u8[0..<0]);
+  if r[0].lock_fd < 0 { return 0; }
+  HSV_log_open(mem1, ar1, r[..], true);
+  r[0].listener_fd = cxhost_unix_listen_bytes(HIO_str_to_bytes(mem1, ar1, sock_c));
+  if r[0].listener_fd < 0 { return 1; }
+  r[0].wake_fd = cxhost_resident_signals_init();
+  if r[0].wake_fd < 0 { return 1; }
+  _ = HIO_write_file(mem1, ar1, HIO_cat2(mem1, ar1, dir_c, "/pid"), HIO_cat2(mem1, ar1, HIO_u64_str(mem1, ar1, cast(u64)cxhost_getpid_self()), "\n"), 384);
+  saved_ar1 := ar1[0];
+  while !r[0].stop {
+    ar1[0] = saved_ar1;
+    step := HSV_resident_step(mem0, ar0, mem1, ar1, bk, rq, r[..]);
+    if step == 1 { return -999; }
+    if step < 0 { break; }
+  }
+  ar1[0] = saved_ar1;
+  for i: 0..<r[0].live_cnt { HSV_kill_group(r[0].lv_pids[i]); }
+  for i: 0..<r[0].wait_cnt {
+    rep := [1] u8.['R'];
+    _ = cxhost_write_fd(r[0].wt_clients[i], rep[..]);
+    _ = cxhost_close_fd(r[0].wt_clients[i]);
+    HSV_close3(r[0].wt_s0[i], r[0].wt_s1[i], r[0].wt_s2[i]);
+  }
+  if !r[0].draining {
+    _ = cxhost_unlink_bytes(HIO_str_to_bytes(mem1, ar1, sock_c));
+    _ = cxhost_unlink_bytes(HIO_str_to_bytes(mem1, ar1, HIO_cat2(mem1, ar1, dir_c, "/pid")));
+  }
+  return 0;
+}
+
+HSV_client_run :: (mem1: CDRV_HostMem, ar1: [] HIO_Alloc, args: [] const string) -> HSV_Outcome #effects(foreign, io, reads, writes, traps) {
+  exe := HIO_exe_path(mem1, ar1);
+  dir := HSV_serve_dir_for_exe(mem1, ar1, exe);
+  if ar1[0].need_grow || dir.count == 0 { return HSV_Outcome.{}; }
+  sock_b := HIO_str_to_bytes(mem1, ar1, HIO_cat2(mem1, ar1, dir, "/s"));
+  if ar1[0].need_grow { return HSV_Outcome.{}; }
+  fd := cxhost_unix_connect_bytes(sock_b);
+  if fd < 0 {
+    exb := HIO_str_to_bytes(mem1, ar1, exe);
+    drb := HIO_str_to_bytes(mem1, ar1, dir);
+    if !ar1[0].need_grow { _ = cxhost_spawn_daemon_bytes(exb, drb); }
+    return HSV_Outcome.{};
+  }
+  cwd := HIO_getcwd(mem1, ar1);
+  envs := HSV_env_strings(mem1, ar1);
+  if ar1[0].need_grow || cwd.count == 0 { _ = cxhost_close_fd(fd); return HSV_Outcome.{}; }
+  mask := cast(u32)cxhost_umask_op(0, 0);
+  cap := 4096;
+  payload := mem1.bytes[0..<0];
+  for _att: 0..<10 {
+    pb := HIO_bytes(mem1, ar1, cap);
+    if ar1[0].need_grow { _ = cxhost_close_fd(fd); return HSV_Outcome.{}; }
+    er := DRV_encode_run_req(exe, cwd, mask, 0, args, envs, pb);
+    if !er.overflow {
+      if !er.ok { _ = cxhost_close_fd(fd); return HSV_Outcome.{}; }
+      payload = pb[0..<er.written];
+      break;
+    }
+    cap *= 2;
+  }
+  _ = cxhost_set_sock_timeout(fd, 0, 5);
+  head: [16] u8;
+  _ = DRV_encode_head(1, cast(u64)payload.count, head[..]);
+  reply: [1] u8;
+  sent := cxhost_send_head_bytes(fd, head[..], 1) != 0 &&
+          cxhost_write_fd(fd, payload) == payload.count &&
+          cxhost_read_fd_exact(fd, reply[..]) == 1;
+  if sent && reply[0] == 'Q' {
+    wsec := DRV_env_u64(HIO_getenv_or(mem1, ar1, "COAX_SERVE_WAIT", ""), 900);
+    _ = cxhost_set_sock_timeout(fd, 0, cast(s32)wsec);
+    sent = cxhost_read_fd_exact(fd, reply[..]) == 1;
+  }
+  if !sent || reply[0] != 'A' { _ = cxhost_close_fd(fd); return HSV_Outcome.{}; }
+  _ = cxhost_set_sock_timeout(fd, 0, 0);
+  go := [1] u8.['G'];
+  done: [5] u8;
+  ans := cxhost_write_fd(fd, go[..]) == 1 && cxhost_read_fd_exact(fd, done[..]) == 5;
+  _ = cxhost_close_fd(fd);
+  oc := DRV_decode_client_done(ans, cast(string)done[..], 13, 2, 15, 1);
+  if oc.kind == 0 { return HSV_Outcome.{handled = true, status = oc.status}; }
+  if oc.kind == 1 {
+    HIO_err_ln3(mem1, ar1, "coax: stopped after ", HIO_u64_str(mem1, ar1, cast(u64)oc.timeout_sec), " s, the resident compiler's limit for one command (COAX_SERVE_TIMEOUT)");
+    return HSV_Outcome.{handled = true, status = 124};
+  }
+  if oc.kind == 2 {
+    _ = cxhost_kill_pid(cxhost_getpid_self(), cast(s32)oc.signal_num);
+    cxhost_exit_now(cast(s32)(128 + oc.signal_num));
+  }
+  empty_u8: [1] u8;
+  _ = cxhost_pwrite_trunc_fd(-2, empty_u8[0..<0]);
+  HIO_err(mem1, ar1, "coax: the resident compiler's request ended without a result; running the command again without it\n");
+  return HSV_Outcome.{};
+}
+
+HSV_ask :: (mem1: CDRV_HostMem, ar1: [] HIO_Alloc, kind: u32) -> int #effects(foreign, io, reads, writes, traps) {
+  dir := HSV_serve_dir_for_exe(mem1, ar1, HIO_exe_path(mem1, ar1));
+  fd: s32 = -1;
+  if dir.count > 0 {
+    sb := HIO_str_to_bytes(mem1, ar1, HIO_cat2(mem1, ar1, dir, "/s"));
+    if !ar1[0].need_grow { fd = cxhost_unix_connect_bytes(sb); }
+  }
+  if fd < 0 {
+    HIO_out(mem1, ar1, "coax serve: no resident is running for this compiler\n");
+    return ifx kind == 2 then 1 else 0;
+  }
+  head: [16] u8;
+  _ = DRV_encode_head(kind, 0, head[..]);
+  if cxhost_send_head_bytes(fd, head[..], 0) == 0 { _ = cxhost_close_fd(fd); return 1; }
+  buf: [1024] u8;
+  for _it: 0..<4096 {
+    n := cxhost_read_fd_some(fd, buf[..], 0);
+    if n <= 0 { break; }
+    _ = cxhost_write_fd(1, buf[0..<cast(int)n]);
+  }
+  _ = cxhost_close_fd(fd);
+  if kind == 3 { HIO_out(mem1, ar1, "coax serve: stopped\n"); }
+  return 0;
+}
+
+HSV_try_or_dispatch :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc, bk: [] HSV_MemoBank, rq: [] HSV_ReqState, args: [] const string) -> HSV_Outcome #effects(clock, foreign, io, reads, writes, traps) {
+  if rq[0].in_request { return HSV_Outcome.{}; }
+  ev := HIO_getenv(mem1, ar1, "COAX_SERVE");
+  off := ev.ok && DRV_is_off(ev.val);
+  act := DRV_parse_cli(args, off);
+  if act.kind == 0 { return HSV_Outcome.{}; }
+  if act.kind == 1 { return HSV_client_run(mem1, ar1, args); }
+  if act.kind == 2 {
+    HIO_err(mem1, ar1, "coax serve: off (COAX_SERVE=0, or the build-only stage0)\n");
+    return HSV_Outcome.{handled = true, status = 1};
+  }
+  if act.kind == 3 {
+    rc := HSV_resident_main(mem0, ar0, mem1, ar1, bk, rq, act.arg);
+    if rc == -999 { return HSV_Outcome.{handled = false, status = 0}; }
+    if rc == -2 { return HSV_Outcome.{handled = true, status = -2}; }
+    return HSV_Outcome.{handled = true, status = rc};
+  }
+  if act.kind == 4 || act.kind == 5 {
+    return HSV_Outcome.{handled = true, status = HSV_ask(mem1, ar1, ifx act.kind == 4 then cast(u32)2 else cast(u32)3)};
+  }
+  if act.kind == 6 {
+    exe := HIO_exe_path(mem1, ar1);
+    dir := HSV_serve_dir_for_exe(mem1, ar1, exe);
+    if dir.count == 0 {
+      HIO_err(mem1, ar1, "coax serve: nowhere to keep a resident (set HOME or COAX_SERVE_DIR)\n");
+      return HSV_Outcome.{handled = true, status = 1};
+    }
+    exb := HIO_str_to_bytes(mem1, ar1, exe);
+    drb := HIO_str_to_bytes(mem1, ar1, dir);
+    if !ar1[0].need_grow { _ = cxhost_spawn_daemon_bytes(exb, drb); }
+    HIO_out(mem1, ar1, HIO_cat3(mem1, ar1, "coax serve: started in ", dir, "\n"));
+    return HSV_Outcome.{handled = true, status = 0};
+  }
+  HIO_err(mem1, ar1, "usage: coax serve [status|start|stop]\n");
+  return HSV_Outcome.{handled = true, status = 2};
+}

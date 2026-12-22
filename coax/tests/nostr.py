@@ -33,7 +33,10 @@ class CoaxNostrTests(unittest.TestCase):
         self.assertEqual(data,before)
         return result
     def test_canonical_source_event_fixture(self):
-        data=(ROOT/'proto/nostr/fixtures/owner-attested.event.pb').read_bytes()
+        fixture=ROOT/'proto/nostr/fixtures/owner-attested.event.pb'
+        if not fixture.is_file():
+            self.skipTest('standalone coax checkout: proto fixture absent')
+        data=fixture.read_bytes()
         self.assertEqual(self.kind(data),1)
         self.assertEqual(self.kind(data+b'\xf8\x07\x00'),1) # Unknown protobuf field retained by caller.
         self.assertEqual(self.kind(data[:-1]),-1)

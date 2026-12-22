@@ -183,8 +183,8 @@ EVE_shrink_forall_failure :: (
   }
 
   rep_off := bs[0].pos;
-  setup_buf: [2048]u8;
-  binds_buf: [2048]u8;
+  setup_buf: [16384]u8;
+  binds_buf: [16384]u8;
   EVS_build_forall_repro(st[0].text_buf, bs[..], setup_buf[..], binds_buf[..], nodes, types, st[0].storages, st[0].slots_buf, st[0].strs, st[0].str_bytes, st[0].src_text, check_id, cur_vals);
   st[0].text_pos = bs[0].pos;
   out[0].repro_off = rep_off;
@@ -280,7 +280,7 @@ EVE_run_check_state :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_S
 
   if sampled {
     np := AG_list_count(nodes, nodes[pid].head, nodes.count);
-    if np > 64 || types.count > 4096 {
+    if np > 64 || types.count > 16384 {
       st[0].overflow = true;
       st[0].failed = true;
       return EVE_finish_check_out(st, out[..]);
@@ -289,7 +289,7 @@ EVE_run_check_state :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_S
     lo_b: [64]s64;
     hi_b: [64]s64;
     ew_tmp: [256]u64;
-    vis_s: [4096]bool;
+    vis_s: [16384]bool;
     stk_s: [256]int;
     prm := nodes[pid].head;
     idx := 0;
@@ -370,14 +370,14 @@ EVE_run_check_state :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_S
     return EVE_finish_check_out(st, out[..]);
   }
 
-  doms: [64]EVL_FD_Domain;
-  enum_words: [1024]u64;
+  doms: [256]EVL_FD_Domain;
+  enum_words: [2048]u64;
   dcnt: [1]int;
   total: [1]u64;
   if !EVE_domains(nodes, types, st, check_id, enum_words[..], doms[..], dcnt[..], total[..]) {
     return EVE_finish_check_out(st, out[..]);
   }
-  words: [64]u64;
+  words: [256]u64;
   ord: u64 = 0;
   while ord < total[0] && !st[0].failed {
     rc := EVL_fd_tuple(doms[0..<dcnt[0]], enum_words[..], ord, words[0..<dcnt[0]]);
@@ -415,10 +415,10 @@ EVE_run_check_state :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_S
       out[0].msg_off = st[0].msg_off;
       out[0].msg_len = st[0].msg_len;
       if forall && dcnt[0] != 0 && !st[0].steps_exceeded && st[0].limit_kind == EVE_LIM_NONE && !st[0].overflow {
-        cur_vals: [64]EVM_Val;
-        has_b: [64]bool;
-        lo_b: [64]s64;
-        hi_b: [64]s64;
+        cur_vals: [256]EVM_Val;
+        has_b: [256]bool;
+        lo_b: [256]s64;
+        hi_b: [256]s64;
         prm = nodes[pid].head;
         for i: 0..<dcnt[0] {
           cur_vals[i] = EVM_Val.{type = nodes[prm].type, bits = words[i]};
@@ -431,7 +431,7 @@ EVE_run_check_state :: (nodes: [] AG_Node, types: [] const AG_Type, st: [] EVE_S
         }
         EVE_shrink_forall_failure(nodes, types, st, check_id, cur_vals[0..<dcnt[0]], has_b[0..<dcnt[0]], lo_b[0..<dcnt[0]], hi_b[0..<dcnt[0]], out[..]);
       } else if forall && !st[0].overflow {
-        cur_vals: [64]EVM_Val;
+        cur_vals: [256]EVM_Val;
         prm = nodes[pid].head;
         for i: 0..<dcnt[0] {
           cur_vals[i] = EVM_Val.{type = nodes[prm].type, bits = words[i]};
@@ -1408,7 +1408,7 @@ EVE_probe_scalar_proc_c :: (
   comm_p: [16]int;
   ast_stk: [64]int;
   ns: [240]AG_Node;
-  ts: [4098]AG_Type;
+  ts: [16386]AG_Type;
 
   ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
   ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1};
@@ -1438,10 +1438,10 @@ EVE_probe_scalar_proc_c :: (
   #assert !r65.passed && r65.capacity_exceeded;
   st[0].overflow = false; st[0].failed = false; st[0].text_pos = 4; st[0].cost_count = 0;
   ns[163].next = 0; // 64 params!
-  r4097 := EVE_run_check_state(ns[..], ts[0..<4097], st[..], 5);
+  r4097 := EVE_run_check_state(ns[..], ts[0..<16385], st[..], 5);
   #assert !r4097.passed && r4097.capacity_exceeded;
   st[0].overflow = false; st[0].failed = false; st[0].text_pos = 4; st[0].cost_count = 0;
-  r64 := EVE_run_check_state(ns[..], ts[0..<4096], st[..], 5);
+  r64 := EVE_run_check_state(ns[..], ts[0..<16384], st[..], 5);
   #assert r64.passed && r64.cases == 1 && costs[0].key_kind == 6 && cast(string)tbuf[costs[0].what_off ..< costs[0].what_off + costs[0].what_len] == "#forall 's65' itself";
   // Default c.b == 0 runs 256 cases!
   ns[6] = AG_Node.{kind = AG_TAG_PARAM, name = "b0", type = 2};
@@ -2043,7 +2043,7 @@ EVE_probe_scalar_proc_c :: (
   comm_p: [16]int;
   ast_stk: [32]int;
   ns: [120]AG_Node;
-  ts: [4098]AG_Type;
+  ts: [16386]AG_Type;
 
   ts[1] = AG_Type.{kind = AG_KIND_VOID, name = "void"};
   ts[2] = AG_Type.{kind = AG_KIND_BOOL, name = "bool", bits = 1, decl = 2}; // decl=2 tests t.kind == AG_KIND_ENUM && t.decl != 0!
@@ -2190,7 +2190,7 @@ EVE_probe_scalar_proc_c :: (
   _ = EVE_run_check_state(ns[..], ts[0..<24], st[..], 117);
   #assert st[0].failed && st[0].overflow;
   ns[113].next = 0; st[0].failed = false; st[0].overflow = false;
-  _ = EVE_run_check_state(ns[..], ts[0..<4097], st[..], 117);
+  _ = EVE_run_check_state(ns[..], ts[0..<16385], st[..], 117);
   #assert st[0].failed && st[0].overflow;
   st[0].failed = false; st[0].overflow = false;
 

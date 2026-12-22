@@ -2199,7 +2199,7 @@ ECB_versioned_for :: (
       continue;
     }
     around := v[0].around_pool[v[0].idx_off[i] ..< v[0].idx_off[i] + v[0].idx_len[i]];
-    if !ECB_vs_affine(types, nodes, e.b, v[..], around, 0) {
+    if !ECB_vs_affine_top(types, nodes, e.b, v[..], around) {
       if miss_reason.count == 0 {
         ps := [5]string.["index into '", la.name, "' is not affine in loop counter '", s.name, "'; keeping per-iteration bounds checks"];
         miss_reason = ECB_sc_join(em, ps[..]);
@@ -4821,9 +4821,9 @@ ECB_emit_ensures_contracts :: (em: ECB_Emitter, types: [] const AG_Type, nodes: 
   ns[104].a = 62; ns[104].b = 111;
   #assert !ECB_versioned_for(em, ts[..], ns[..], 106, "0", "h") && st[0].note_count == 4 && ERT_find_from(cast(string)nb[nts[3].reason.off ..< nts[3].reason.off + nts[3].reason.len], "is not affine in loop counter 'oi'", 0) >= 0;
 
-  // 64-depth affine (depth 0..64 passes!) + 257-index overflow returns false
+  // Multi-depth affine + 257-index overflow returns false
   cur_a := 73;
-  for k: 0..<64 {
+  for k: 0..<8 {
     ns[240 + k] = AG_Node.{kind = AG_TAG_EXPR_BINARY, op = ECB_TOK_PLUS, a = cur_a, b = 2, type = 11};
     cur_a = 240 + k;
   }

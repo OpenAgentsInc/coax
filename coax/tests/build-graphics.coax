@@ -1,33 +1,91 @@
 // Iteration image only, never publication: the trusted compiler emits the
-// complete authored module, then the host C/C++ compilers link the driver.
+// complete authored pure-Coax CLI driver, then the host C11 compiler links it.
 #import "Basic";
 #load "../lib/sys/tool.coax";
 #load "../lib/sys/fs.coax";
 #load "../lib/sys/proc.coax";
 
-bg_run :: (args:[]string,out:[]u8)->int {
-  err:[65536]u8;r:=proc_run(args,600000,out,err[..]);
-  if r.started!=0||r.status!=0||r.cut||r.timed_out {tool_errln(cast(string)err[0..<r.err_n]);tool_errln("graphics iteration build failed or exceeded its ten-minute step bound");return -1;}
+bg_run :: (args: [] string, out: [] u8) -> int {
+  err: [65536] u8;
+  r := proc_run(args, 600000, out, err[..]);
+  if r.started != 0 || r.status != 0 || r.cut || r.timed_out {
+    tool_errln(cast(string)err[0..<r.err_n]);
+    tool_errln("graphics iteration build failed or exceeded its ten-minute step bound");
+    return -1;
+  }
   return r.out_n;
 }
-tool_main :: ()->int #export_c #effects(all) {
-  a:[1]Args;if !args_load(a[..])||args_count(a[..])!=2 {tool_errln("usage: build-graphics.coax TRUSTED_COMPILER ABS_OUT");return 2;}
-  compiler:=args_at(a[..],0);dir:=args_at(a[..],1);if !fs_mkdir(dir){return 1;}p:[4][4096]u8;
-  header:=fs_join(dir,"proto_importer.h",p[0][..]);code:=fs_join(dir,"proto_importer.c",p[1][..]);object:=fs_join(dir,"proto_importer.o",p[2][..]);out:[8388608]u8;
-  gen:=[6]string.[compiler,"c","coax/lib/compiler/compiler.coax","--library","--header",header];
-  n:=bg_run(gen[..],out[..]);if n<0||!fs_write(code,cast(string)out[0..<n]){return 1;}
-  runtime:=fs_join(dir,"proto_runtime.inc",p[3][..]);if !fs_write(runtime,""){return 1;}
-  names:=[4]string.["PROTO_CORE_SOURCE","PROTO_MEMORY_SOURCE","PROTO_IMPORTER_SOURCE","PROTO_FINGERPRINT_SOURCE"];
-  for i:0..<4 {
-    if !fs_append(runtime,"static constexpr char ")||!fs_append(runtime,names[i])||!fs_append(runtime,"[] = R\"COAX_DATA("){return 1;}
-    files:=[5]string.["coax/lib/proto/wire.coax","coax/lib/proto/memory.coax","coax/lib/proto/importer.coax","coax/lib/crypto/sha256-kernel.coax","coax/lib/proto/fingerprint.coax"];
-    for k:i..<(ifx i==3 then 5 else i+1) {n=fs_read(files[k],out[..]);if n<0||!fs_append(runtime,cast(string)out[0..<n]){return 1;}}
-    if !fs_append(runtime,")COAX_DATA\";\n"){return 1;}
+
+bg_append_c_bytes :: (path: string, raw: [] const u8) -> bool #effects(all) {
+  buf: [65536] u8;
+  p := 0;
+  col := 0;
+  for b: raw {
+    if p > 65000 {
+      if !fs_append(path, cast(string)buf[0..<p]) { return false; }
+      p = 0;
+    }
+    v := cast(int)b;
+    if v > 127 {
+      tag := "(char)";
+      for ti: 0..<tag.count { buf[p + ti] = tag[ti]; }
+      p += tag.count;
+    }
+    if v >= 100 { buf[p] = cast,trunc(u8)(48 + v / 100); p += 1; }
+    if v >= 10 { buf[p] = cast,trunc(u8)(48 + (v / 10) % 10); p += 1; }
+    buf[p] = cast,trunc(u8)(48 + v % 10);
+    buf[p + 1] = ',';
+    p += 2;
+    col += 1;
+    if col == 24 { buf[p] = '\n'; p += 1; col = 0; }
   }
-  cc:=[8]string.["cc","-std=c11","-O1","-g","-c",code,"-o",object];if bg_run(cc[..],out[..])<0{return 1;}
-  shim_p:[4096]u8;shim_o:=fs_join(dir,"host_shim.o",shim_p[..]);
-  cc_shim:=[8]string.["cc","-std=c11","-O2","-g","-c","coax/src/host_shim.c","-o",shim_o];if bg_run(cc_shim[..],out[..])<0{return 1;}
-  image_path:[4096]u8;image:=fs_join(dir,"coax",image_path[..]);
-  cxx:=[14]string.["c++","-std=c++20","-O2","-g","-Wall","-Wextra","-Wno-missing-field-initializers","-I",dir,"-o",image,"coax/src/main.cpp",object,shim_o];
-  if bg_run(cxx[..],out[..])<0{return 1;}print("Iteration compiler (not a published release): %\n",image);return 0;
+  if p > 0 && !fs_append(path, cast(string)buf[0..<p]) { return false; }
+  return true;
+}
+
+tool_main :: () -> int #export_c #effects(all) {
+  a: [1] Args;
+  if !args_load(a[..]) || args_count(a[..]) != 2 {
+    tool_errln("usage: build-graphics.coax TRUSTED_COMPILER ABS_OUT");
+    return 2;
+  }
+  compiler := args_at(a[..], 0);
+  dir := args_at(a[..], 1);
+  if !fs_mkdir(dir) { return 1; }
+  p: [6][4096] u8;
+  out: [524288] u8;
+  header := fs_join(dir, "coax-driver.h", p[0][..]);
+  code := fs_join(dir, "coax-driver.c", p[1][..]);
+  object := fs_join(dir, "coax-driver.o", p[2][..]);
+  warm_mods := [3] string.["coax/lib/compiler/driver/skeleton.coax", "coax/lib/compiler/driver/manifest.coax", "coax/lib/compiler/driver/reports.coax"];
+  for wm: warm_mods {
+    wcmd := [5] string.[compiler, "test", wm, "--library", "--release"];
+    if bg_run(wcmd[..], out[..]) < 0 { return 1; }
+  }
+  gen := [7] string.["/bin/sh", "-c", "\"$1\" c coax/lib/compiler/coax-driver.coax --library --release --header \"$2\" > \"$3\"", "sh", compiler, header, code];
+  if bg_run(gen[..], out[..]) < 0 { return 1; }
+
+  runtime := fs_join(dir, "proto_runtime.inc", p[3][..]);
+  if !fs_write(runtime, "") { return 1; }
+  names := [4] string.["PROTO_CORE_SOURCE", "PROTO_MEMORY_SOURCE", "PROTO_IMPORTER_SOURCE", "PROTO_FINGERPRINT_SOURCE"];
+  files := [5] string.["coax/lib/proto/wire.coax", "coax/lib/proto/memory.coax", "coax/lib/proto/importer.coax", "coax/lib/crypto/sha256-kernel.coax", "coax/lib/proto/fingerprint.coax"];
+  for i: 0..<4 {
+    if !fs_append(runtime, "static const char ") || !fs_append(runtime, names[i]) || !fs_append(runtime, "[] = {\n") { return 1; }
+    for k: i..<(ifx i == 3 then 5 else i + 1) {
+      rn := fs_read(files[k], out[..]);
+      if rn < 0 || !bg_append_c_bytes(runtime, out[0..<rn]) { return 1; }
+    }
+    if !fs_append(runtime, "0};\n") { return 1; }
+  }
+
+  cc_drv := [10] string.["cc", "-std=c11", "-O1", "-g", "-w", "-ffp-contract=off", "-c", code, "-o", object];
+  if bg_run(cc_drv[..], out[..]) < 0 { return 1; }
+  shim_o := fs_join(dir, "host_shim.o", p[4][..]);
+  cc_shim := [14] string.["cc", "-std=c11", "-O2", "-g", "-DCOAX_PURE_C11_DRIVER", "-DCOAX_HAS_PROTO_RUNTIME", "-I", dir, "-I", "coax/src", "-c", "coax/src/host_shim.c", "-o", shim_o];
+  if bg_run(cc_shim[..], out[..]) < 0 { return 1; }
+  image := fs_join(dir, "coax", p[5][..]);
+  cc_link := [10] string.["cc", "-std=c11", "-O1", "-g", "-o", image, shim_o, object, "-lm", "-pthread"];
+  if bg_run(cc_link[..], out[..]) < 0 { return 1; }
+  print("Iteration compiler (not a published release): %\n", image);
+  return 0;
 }

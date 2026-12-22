@@ -1,0 +1,1355 @@
+// Pure-Coax CLI driver entrypoint (R25, #34).
+// Replaces main_impl + main in coax/src/main.cpp; #loaded at the end of coax-driver.coax.
+
+CDRV_SERVE_CHILD_MAGIC :: 0x53564348;
+
+CDRV_ReportState :: struct {
+  has_memo:      bool;
+  reports_done:  bool;
+  phase_cnt:     int;
+  decl_cnt:      int;
+  gen_bytes:     u64;
+  inst_bytes:    u64;
+  artifact_path: string;
+  header_path:   string;
+}
+
+CDRV_Cli :: struct {
+  parsed: DCA_Parsed;
+  opts:   HFE_EmitOpts;
+  args:   [] string;
+  units:  [] string;
+  merges: [] string;
+  pkgs:   [] DCA_PkgEntry;
+  phases: [] DDG_TimedPhase;
+  rep:    CDRV_ReportState;
+}
+
+CDRV_fill_grow :: (a: HIO_Alloc, grow_req: [] s64) -> int #effects(writes, traps) {
+  if grow_req.count >= 3 {
+    grow_req[0] = a.grow_mem;
+    grow_req[1] = a.grow_fld;
+    grow_req[2] = a.grow_min;
+  }
+  return CDRV_NEED_GROW;
+}
+
+CDRV_push_phase :: (cli: [] CDRV_Cli, name: string, t0: u64, t1: u64) #effects(reads, writes, traps) {
+  idx := cli[0].rep.phase_cnt;
+  if idx < cli[0].phases.count {
+    cli[0].phases[idx] = DDG_TimedPhase.{name = name, ns = ifx t1 >= t0 then t1 - t0 else 0};
+    cli[0].rep.phase_cnt = idx + 1;
+  }
+}
+
+CDRV_save_serve_child :: (mem0: CDRV_HostMem, bk: [] HSV_MemoBank, rq: [] HSV_ReqState) #effects(reads, writes, traps) {
+  if mem0.ints.count < 32 || mem0.u64s.count < 8 || mem0.s32s.count < 8 || mem0.strs.count < 8 { return; }
+  mem0.ints[0] = CDRV_SERVE_CHILD_MAGIC;
+  mem0.ints[1] = bk[0].unit_cnt;
+  mem0.ints[2] = bk[0].utok_top;
+  mem0.ints[3] = bk[0].pass_cnt;
+  mem0.ints[4] = bk[0].comp_cnt;
+  mem0.u64s[0] = bk[0].unit_bytes;
+  mem0.u64s[1] = bk[0].comp_bytes;
+  mem0.s32s[0] = rq[0].orig_out;
+  mem0.s32s[1] = rq[0].orig_err;
+  mem0.s32s[2] = rq[0].cap_out;
+  mem0.s32s[3] = rq[0].cap_err;
+  mem0.s32s[4] = rq[0].report_fd;
+  mem0.s32s[5] = rq[0].client_fd;
+  mem0.strs[0] = rq[0].executable;
+  mem0.strs[1] = rq[0].ckey;
+  mem0.strs[2] = rq[0].hdr_path;
+}
+
+CDRV_restore_bank_mem0 :: (mem0: CDRV_HostMem, ar0: [] HIO_Alloc, bk: [] HSV_MemoBank, rq: [] HSV_ReqState) #effects(reads, writes, traps) {
+  ar0[0] = HIO_Alloc.{mem_idx = 0, int_pos = 32, u64_pos = 8, s32_pos = 8, str_pos = 8};
+  _ = HSV_init_bank(mem0, ar0, bk);
+  bk[0].unit_cnt = mem0.ints[1];
+  bk[0].utok_top = mem0.ints[2];
+  bk[0].pass_cnt = mem0.ints[3];
+  bk[0].comp_cnt = mem0.ints[4];
+  bk[0].unit_bytes = mem0.u64s[0];
+  bk[0].comp_bytes = mem0.u64s[1];
+  rq[0] = HSV_ReqState.{
+    in_request = true, executable = mem0.strs[0], ckey = mem0.strs[1], hdr_path = mem0.strs[2],
+    orig_out = mem0.s32s[0], orig_err = mem0.s32s[1], cap_out = mem0.s32s[2],
+    cap_err = mem0.s32s[3], report_fd = mem0.s32s[4], client_fd = mem0.s32s[5]
+  };
+}
+
+CDRV_reenter_child_mem1 :: (mem1: CDRV_HostMem, ar1: [] HIO_Alloc, rq: [] HSV_ReqState, cli: [] CDRV_Cli) #effects(foreign, io, reads, writes, traps) {
+  HSV_init_req(mem1, ar1, rq);
+  empty_u8: [1] u8;
+  if rq[0].cap_out >= 0 { _ = cxhost_pwrite_trunc_fd(rq[0].cap_out, empty_u8[0..<0]); }
+  if rq[0].cap_err >= 0 { _ = cxhost_pwrite_trunc_fd(rq[0].cap_err, empty_u8[0..<0]); }
+  cli[0].rep.has_memo = true;
+  cli[0].args = HIO_argv_strings(mem1, ar1);
+}
+
+CDRV_serve_dispatch :: (
+  mem0: CDRV_HostMem, ar0: [] HIO_Alloc, mem1: CDRV_HostMem, ar1: [] HIO_Alloc,
+  bk: [] HSV_MemoBank, rq: [] HSV_ReqState, cli: [] CDRV_Cli, status_out: [] int
+) -> bool #effects(clock, foreign, io, reads, writes, traps) {
+  if mem0.ints.count >= 32 && mem0.ints[0] == CDRV_SERVE_CHILD_MAGIC {
+    CDRV_restore_bank_mem0(mem0, ar0, bk, rq);
+    CDRV_reenter_child_mem1(mem1, ar1, rq, cli);
+    return false;
+  }
+  if mem0.ints.count >= 32 {
+    ar0[0] = HIO_Alloc.{mem_idx = 0, int_pos = 32, u64_pos = 8, s32_pos = 8, str_pos = 8};
+  }
+  args0 := HIO_argv_strings(mem1, ar1);
+  if ar1[0].need_grow { return false; }
+  sv := HSV_try_or_dispatch(mem0, ar0, mem1, ar1, bk, rq, args0);
+  if sv.handled {
+    status_out[0] = sv.status;
+    return true;
+  }
+  if ar1[0].need_grow { return false; }
+  if !rq[0].in_request {
+    cli[0].args = args0;
+    return false;
+  }
+  CDRV_save_serve_child(mem0, bk, rq);
+  ar1[0] = HIO_Alloc.{mem_idx = 1};
+  HSV_init_req(mem1, ar1, rq);
+  cli[0].rep.has_memo = true;
+  cli[0].args = HIO_argv_strings(mem1, ar1);
+  return false;
+}
+
+CDRV_flush_reports :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, cli: [] CDRV_Cli, in_status: int
+) -> int #effects(all) {
+  cli[0].rep.reports_done = true;
+  ph := cli[0].phases[0..<cli[0].rep.phase_cnt];
+  rep_ok := HEM_write_reports(
+    mem1, ar, cc_st, ds, ev_st, src, f, cli[0].opts, cli[0].parsed,
+    ph, cli[0].rep.gen_bytes, cli[0].rep.inst_bytes, cli[0].rep.decl_cnt,
+    cli[0].rep.artifact_path, cli[0].rep.header_path, in_status == 0
+  );
+  if ar[0].need_grow { return CDRV_NEED_GROW; }
+  return ifx !rep_ok && in_status == 0 then 1 else in_status;
+}
+
+CDRV_finish_exit :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, rq: [] HSV_ReqState, cli: [] CDRV_Cli, run_reports: bool, in_status: int
+) -> int #effects(all) {
+  st := in_status;
+  if !cli[0].rep.reports_done {
+    if run_reports {
+      empty_src: HSL_Source;
+      empty_f: [1] HFE_File;
+      st = CDRV_flush_reports(mem1, ar, cc_st, ds, ev_st, empty_src, empty_f[0..<0], cli, st);
+      if ar[0].need_grow || st == CDRV_NEED_GROW { return CDRV_NEED_GROW; }
+    } else {
+      HCC_finish(mem1, ar, cc_st);
+      if ar[0].need_grow { return CDRV_NEED_GROW; }
+    }
+  }
+  if rq[0].in_request {
+    HSV_child_restore_and_cache(mem1, ar, rq, st);
+    if st != 0 { HSC_report_stale_compiler(mem1, ar, ds[0].diagnostics_json); }
+    HSV_request_finish(mem1, ar, rq, st);
+    cxhost_exit_now(cast(s32)st);
+  }
+  if st != 0 { HSC_report_stale_compiler(mem1, ar, ds[0].diagnostics_json); }
+  return st;
+}
+
+CDRV_try_raw_subcmd :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, cc_st: [] HCC_State,
+  ds: [] HSL_DiagState, ev_st: [] HEV_State, args: [] const string, status_out: [] int
+) -> bool #effects(all) {
+  if args.count < 2 {
+    HIO_err(mem1, ar, DCA_usage());
+    status_out[0] = 2;
+    return true;
+  }
+  HJB_init(mem1, ar, jpool, args);
+  if ar[0].need_grow { return true; }
+  sub := args[1];
+  if sub == "compat" {
+    status_out[0] = HEM_compat_cmd(mem1, ar, jpool, cc_st, ds, ev_st, args);
+    return true;
+  }
+  if sub == "vocab" {
+    status_out[0] = HSC_vocab(mem1, ar, args);
+    return true;
+  }
+  if sub == "check-cache" {
+    status_out[0] = HCC_command(mem1, ar, cc_st, args);
+    return true;
+  }
+  if sub == "serve" {
+    HIO_err(mem1, ar, DCA_usage());
+    status_out[0] = 2;
+    return true;
+  }
+  return false;
+}
+
+CDRV_parse_cli_loop :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, ev_st: [] HEV_State, cli: [] CDRV_Cli) -> bool #effects(reads, writes, traps) {
+  ucap := 32;
+  mcap := 32;
+  pcap := 32;
+  wcap := 64;
+  for _att: 0..<10 {
+    if !HIO_require(ar, CDRV_F_DCA_PKGS, mem1.dca_pkgs.count, pcap) { return false; }
+    sblk := HIO_strs(mem1, ar, ucap + mcap);
+    wbuf := HIO_ints(mem1, ar, wcap);
+    if ar[0].need_grow { return false; }
+    p := DCA_parse(cli[0].args, sblk[0..<ucap], sblk[ucap ..< ucap + mcap], mem1.dca_pkgs[0..<pcap], wbuf);
+    if !p.overflow {
+      cli[0].parsed = p;
+      cli[0].units = sblk[0..<p.unit_count];
+      cli[0].merges = sblk[ucap ..< ucap + p.merge_count];
+      cli[0].pkgs = mem1.dca_pkgs[0..<p.pkg_count];
+      if p.worker_count > 0 {
+        ws := HIO_s32s(mem1, ar, p.worker_count);
+        if ar[0].need_grow { return false; }
+        for k: 0..<p.worker_count { ws[k] = cast,trunc(s32)wbuf[k]; }
+        ev_st[0].worker_schedule = ws;
+        ev_st[0].eval_workers = wbuf[0];
+      }
+      return true;
+    }
+    if p.unit_count >= ucap { ucap = p.unit_count * 2 + 8; } else { ucap *= 2; }
+    if p.merge_count >= mcap { mcap = p.merge_count * 2 + 8; } else { mcap *= 2; }
+    if p.pkg_count >= pcap { pcap = p.pkg_count * 2 + 8; } else { pcap *= 2; }
+    if p.worker_count >= wcap { wcap = p.worker_count * 2 + 8; } else { wcap *= 2; }
+  }
+  return false;
+}
+
+CDRV_cmd_source_digest :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, inp: string) -> int #effects(foreign, io, reads, writes, traps) {
+  d := HSC_source_digest(mem1, ar, inp);
+  if ar[0].need_grow { return 1; }
+  if d.count == 0 {
+    HIO_err_ln3(mem1, ar, "coax: no compiler sources to hash under '", inp, "/coax'");
+    return 1;
+  }
+  HIO_out(mem1, ar, HIO_cat2(mem1, ar, d, "\n"));
+  return 0;
+}
+
+CDRV_cmd_status :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, p: DCA_Parsed) -> int #effects(foreign, io, reads, writes, traps) {
+  if p.status_jobs {
+    HJB_status(mem1, ar, jpool, 1, p.json);
+    return 0;
+  }
+  HIO_out(mem1, ar, HIO_embedded(mem1, ar, ifx p.json then 1 else 2));
+  if !p.json {
+    HIO_err(mem1, ar, "\n");
+    HJB_status(mem1, ar, jpool, 2, false);
+  }
+  return 0;
+}
+
+CDRV_try_early_parsed :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, p: DCA_Parsed, status_out: [] int) -> bool #effects(all) {
+  if p.cmd == DCA_CMD_VERSION {
+    HIO_out(mem1, ar, HIO_cat2(mem1, ar, HIO_embedded(mem1, ar, 0), "\n"));
+    status_out[0] = 0;
+    return true;
+  }
+  if p.outcome == DCA_OUT_OK && p.cmd == DCA_CMD_SOURCE_DIGEST {
+    status_out[0] = CDRV_cmd_source_digest(mem1, ar, p.input);
+    return true;
+  }
+  if p.outcome == DCA_OUT_OK && p.cmd == DCA_CMD_STATUS {
+    status_out[0] = CDRV_cmd_status(mem1, ar, jpool, p);
+    return true;
+  }
+  if p.outcome == DCA_OUT_OK && p.cmd == DCA_CMD_EXPLAIN {
+    status_out[0] = HSC_explain(mem1, ar, p);
+    return true;
+  }
+  return false;
+}
+
+CDRV_apply_parsed_flags :: (jpool: [] HJB_Pool, cc_st: [] HCC_State, ds: [] HSL_DiagState, ev_st: [] HEV_State, cli: [] CDRV_Cli) #effects(reads, writes, traps) {
+  p := cli[0].parsed;
+  if p.has_near_percent {
+    ds[0].near_pct = p.near_percent;
+    ds[0].near_pct_init = true;
+  }
+  if p.has_diagnostics { ds[0].diagnostics_json = p.diagnostics_json; }
+  if p.json || p.has_diagnostics { ds[0].json_errors = p.json; }
+  if p.notes { ds[0].opt_notes = true; }
+  jpool[0].json_errors = ds[0].json_errors;
+  if p.jobs > 0 {
+    jpool[0].override_jobs = p.jobs;
+    ev_st[0].jobs_arg = cast(int)p.jobs;
+  }
+  cc_st[0].no_check_cache = p.no_check_cache;
+  ev_st[0].no_check_cache = p.no_check_cache;
+  if p.evidence_path.count > 0 { ev_st[0].evidence_path = p.evidence_path; }
+  cmd := p.cmd;
+  is_qdev := cmd == DCA_CMD_METAL || cmd == DCA_CMD_CUDA || cmd == DCA_CMD_METAL_COMPUTE || cmd == DCA_CMD_SPIRV || cmd == DCA_CMD_WGSL;
+  is_shdr := p.vertex.count > 0 || p.fragment.count > 0;
+  cli[0].opts = HFE_EmitOpts.{
+    run_steps = p.run_steps, run_steps_given = p.run_steps_given, prove_steps = p.prove_steps,
+    notes = p.notes, library = p.library || is_qdev || cmd == DCA_CMD_CHECKS_C,
+    metal = (cmd == DCA_CMD_METAL || cmd == DCA_CMD_SPIRV) && !is_shdr,
+    cuda = cmd == DCA_CMD_CUDA, metal_compute = cmd == DCA_CMD_METAL_COMPUTE, quantity_device = is_qdev,
+    freestanding = p.freestanding, no_float = p.no_float, bpf = p.bpf, goals = p.goals,
+    lock_syscalls = p.lock_syscalls, emit_sandbox_dir = p.emit_sandbox_dir, sandbox_target = p.sandbox_target,
+    split = p.split, split_unit = p.split_unit, check_slots = p.check_slots, traversal_limit = p.traversal,
+    shrink_steps = p.shrink_steps, no_shrink = p.no_shrink, target_name = p.layout_target, deps_proc = p.deps_proc
+  };
+}
+
+CDRV_resolve_profile :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, cli: [] CDRV_Cli) -> bool #effects(foreign, io, reads, writes, traps) {
+  p := cli[0].parsed;
+  if !DCA_needs_profile_resolve(p) { return true; }
+  req := CP_Request.{
+    legacy_release = p.legacy_release,
+    arithmetic = p.arithmetic, arithmetic_count = p.arithmetic_count,
+    optimization = p.optimization, optimization_count = p.optimization_count,
+    build_profile = p.build_profile, build_profile_count = p.build_profile_count,
+    debug_info = p.debug_info, debug_count = p.debug_count,
+    source_map = p.has_source_map
+  };
+  prof_cmd := DCA_profile_command(HEM_cmd_name(p.cmd), p.vertex.count > 0 || p.fragment.count > 0);
+  prof := CP_resolve(prof_cmd, req);
+  if prof.error != CP_Error.none {
+    HIO_err_ln2(mem1, ar, "coax: ", CP_message(prof.error));
+    return false;
+  }
+  cli[0].opts.wrapping = prof.arithmetic == 1;
+  cli[0].opts.optimization = cast(int)prof.optimization;
+  cli[0].opts.development = prof.development;
+  cli[0].opts.debug_info = prof.debug_info;
+  cli[0].opts.profile_identity = cast(int)prof.identity;
+  return true;
+}
+
+CDRV_resolve_and_validate :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, cli: [] CDRV_Cli, status_out: [] int) -> bool #effects(all) {
+  p := cli[0].parsed;
+  if p.outcome == DCA_OUT_USAGE {
+    HIO_err(mem1, ar, DCA_usage());
+    status_out[0] = 2;
+    return false;
+  }
+  if p.outcome != DCA_OUT_OK {
+    if p.err_msg.count > 0 { HIO_err(mem1, ar, p.err_msg); }
+    status_out[0] = p.exit_code;
+    return false;
+  }
+  if p.cmd == DCA_CMD_DEPS || p.cmd == DCA_CMD_LAYOUT {
+    t := CK_target(p.layout_target);
+    if !t.supported {
+      HIO_err_ln3(mem1, ar, HIO_cat3(mem1, ar, "coax: error[E0612]: layout target '", p.layout_target, "' is unsupported: "), t.reason, "");
+      status_out[0] = 1;
+      return false;
+    }
+  }
+  if !CDRV_resolve_profile(mem1, ar, cli) {
+    status_out[0] = 1;
+    return false;
+  }
+  if p.has_profile_report && p.profile_report_path.count > 0 {
+    cands := [5] string.[
+      p.input, p.out, p.header,
+      ifx p.has_source_map then p.source_map_path else "",
+      ifx p.has_timings_path then p.timings_path else ""
+    ];
+    for c: cands {
+      if !HEM_check_profile_disjoint1(mem1, ar, p.profile_report_path, c) {
+        status_out[0] = 1;
+        return false;
+      }
+    }
+  }
+  return !ar[0].need_grow;
+}
+
+CDRV_FePlan :: struct {
+  lib_mode:     int;
+  lib_checks:   bool;
+  capture_desc: bool;
+  run_checks:   bool;
+}
+
+CDRV_make_fe_plan :: (ds: [] HSL_DiagState, cli: [] CDRV_Cli) -> CDRV_FePlan #effects(reads, writes, traps) {
+  p := cli[0].parsed;
+  cmd := p.cmd;
+  if cmd == DCA_CMD_LIB { cli[0].opts.library = true; }
+  opts := cli[0].opts;
+  if cmd == DCA_CMD_PROVE {
+    cli[0].opts.prove_only = ifx p.has_only then p.only else "";
+    cli[0].opts.prove_verbose = !ds[0].json_errors;
+    cli[0].opts.prove_json = ds[0].json_errors && !ds[0].diagnostics_json;
+    return CDRV_FePlan.{lib_mode = ifx opts.library then 1 else 2, lib_checks = true, capture_desc = false, run_checks = false};
+  }
+  if cmd == DCA_CMD_TEST {
+    return CDRV_FePlan.{lib_mode = ifx opts.library then 1 else 2, lib_checks = false, capture_desc = false, run_checks = false};
+  }
+  if cmd == DCA_CMD_SPIRV || cmd == DCA_CMD_WGSL || cmd == DCA_CMD_CHECKS_C ||
+     (cmd == DCA_CMD_METAL && (p.vertex.count > 0 || p.fragment.count > 0)) {
+    return CDRV_FePlan.{lib_mode = 1, lib_checks = false, capture_desc = false, run_checks = true};
+  }
+  if cmd == DCA_CMD_CHECK {
+    return CDRV_FePlan.{lib_mode = ifx opts.library then 1 else 2, lib_checks = !opts.goals, capture_desc = false, run_checks = true};
+  }
+  if cmd == DCA_CMD_SCRIPT || cmd == DCA_CMD_LAYOUT || cmd == DCA_CMD_DEPS {
+    return CDRV_FePlan.{lib_mode = ifx cmd == DCA_CMD_SCRIPT then 1 else 2, lib_checks = false, capture_desc = cmd == DCA_CMD_DEPS, run_checks = true};
+  }
+  if cmd == DCA_CMD_BUILD || cmd == DCA_CMD_LIB || cmd == DCA_CMD_RUN {
+    return CDRV_FePlan.{lib_mode = ifx opts.library then 1 else 0, lib_checks = true, capture_desc = false, run_checks = true};
+  }
+  return CDRV_FePlan.{lib_mode = ifx cmd != DCA_CMD_C || opts.library then 1 else 2, lib_checks = true, capture_desc = false, run_checks = true};
+}
+
+CDRV_fe_post_load :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, rq: [] HSV_ReqState, src: HSL_Source, p: DCA_Parsed) -> bool #effects(foreign, io, reads, writes, traps) {
+  if p.has_profile_report && p.profile_report_path.count > 0 {
+    for u: 0..<src.unit_count {
+      if !HEM_check_profile_disjoint1(mem1, ar, p.profile_report_path, src.units[u].canonical) { return false; }
+    }
+    for d: 0..<src.desc_count {
+      if !HEM_check_profile_disjoint1(mem1, ar, p.profile_report_path, src.desc_paths[d]) { return false; }
+    }
+  }
+  if rq[0].in_request {
+    for d: 0..<src.desc_count {
+      rf := HIO_read_file(mem1, ar, src.desc_paths[d]);
+      if !ar[0].need_grow && rf.ok {
+        HSV_watch_file(mem1, ar, rq, src.desc_paths[d], rf.val, false);
+      }
+    }
+  }
+  return !ar[0].need_grow;
+}
+
+CDRV_fe_try_skeleton :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  bk: [] HSV_MemoBank, rq: [] HSV_ReqState, src: HSL_Source,
+  opts: HFE_EmitOpts, lib_mode: int, lib_checks: bool, run_checks: bool, allow_skel: bool, sk_out: [] HSV_SkeletonNow
+) -> int #effects(foreign, io, reads, writes, traps) {
+  can := allow_skel && rq[0].in_request && !HCC_disabled(mem1, ar, cc_st) && !HSV_skeleton_off(mem1, ar);
+  if ar[0].need_grow { return -1; }
+  if !can { return 0; }
+  np := HSL_near_percent(mem1, ar, ds);
+  sk_opts := HSV_skeleton_options(mem1, ar, src, opts, lib_mode, np, lib_checks, run_checks);
+  if ar[0].need_grow { return -1; }
+  if !HSV_skeleton_make(mem1, ar, src, sk_opts, sk_out) {
+    return ifx ar[0].need_grow then -1 else 0;
+  }
+  return HSV_skeleton_try_changed_bodies(mem1, ar, bk, rq, ds, src, opts, lib_mode, sk_out[0]);
+}
+
+CDRV_fe_parse_check_only :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState,
+  src: HSL_Source, opts: HFE_EmitOpts, lib_mode: int, f: [] HFE_File,
+  parse_ns_out: [] u64, check_ns_out: [] u64
+) -> bool #effects(all) {
+  t0 := cxhost_clock_monotonic();
+  if !HFE_parse_file(mem1, ar, ds, src, opts, f, false) { return false; }
+  t1 := cxhost_clock_monotonic();
+  parse_ns_out[0] = ifx t1 >= t0 then t1 - t0 else 0;
+  if !HFE_check_file(mem1, ar, ds, src, opts, lib_mode, false, f) { return false; }
+  t2 := cxhost_clock_monotonic();
+  check_ns_out[0] = ifx t2 >= t1 then t2 - t1 else 0;
+  return HSL_package_foreign_admit(mem1, ar, ds, src, mem1.ag_nodes[0..<f[0].ag_node_cnt], f[0].procs, f[0].generics);
+}
+
+CDRV_fe_eval_and_auth :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, cc_st: [] HCC_State,
+  ds: [] HSL_DiagState, ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File,
+  opts: HFE_EmitOpts, drop_off: int, drop_cnt: int, run_checks: bool,
+  decl_cnt_out: [] int, phase_ns_out: [] u64, phase_ran_out: [] bool
+) -> bool #effects(all) {
+  if !HFE_run_semantic_passes_timed(mem1, ar, cc_st, ds, src, f, opts, false, false, phase_ns_out[0..<2], phase_ran_out[0..<2]) { return false; }
+  if !HFE_record_tree_costs(mem1, ar, src, f, decl_cnt_out) { return false; }
+  if !f[0].has_holes {
+    te0 := cxhost_clock_monotonic();
+    ev_ok := HEV_evaluate(mem1, ar, cc_st, ds, ev_st, src, f, opts, f[0].run_steps);
+    te1 := cxhost_clock_monotonic();
+    phase_ran_out[2] = true;
+    phase_ns_out[2] = ifx te1 >= te0 then te1 - te0 else 0;
+    if !ev_ok || ar[0].need_grow { return false; }
+    ta0 := cxhost_clock_monotonic();
+    au_ok := true;
+    if run_checks && f[0].authority {
+      dropped := mem1.bools[drop_off ..< drop_off + drop_cnt];
+      au_ok = HEV_authority_checks(mem1, ar, jpool, cc_st, ds, ev_st, src, f, opts, dropped, false);
+    }
+    ta1 := cxhost_clock_monotonic();
+    phase_ran_out[3] = true;
+    phase_ns_out[3] = ifx ta1 >= ta0 then ta1 - ta0 else 0;
+    if !au_ok || ar[0].need_grow { return false; }
+  }
+  return true;
+}
+
+CDRV_admit_compile_post :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, cli: [] CDRV_Cli, with_smap: bool) -> bool #effects(foreign, io, reads, writes, traps) {
+  opts := cli[0].opts;
+  if opts.bpf {
+    if !HEM_bpf_admit(mem1, ar, ds, src, f, opts) {
+      if !ar[0].need_grow { HEM_say_errors(mem1, ar, ds); }
+      return false;
+    }
+  } else if opts.freestanding {
+    if !HEM_freestanding_admit(mem1, ar, ds, src, f, opts) {
+      if !ar[0].need_grow { HEM_say_errors(mem1, ar, ds); }
+      return false;
+    }
+  }
+  p := cli[0].parsed;
+  if with_smap && p.has_source_map && p.source_map_path.count > 0 {
+    if !HEM_emit_debug_map(mem1, ar, ds, src, f, opts, p.source_map_path) { return false; }
+  }
+  return !ar[0].need_grow;
+}
+
+CDRV_emit_opt_sandbox :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  src: HSL_Source, f: [] HFE_File, cli: [] CDRV_Cli, out_for_stem: string
+) -> bool #effects(foreign, io, reads, writes, traps) {
+  if cli[0].opts.emit_sandbox_dir.count == 0 { return true; }
+  stem := HEM_sandbox_stem(mem1, ar, cli[0].parsed.input, out_for_stem);
+  return !ar[0].need_grow && HEM_emit_sandbox_files(mem1, ar, cc_st, ds, src, f, cli[0].opts, stem);
+}
+
+CDRV_after_shader_or_checks_c :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, cli: [] CDRV_Cli
+) -> int #effects(all) {
+  p := cli[0].parsed;
+  opts := cli[0].opts;
+  t0 := cxhost_clock_monotonic();
+  rc := ifx p.cmd == DCA_CMD_CHECKS_C
+        then HEM_checks_c_cmd(mem1, ar, cc_st, ds, ev_st, src, f, opts, p)
+        else HEM_shader_cmd(mem1, ar, ds, src, f, opts, p);
+  t1 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli, "emit", t0, t1);
+  if rc == 0 && p.out.count > 0 {
+    cli[0].rep.artifact_path = p.out;
+    sz: [1] u64;
+    _ = HSV_stat_id(mem1, ar, p.out, false, sz[..]);
+    cli[0].rep.gen_bytes = sz[0];
+  }
+  return rc;
+}
+
+CDRV_after_test :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, cc_st: [] HCC_State,
+  ds: [] HSL_DiagState, ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File,
+  cli: [] CDRV_Cli, drop_off: int, drop_cnt: int
+) -> int #effects(all) {
+  p := cli[0].parsed;
+  opts := cli[0].opts;
+  only_s := ifx p.has_only then p.only else "";
+  dropped := mem1.bools[drop_off ..< drop_off + drop_cnt];
+  st := HEV_test_command(
+    mem1, ar, jpool, cc_st, ds, ev_st, src, f, opts,
+    only_s, p.list, p.steps, p.test_slots, p.profile_steps, dropped
+  );
+  if ar[0].need_grow { return 1; }
+  if !p.list && !HEM_ctir_lockstep_env(mem1, ar, cc_st, ds, ev_st, src, f, opts, "") {
+    if ar[0].need_grow { return 1; }
+    st = 1;
+    cslots := ifx p.test_slots > 0 then p.test_slots else (ifx opts.check_slots > 0 then opts.check_slots else CB_test_slot_limit());
+    csteps := ifx p.steps > 0 then p.steps else HEV_TEST_STEPS;
+    _ = HEV_write_evidence_if_set(mem1, ar, cc_st, ev_st, src, f, opts, "test", p.has_only, only_s, false, false, csteps, cslots, false, 4, "", 1);
+  }
+  return st;
+}
+
+CDRV_cmd_check_notes :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, ev_st: [] HEV_State,
+  src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts
+) #effects(all) {
+  ccnt := f[0].checks.count;
+  if ccnt > 0 {
+    all_b := HIO_bools(mem1, ar, ccnt);
+    if ar[0].need_grow { return; }
+    for i: 0..<ccnt { all_b[i] = true; }
+    _ = HEV_plan_native_binary(mem1, ar, ds, ev_st, src, f, opts, all_b, HEV_TEST_STEPS, true, false);
+    if ar[0].need_grow { return; }
+  }
+  if !opts.cuda && !opts.metal_compute && !opts.metal {
+    nopts := opts;
+    nopts.library = true;
+    env := HFE_build_ecd_env(mem1, ar, ds, src, f, nopts, false, "");
+    env.elided_counts = HEM_node_elided_counts(mem1, ar, f);
+    raw: [1] string;
+    ib: [1] u64;
+    if !ar[0].need_grow { _ = HEM_emit_c_loop(mem1, ar, ds, src, f, env, raw[..], ib[..]); }
+  }
+}
+
+CDRV_after_check :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, cli: [] CDRV_Cli
+) -> int #effects(all) {
+  if !CDRV_admit_compile_post(mem1, ar, ds, src, f, cli, true) { return 1; }
+  opts := cli[0].opts;
+  t0 := cxhost_clock_monotonic();
+  if opts.goals {
+    rep: [1] string;
+    if !HFE_goals_admit_or_report(mem1, ar, ds, src, f, opts, ds[0].json_errors, true, rep[..]) {
+      if !ar[0].need_grow { HEM_say_errors(mem1, ar, ds); }
+      return 1;
+    }
+    HEM_record_emitted(mem1, ar, f, rep[0]);
+    HIO_out(mem1, ar, rep[0]);
+  } else if opts.notes {
+    CDRV_cmd_check_notes(mem1, ar, ds, ev_st, src, f, opts);
+  }
+  t1 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli, "emit", t0, t1);
+  if ar[0].need_grow || !CDRV_emit_opt_sandbox(mem1, ar, cc_st, ds, src, f, cli, cli[0].parsed.out) { return 1; }
+  return 0;
+}
+
+CDRV_after_inspect :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  src: HSL_Source, f: [] HFE_File, cli: [] CDRV_Cli
+) -> int #effects(all) {
+  if !CDRV_admit_compile_post(mem1, ar, ds, src, f, cli, true) { return 1; }
+  p := cli[0].parsed;
+  opts := cli[0].opts;
+  t0 := cxhost_clock_monotonic();
+  rc := 1;
+  if p.cmd == DCA_CMD_SCRIPT {
+    rc = HEM_script_command(mem1, ar, ds, src, f, opts, p.script_face, p.out);
+    if rc == 0 && p.out.count > 0 { cli[0].rep.artifact_path = p.out; }
+  } else if p.cmd == DCA_CMD_DEPS {
+    rc = HEM_deps_command(mem1, ar, cc_st, ds, src, f, opts, p);
+  } else {
+    ltxt: [1] string;
+    if HEM_layout_report(mem1, ar, ds, src, f, opts, ds[0].json_errors, ltxt[..]) &&
+       HEM_write_or_stdout(mem1, ar, p.out, ltxt[0]) {
+      rc = 0;
+    }
+  }
+  t1 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli, "emit", t0, t1);
+  if rc != 0 || ar[0].need_grow || !CDRV_emit_opt_sandbox(mem1, ar, cc_st, ds, src, f, cli, "") { return 1; }
+  return 0;
+}
+
+CDRV_cmd_c_header_tail :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  rq: [] HSV_ReqState, src: HSL_Source, f: [] HFE_File, cli: [] CDRV_Cli
+) -> bool #effects(all) {
+  p := cli[0].parsed;
+  opts := cli[0].opts;
+  if p.cmd == DCA_CMD_C && p.header.count > 0 {
+    ht0 := cxhost_clock_monotonic();
+    htxt: [1] string;
+    if !HEM_emit_header(mem1, ar, ds, src, f, htxt[..]) {
+      if !ar[0].need_grow { HEM_say_errors(mem1, ar, ds); }
+      return false;
+    }
+    if !HEM_write_or_stdout(mem1, ar, p.header, htxt[0]) { return false; }
+    cli[0].rep.header_path = p.header;
+    if rq[0].in_request {
+      rq[0].has_captured_hdr = true;
+      rq[0].captured_hdr = HIO_dup_str(mem1, ar, htxt[0]);
+    }
+    ht1 := cxhost_clock_monotonic();
+    CDRV_push_phase(cli, "emit.header", ht0, ht1);
+  }
+  if p.cmd == DCA_CMD_HEADER || opts.cuda || opts.metal_compute {
+    if !CDRV_emit_opt_sandbox(mem1, ar, cc_st, ds, src, f, cli, p.out) { return false; }
+  }
+  return !ar[0].need_grow;
+}
+
+CDRV_after_c_or_header :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  rq: [] HSV_ReqState, src: HSL_Source, f: [] HFE_File, cli: [] CDRV_Cli
+) -> int #effects(all) {
+  if !CDRV_admit_compile_post(mem1, ar, ds, src, f, cli, true) { return 1; }
+  p := cli[0].parsed;
+  opts := cli[0].opts;
+  t0 := cxhost_clock_monotonic();
+  txt: [1] string;
+  ib: [1] u64;
+  ok := ifx p.cmd == DCA_CMD_HEADER
+        then HEM_emit_header(mem1, ar, ds, src, f, txt[..])
+        else HEM_emit_c(mem1, ar, cc_st, ds, src, f, opts, p.input, p.out, txt[..], ib[..]);
+  if !ok {
+    if !ar[0].need_grow && !opts.cuda && !opts.metal_compute { HEM_say_errors(mem1, ar, ds); }
+    return 1;
+  }
+  t1 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli, "emit", t0, t1);
+  if p.cmd != DCA_CMD_HEADER {
+    cli[0].rep.gen_bytes = cast(u64)txt[0].count;
+    cli[0].rep.inst_bytes = ib[0];
+  }
+  if !CDRV_cmd_c_header_tail(mem1, ar, cc_st, ds, rq, src, f, cli) || !HEM_write_or_stdout(mem1, ar, p.out, txt[0]) {
+    return 1;
+  }
+  if p.out.count > 0 { cli[0].rep.artifact_path = p.out; }
+  return 0;
+}
+
+CDRV_after_build_or_run :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, src: HSL_Source, f: [] HFE_File, cli: [] CDRV_Cli
+) -> int #effects(all) {
+  if !CDRV_admit_compile_post(mem1, ar, ds, src, f, cli, false) { return 1; }
+  p := cli[0].parsed;
+  prog_args := ifx p.has_script_args && p.script_args_start <= cli[0].args.count
+               then cli[0].args[p.script_args_start ..< cli[0].args.count]
+               else cli[0].args[0..<0];
+  gb: [1] u64;
+  ib: [1] u64;
+  ap: [1] string;
+  hp: [1] string;
+  rc := HEM_build_or_run_cmd(mem1, ar, cc_st, ds, ev_st, src, f, cli[0].opts, p, prog_args, gb[..], ib[..], ap[..], hp[..]);
+  cli[0].rep.gen_bytes = gb[0];
+  cli[0].rep.inst_bytes = ib[0];
+  cli[0].rep.artifact_path = ap[0];
+  cli[0].rep.header_path = hp[0];
+  return rc;
+}
+
+CDRV_after_verify :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, cc_st: [] HCC_State,
+  ds: [] HSL_DiagState, ev_st: [] HEV_State, src: HSL_Source,
+  f: [] HFE_File, cli: [] CDRV_Cli, drop_off: int, drop_cnt: int
+) -> int #effects(all) {
+  cmd := cli[0].parsed.cmd;
+  if cmd == DCA_CMD_PROVE { return 0; }
+  if cmd == DCA_CMD_TEST { return CDRV_after_test(mem1, ar, jpool, cc_st, ds, ev_st, src, f, cli, drop_off, drop_cnt); }
+  if cmd == DCA_CMD_CHECK { return CDRV_after_check(mem1, ar, cc_st, ds, ev_st, src, f, cli); }
+  return CDRV_after_inspect(mem1, ar, cc_st, ds, src, f, cli);
+}
+
+CDRV_after_emit :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State,
+  ds: [] HSL_DiagState, rq: [] HSV_ReqState, src: HSL_Source,
+  f: [] HFE_File, cli: [] CDRV_Cli
+) -> int #effects(all) {
+  p := cli[0].parsed;
+  cmd := p.cmd;
+  if cmd == DCA_CMD_SPIRV || cmd == DCA_CMD_WGSL ||
+     (cmd == DCA_CMD_METAL && (p.vertex.count > 0 || p.fragment.count > 0)) {
+    return HEM_shader_cmd(mem1, ar, ds, src, f, cli[0].opts, p);
+  }
+  return CDRV_after_c_or_header(mem1, ar, cc_st, ds, rq, src, f, cli);
+}
+
+CDRV_after_build :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, cc_st: [] HCC_State,
+  ds: [] HSL_DiagState, ev_st: [] HEV_State, src: HSL_Source,
+  f: [] HFE_File, cli: [] CDRV_Cli
+) -> int #effects(all) {
+  if cli[0].parsed.cmd == DCA_CMD_CHECKS_C {
+    return CDRV_after_shader_or_checks_c(mem1, ar, cc_st, ds, ev_st, src, f, cli);
+  }
+  return CDRV_after_build_or_run(mem1, ar, cc_st, ds, ev_st, src, f, cli);
+}
+
+CDRV_precheck_fe_cmd :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, ev_st: [] HEV_State, cli: [] CDRV_Cli) -> bool #effects(foreign, io, reads, writes, traps) {
+  p := cli[0].parsed;
+  if !p.has_profile_report || p.profile_report_path.count == 0 { return true; }
+  if p.cmd == DCA_CMD_TEST {
+    return HEM_check_profile_disjoint1(mem1, ar, p.profile_report_path, ev_st[0].evidence_path);
+  }
+  if p.cmd == DCA_CMD_BUILD || p.cmd == DCA_CMD_LIB {
+    b_lib := p.cmd == DCA_CMD_LIB || cli[0].opts.library;
+    pre_exe := ifx p.out.count > 0 then p.out else HIO_cat2(mem1, ar, DPL_strip_ext(p.input), ifx b_lib then ".o" else "");
+    return !ar[0].need_grow && HEM_check_build_disjoint(mem1, ar, p.profile_report_path, pre_exe);
+  }
+  return true;
+}
+
+CDRV_init_local_diag :: (ds: [] HSL_DiagState, p: DCA_Parsed) #effects(reads, writes, traps) {
+  if p.has_near_percent {
+    ds[0].near_pct = p.near_percent;
+    ds[0].near_pct_init = true;
+  }
+  if p.has_diagnostics { ds[0].diagnostics_json = p.diagnostics_json; }
+  if p.json || p.has_diagnostics { ds[0].json_errors = p.json; }
+  if p.notes { ds[0].opt_notes = true; }
+}
+
+CDRV_finish_serve_child :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, diag_json: bool, rq: [] HSV_ReqState, st: int) #effects(foreign, io, reads, writes, traps) {
+  HSV_child_restore_and_cache(mem1, ar, rq, st);
+  if st != 0 { HSC_report_stale_compiler(mem1, ar, diag_json); }
+  HSV_request_finish(mem1, ar, rq, st);
+  cxhost_exit_now(cast(s32)st);
+}
+
+CDRV_bind_child_bank :: (
+  m0_ints: [] int, m0_u64s: [] u64, m0_bools: [] bool, m0_strs: [] string,
+  has_memo: bool, bk: [] HSV_MemoBank
+) #effects(reads, writes, traps) {
+  if !has_memo || m0_ints.count < 4200 || m0_u64s.count < 7500 || m0_strs.count < 10000 || m0_bools.count < 2048 {
+    return;
+  }
+  bk[0] = HSV_MemoBank.{
+    ready = true,
+    unit_cnt = m0_ints[1], utok_top = m0_ints[2], pass_cnt = m0_ints[3], comp_cnt = m0_ints[4],
+    unit_bytes = m0_u64s[0], comp_bytes = m0_u64s[1],
+    u_hashes = m0_u64s[8..<2056], u_used = m0_u64s[2056..<4104], u_sizes = m0_u64s[4104..<6152],
+    p_used = m0_u64s[6152..<6408], c_used = m0_u64s[6408..<6920], c_sizes = m0_u64s[6920..<7432],
+    u_texts = m0_strs[8..<2056], u_decs = m0_strs[2056..<4104], u_tshas = m0_strs[4104..<6152],
+    u_tsums = m0_strs[6152..<8200], p_entries = m0_strs[8200..<8456], p_opts = m0_strs[8456..<8712],
+    p_records = m0_strs[8712..<8968], c_keys = m0_strs[8968..<9480], c_records = m0_strs[9480..<9992],
+    u_tok_offs = m0_ints[32..<2080], u_tok_cnts = m0_ints[2080..<4128],
+    u_syntax = m0_bools[0..<2048]
+  };
+}
+
+CDRV_bind_child_rq :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, m0_s32s: [] s32, m0_strs: [] string,
+  has_memo: bool, rq: [] HSV_ReqState
+) #effects(reads, writes, traps) {
+  if !has_memo || m0_strs.count < 10000 || m0_s32s.count < 8 { return; }
+  rq[0] = HSV_ReqState.{
+    in_request = true, executable = m0_strs[0], ckey = m0_strs[1], hdr_path = m0_strs[2],
+    orig_out = m0_s32s[0], orig_err = m0_s32s[1], cap_out = m0_s32s[2],
+    cap_err = m0_s32s[3], report_fd = m0_s32s[4], client_fd = m0_s32s[5]
+  };
+  HSV_init_req(mem1, ar, rq);
+}
+
+CDRV_only_load :: (
+  memo_utoks: [] const DAB_UnitToken,
+  m0_ints: [] int, m0_u64s: [] u64, m0_strs: [] string,
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState,
+  inp: string, pkg_cnt: int, has_memo: bool,
+  uh: [] u64, mstats: [] int, mhits: [] bool, src: [] HSL_Source
+) -> bool #effects(all) {
+  inp_s := HIO_dup_str(mem1, ar, inp);
+  if ar[0].need_grow { return false; }
+  mu := HSL_MemoUnits.{
+    ready = has_memo && m0_ints.count >= 4200 && m0_u64s.count >= 7500 && m0_strs.count >= 10000,
+    unit_cnt = ifx m0_ints.count >= 4 then m0_ints[1] else 0,
+    u_hashes = ifx m0_u64s.count >= 2056 then m0_u64s[8..<2056] else m0_u64s[0..<0],
+    u_texts = ifx m0_strs.count >= 2056 then m0_strs[8..<2056] else m0_strs[0..<0],
+    u_decs = ifx m0_strs.count >= 4104 then m0_strs[2056..<4104] else m0_strs[0..<0],
+    u_tshas = ifx m0_strs.count >= 6152 then m0_strs[4104..<6152] else m0_strs[0..<0],
+    u_tsums = ifx m0_strs.count >= 8200 then m0_strs[6152..<8200] else m0_strs[0..<0],
+    u_tok_offs = ifx m0_ints.count >= 2080 then m0_ints[32..<2080] else m0_ints[0..<0],
+    u_tok_cnts = ifx m0_ints.count >= 4128 then m0_ints[2080..<4128] else m0_ints[0..<0]
+  };
+  return HSL_load_sources_memo(mem1, ar, ds, inp_s, mem1.dca_pkgs[0..<pkg_cnt], has_memo, memo_utoks, mu, uh, mstats, mhits, src);
+}
+
+CDRV_cmd_proto :: (mem1: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, cli: [] CDRV_Cli) -> int #effects(all) {
+  p := cli[0].parsed;
+  if p.proto_prefix.count == 0 {
+    HIO_err(mem1, ar, DCA_usage());
+    return 2;
+  }
+  pr := HSC_proto_import_file(mem1, ar, p.input, p.proto_prefix, false);
+  if ar[0].need_grow { return 1; }
+  if pr.error.count > 0 {
+    psrc := HSL_Source.{path = p.input};
+    HSL_error_at(mem1, ar, ds, psrc, AG_Loc.{line = 1, column = 1, offset = 0}, "E0502", pr.error, "");
+    return 1;
+  }
+  if !HEM_write_or_stdout(mem1, ar, p.out, pr.source) { return 1; }
+  if p.out.count > 0 { cli[0].rep.artifact_path = p.out; }
+  return 0;
+}
+
+CDRV_cmd_mutate :: (
+  mem1: CDRV_HostMem, ar: [] HIO_Alloc, jpool: [] HJB_Pool, cc_st: [] HCC_State,
+  ds: [] HSL_DiagState, ev_st: [] HEV_State, cli: [] CDRV_Cli
+) -> int #effects(all) {
+  p := cli[0].parsed;
+  if p.has_profile_report && !HEM_check_profile_disjoint1(mem1, ar, p.profile_report_path, ev_st[0].evidence_path) {
+    return 1;
+  }
+  ev_st[0].library_checks = false;
+  inp_m := HIO_dup_str(mem1, ar, p.input);
+  if ar[0].need_grow { return CDRV_NEED_GROW; }
+  rc := HEV_mutate_command(
+    mem1, ar, jpool, cc_st, ds, ev_st, inp_m, cli[0].opts,
+    p, cli[0].units, cli[0].merges, mem1.dca_pkgs[0..<p.pkg_count]
+  );
+  if ar[0].need_grow || rc == CDRV_NEED_GROW { return CDRV_NEED_GROW; }
+  if p.has_profile_report {
+    msrc: [1] HSL_Source;
+    mf: [1] HFE_File;
+    qds: [1] HSL_DiagState;
+    qds[0].quiet = true;
+    if HSL_load_sources(mem1, ar, qds[..], inp_m, mem1.dca_pkgs[0..<p.pkg_count], msrc[..]) {
+      _ = HSL_expand_proto_imports(mem1, ar, qds[..], msrc[..], cli[0].opts.metal, true);
+    }
+    if ar[0].need_grow { return CDRV_NEED_GROW; }
+    return CDRV_flush_reports(mem1, ar, cc_st, ds, ev_st, msrc[0], mf[0..<0], cli, rc);
+  }
+  return rc;
+}
+
+CDRV_init_sub_entry :: (
+  mem0: CDRV_HostMem, mem1: CDRV_HostMem, ar1: [] HIO_Alloc,
+  jpool: [] HJB_Pool, cc_st: [] HCC_State, ds: [] HSL_DiagState,
+  ev_st: [] HEV_State, rq: [] HSV_ReqState, cli: [] CDRV_Cli, early_rc: [] int
+) -> bool #effects(all) {
+  has_memo := mem0.ints.count >= 32 && mem0.ints[0] == CDRV_SERVE_CHILD_MAGIC;
+  CDRV_bind_child_rq(mem1, ar1, mem0.s32s, mem0.strs, has_memo, rq);
+  if has_memo {
+    empty_u8: [1] u8;
+    if rq[0].cap_out >= 0 { _ = cxhost_pwrite_trunc_fd(rq[0].cap_out, empty_u8[0..<0]); }
+    if rq[0].cap_err >= 0 { _ = cxhost_pwrite_trunc_fd(rq[0].cap_err, empty_u8[0..<0]); }
+    cli[0].rep.has_memo = true;
+  }
+  cli[0].args = HIO_argv_strings(mem1, ar1);
+  if ar1[0].need_grow { early_rc[0] = CDRV_NEED_GROW; return true; }
+  HJB_init(mem1, ar1, jpool, cli[0].args);
+  if ar1[0].need_grow { early_rc[0] = CDRV_NEED_GROW; return true; }
+  if !CDRV_parse_cli_loop(mem1, ar1, ev_st, cli) {
+    early_rc[0] = ifx ar1[0].need_grow then CDRV_NEED_GROW else 1;
+    return true;
+  }
+  st: [1] int;
+  if CDRV_try_early_parsed(mem1, ar1, jpool, cli[0].parsed, st[..]) {
+    early_rc[0] = ifx ar1[0].need_grow then CDRV_NEED_GROW else CDRV_finish_exit(mem1, ar1, cc_st, ds, ev_st, rq, cli, false, st[0]);
+    return true;
+  }
+  CDRV_apply_parsed_flags(jpool, cc_st, ds, ev_st, cli);
+  if !CDRV_resolve_and_validate(mem1, ar1, cli, st[..]) {
+    early_rc[0] = ifx ar1[0].need_grow then CDRV_NEED_GROW else CDRV_finish_exit(mem1, ar1, cc_st, ds, ev_st, rq, cli, true, st[0]);
+    return true;
+  }
+  return false;
+}
+
+CDRV_run_mutate :: (mem0: CDRV_HostMem, mem1: CDRV_HostMem, grow_req: [] s64) -> int #export_c #effects(all) {
+  ar1 := [1] HIO_Alloc.[HIO_Alloc.{mem_idx = 1}];
+  jpool: [1] HJB_Pool; cc_st: [1] HCC_State; ds: [1] HSL_DiagState;
+  ev_st := [1] HEV_State.[HEV_State.{}]; rq := [1] HSV_ReqState.[HSV_ReqState.{}];
+  ph_buf: [24] DDG_TimedPhase;
+  cli := [1] CDRV_Cli.[CDRV_Cli.{parsed = DCA_Parsed.{}, opts = HFE_EmitOpts.{}, phases = ph_buf[..]}];
+  erc: [1] int;
+  if CDRV_init_sub_entry(mem0, mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], erc[..]) {
+    return ifx ar1[0].need_grow || erc[0] == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else erc[0];
+  }
+  rc := CDRV_cmd_mutate(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], cli[..]);
+  if ar1[0].need_grow || rc == CDRV_NEED_GROW { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc = CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, rc);
+  return ifx ar1[0].need_grow || rc == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc;
+}
+
+CDRV_run_query_tv :: (mem0: CDRV_HostMem, mem1: CDRV_HostMem, grow_req: [] s64) -> int #export_c #effects(all) {
+  ar1 := [1] HIO_Alloc.[HIO_Alloc.{mem_idx = 1}];
+  jpool: [1] HJB_Pool; cc_st: [1] HCC_State; ds: [1] HSL_DiagState;
+  ev_st := [1] HEV_State.[HEV_State.{}]; rq := [1] HSV_ReqState.[HSV_ReqState.{}];
+  ph_buf: [24] DDG_TimedPhase;
+  cli := [1] CDRV_Cli.[CDRV_Cli.{parsed = DCA_Parsed.{}, opts = HFE_EmitOpts.{}, phases = ph_buf[..]}];
+  erc: [1] int;
+  if CDRV_init_sub_entry(mem0, mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], erc[..]) {
+    return ifx ar1[0].need_grow || erc[0] == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else erc[0];
+  }
+  p := cli[0].parsed;
+  rc := 2;
+  if p.cmd == DCA_CMD_PROTO { rc = CDRV_cmd_proto(mem1, ar1[..], ds[..], cli[..]); }
+  else if p.cmd == DCA_CMD_VERIFY_CODEGEN { rc = HEM_verify_codegen_cmd(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], cli[0].args); }
+  else if p.cmd == DCA_CMD_QUERY {
+    q_in := HIO_dup_str(mem1, ar1[..], p.input);
+    q_opts := cli[0].opts;
+    q_opts.target_name = HIO_dup_str(mem1, ar1[..], cli[0].opts.target_name);
+    q_p := DCA_Parsed.{query_fresh = p.query_fresh, query_form = HIO_dup_str(mem1, ar1[..], p.query_form), query_name = HIO_dup_str(mem1, ar1[..], p.query_name)};
+    rc = ifx ar1[0].need_grow then CDRV_NEED_GROW else HEM_query_cmd(mem1, ar1[..], cc_st[..], ds[..], q_in, q_opts, q_p, mem1.dca_pkgs[0..<p.pkg_count]);
+  }
+  if ar1[0].need_grow || rc == CDRV_NEED_GROW { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc = CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, rc);
+  return ifx ar1[0].need_grow || rc == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc;
+}
+
+CDRV_run_frontend :: (mem0: CDRV_HostMem, mem1: CDRV_HostMem, grow_req: [] s64) -> int #export_c #effects(all) {
+  ar1 := [1] HIO_Alloc.[HIO_Alloc.{mem_idx = 1}];
+  jpool: [1] HJB_Pool; cc_st: [1] HCC_State; ds: [1] HSL_DiagState;
+  ev_st := [1] HEV_State.[HEV_State.{}]; rq := [1] HSV_ReqState.[HSV_ReqState.{}];
+  ph_buf: [24] DDG_TimedPhase;
+  cli := [1] CDRV_Cli.[CDRV_Cli.{parsed = DCA_Parsed.{}, opts = HFE_EmitOpts.{}, phases = ph_buf[..]}];
+  erc: [1] int;
+  if CDRV_init_sub_entry(mem0, mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], erc[..]) {
+    return ifx ar1[0].need_grow || erc[0] == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else erc[0];
+  }
+  cmd := cli[0].parsed.cmd;
+  if cmd < DCA_CMD_RUN || cmd > DCA_CMD_SCRIPT {
+    HIO_err(mem1, ar1[..], DCA_usage());
+    rc0 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 2);
+    return ifx ar1[0].need_grow || rc0 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc0;
+  }
+  bk: [1] HSV_MemoBank;
+  CDRV_bind_child_bank(mem0.ints, mem0.u64s, mem0.bools, mem0.strs, cli[0].rep.has_memo, bk[..]);
+  p := cli[0].parsed;
+  pl := CDRV_make_fe_plan(ds[..], cli[..]);
+  ev_st[0].library_checks = pl.lib_checks;
+  if !CDRV_precheck_fe_cmd(mem1, ar1[..], ev_st[..], cli[..]) {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc1 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 1);
+    return ifx ar1[0].need_grow || rc1 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc1;
+  }
+  src: [1] HSL_Source;
+  doff: [1] int;
+  dcnt: [1] int;
+  mhits := HIO_bools(mem1, ar1[..], SU_MAX_UNITS + 4);
+  uh := HIO_u64s(mem1, ar1[..], 2048);
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  for i: 0..<mhits.count { mhits[i] = false; }
+  for i: 0..<rq[0].used_cnt { if i < uh.count && i < rq[0].used_hashes.count { uh[i] = rq[0].used_hashes[i]; } }
+  mstats := [4] int.[ifx rq[0].in_request then 1 else 0, cast,trunc(int)rq[0].hits, cast,trunc(int)rq[0].misses, rq[0].used_cnt];
+  t0 := cxhost_clock_monotonic();
+  ok := CDRV_only_load(mem0.unit_tokens, mem0.ints, mem0.u64s, mem0.strs, mem1, ar1[..], ds[..], p.input, p.pkg_count, cli[0].rep.has_memo, uh, mstats[..], mhits, src[..]);
+  for i: 0..<mstats[3] { if i < uh.count && i < rq[0].used_hashes.count { rq[0].used_hashes[i] = uh[i]; } }
+  toml_p := src[0].original_text;
+  src[0].original_text = "";
+  if !ar1[0].need_grow {
+    HSL_sync_serve_units(mem1, ar1[..], rq[..], cli[0].rep.has_memo, toml_p, src[0].unit_count, mhits, mstats[..]);
+  }
+  t1 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli[..], "load", t0, t1);
+  if !ok {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc2 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 1);
+    return ifx ar1[0].need_grow || rc2 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc2;
+  }
+  need_desc := pl.capture_desc || p.has_profile_report || rq[0].in_request;
+  ok = HSL_expand_proto_imports(mem1, ar1[..], ds[..], src[..], cli[0].opts.metal, need_desc);
+  t2 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli[..], "imports", t1, t2);
+  if ok && !ar1[0].need_grow && !CDRV_fe_post_load(mem1, ar1[..], rq[..], src[0], p) {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc3 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 1);
+    return ifx ar1[0].need_grow || rc3 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc3;
+  }
+  if ok && !ar1[0].need_grow && pl.lib_checks && !cli[0].opts.goals && src[0].unit_count >= 2 {
+    tl0 := cxhost_clock_monotonic();
+    dr := HEV_library_units_and_drop(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], src[..], cli[0].opts);
+    if !ar1[0].need_grow {
+      off := ar1[0].bool_pos;
+      dst := HIO_bools(mem1, ar1[..], ifx dr.count > 0 then dr.count else 1);
+      if !ar1[0].need_grow {
+        for i: 0..<dr.count { dst[i] = dr[i]; }
+        doff[0] = off;
+        dcnt[0] = dr.count;
+      }
+    }
+    if ar1[0].need_grow { ok = false; }
+    tl1 := cxhost_clock_monotonic();
+    CDRV_push_phase(cli[..], "libraries", tl0, tl1);
+  }
+  opts := cli[0].opts;
+  allow_sk := !p.timings_table && !p.has_timings_path && !p.has_profile_report &&
+              p.evidence_path.count == 0 && !opts.goals && !opts.lock_syscalls &&
+              opts.emit_sandbox_dir.count == 0 && opts.sandbox_target.count == 0;
+  sk: [1] HSV_SkeletonNow;
+  if ok && !ar1[0].need_grow {
+    sk_rc := CDRV_fe_try_skeleton(mem1, ar1[..], cc_st[..], ds[..], bk[..], rq[..], src[0], opts, pl.lib_mode, pl.lib_checks, pl.run_checks, allow_sk, sk[..]);
+    if sk_rc != 0 { ok = false; }
+  }
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  f: [1] HFE_File;
+  pns: [1] u64;
+  cns: [1] u64;
+  if ok && !ar1[0].need_grow {
+    ok = CDRV_fe_parse_check_only(mem1, ar1[..], ds[..], src[0], opts, pl.lib_mode, f[..], pns[..], cns[..]);
+    CDRV_push_phase(cli[..], "parse", 0, pns[0]);
+    CDRV_push_phase(cli[..], "check", 0, cns[0]);
+  }
+  if ok && !ar1[0].need_grow && !opts.goals && !f[0].has_holes && sk[0].made {
+    HSV_skeleton_passed(mem1, ar1[..], rq[..], ds[..], src[0], f[..], sk[0]);
+  }
+  dc: [1] int;
+  ens: [4] u64;
+  eran: [4] bool;
+  if ok && !ar1[0].need_grow {
+    ok = CDRV_fe_eval_and_auth(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], src[0], f[..], opts, doff[0], dcnt[0], pl.run_checks, dc[..], ens[..], eran[..]);
+    cli[0].rep.decl_cnt = dc[0];
+    if eran[0] { CDRV_push_phase(cli[..], "prove", 0, ens[0]); }
+    if eran[1] { CDRV_push_phase(cli[..], "effect contracts", 0, ens[1]); }
+    if eran[2] { CDRV_push_phase(cli[..], "evaluate", 0, ens[2]); }
+    if eran[3] { CDRV_push_phase(cli[..], "authority", 0, ens[3]); }
+  }
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc := 1;
+  if !ok {
+    HEM_say_errors(mem1, ar1[..], ds[..]);
+  } else {
+    rc = CDRV_after_emit(mem1, ar1[..], cc_st[..], ds[..], rq[..], src[0], f[..], cli[..]);
+  }
+  if ar1[0].need_grow || rc == CDRV_NEED_GROW { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc = CDRV_flush_reports(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], src[0], f[..], cli[..], rc);
+  if ar1[0].need_grow || rc == CDRV_NEED_GROW { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc = CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, rc);
+  return ifx ar1[0].need_grow || rc == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc;
+}
+
+CDRV_run_check_test :: (mem0: CDRV_HostMem, mem1: CDRV_HostMem, grow_req: [] s64) -> int #export_c #effects(all) {
+  ar1 := [1] HIO_Alloc.[HIO_Alloc.{mem_idx = 1}];
+  jpool: [1] HJB_Pool; cc_st: [1] HCC_State; ds: [1] HSL_DiagState;
+  ev_st := [1] HEV_State.[HEV_State.{}]; rq := [1] HSV_ReqState.[HSV_ReqState.{}];
+  ph_buf: [24] DDG_TimedPhase;
+  cli := [1] CDRV_Cli.[CDRV_Cli.{parsed = DCA_Parsed.{}, opts = HFE_EmitOpts.{}, phases = ph_buf[..]}];
+  erc: [1] int;
+  if CDRV_init_sub_entry(mem0, mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], erc[..]) {
+    return ifx ar1[0].need_grow || erc[0] == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else erc[0];
+  }
+  bk: [1] HSV_MemoBank;
+  CDRV_bind_child_bank(mem0.ints, mem0.u64s, mem0.bools, mem0.strs, cli[0].rep.has_memo, bk[..]);
+  p := cli[0].parsed;
+  pl := CDRV_make_fe_plan(ds[..], cli[..]);
+  ev_st[0].library_checks = pl.lib_checks;
+  if !CDRV_precheck_fe_cmd(mem1, ar1[..], ev_st[..], cli[..]) {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc1 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 1);
+    return ifx ar1[0].need_grow || rc1 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc1;
+  }
+  src: [1] HSL_Source;
+  doff: [1] int;
+  dcnt: [1] int;
+  mhits := HIO_bools(mem1, ar1[..], SU_MAX_UNITS + 4);
+  uh := HIO_u64s(mem1, ar1[..], 2048);
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  for i: 0..<mhits.count { mhits[i] = false; }
+  for i: 0..<rq[0].used_cnt { if i < uh.count && i < rq[0].used_hashes.count { uh[i] = rq[0].used_hashes[i]; } }
+  mstats := [4] int.[ifx rq[0].in_request then 1 else 0, cast,trunc(int)rq[0].hits, cast,trunc(int)rq[0].misses, rq[0].used_cnt];
+  t0 := cxhost_clock_monotonic();
+  ok := CDRV_only_load(mem0.unit_tokens, mem0.ints, mem0.u64s, mem0.strs, mem1, ar1[..], ds[..], p.input, p.pkg_count, cli[0].rep.has_memo, uh, mstats[..], mhits, src[..]);
+  for i: 0..<mstats[3] { if i < uh.count && i < rq[0].used_hashes.count { rq[0].used_hashes[i] = uh[i]; } }
+  toml_p := src[0].original_text;
+  src[0].original_text = "";
+  if !ar1[0].need_grow {
+    HSL_sync_serve_units(mem1, ar1[..], rq[..], cli[0].rep.has_memo, toml_p, src[0].unit_count, mhits, mstats[..]);
+  }
+  t1 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli[..], "load", t0, t1);
+  if !ok {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc2 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 1);
+    return ifx ar1[0].need_grow || rc2 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc2;
+  }
+  need_desc := pl.capture_desc || p.has_profile_report || rq[0].in_request;
+  ok = HSL_expand_proto_imports(mem1, ar1[..], ds[..], src[..], cli[0].opts.metal, need_desc);
+  t2 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli[..], "imports", t1, t2);
+  if ok && !ar1[0].need_grow && !CDRV_fe_post_load(mem1, ar1[..], rq[..], src[0], p) {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc3 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 1);
+    return ifx ar1[0].need_grow || rc3 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc3;
+  }
+  if ok && !ar1[0].need_grow && pl.lib_checks && !cli[0].opts.goals && src[0].unit_count >= 2 {
+    tl0 := cxhost_clock_monotonic();
+    dr := HEV_library_units_and_drop(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], src[..], cli[0].opts);
+    if !ar1[0].need_grow {
+      off := ar1[0].bool_pos;
+      dst := HIO_bools(mem1, ar1[..], ifx dr.count > 0 then dr.count else 1);
+      if !ar1[0].need_grow {
+        for i: 0..<dr.count { dst[i] = dr[i]; }
+        doff[0] = off;
+        dcnt[0] = dr.count;
+      }
+    }
+    if ar1[0].need_grow { ok = false; }
+    tl1 := cxhost_clock_monotonic();
+    CDRV_push_phase(cli[..], "libraries", tl0, tl1);
+  }
+  opts := cli[0].opts;
+  allow_sk := !p.timings_table && !p.has_timings_path && !p.has_profile_report &&
+              p.evidence_path.count == 0 && !opts.goals && !opts.lock_syscalls &&
+              opts.emit_sandbox_dir.count == 0 && opts.sandbox_target.count == 0;
+  sk: [1] HSV_SkeletonNow;
+  if ok && !ar1[0].need_grow {
+    sk_rc := CDRV_fe_try_skeleton(mem1, ar1[..], cc_st[..], ds[..], bk[..], rq[..], src[0], opts, pl.lib_mode, pl.lib_checks, pl.run_checks, allow_sk, sk[..]);
+    if sk_rc != 0 { ok = false; }
+  }
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  f: [1] HFE_File;
+  pns: [1] u64;
+  cns: [1] u64;
+  if ok && !ar1[0].need_grow {
+    ok = CDRV_fe_parse_check_only(mem1, ar1[..], ds[..], src[0], opts, pl.lib_mode, f[..], pns[..], cns[..]);
+    CDRV_push_phase(cli[..], "parse", 0, pns[0]);
+    CDRV_push_phase(cli[..], "check", 0, cns[0]);
+  }
+  if ok && !ar1[0].need_grow && !opts.goals && !f[0].has_holes && sk[0].made {
+    HSV_skeleton_passed(mem1, ar1[..], rq[..], ds[..], src[0], f[..], sk[0]);
+  }
+  dc: [1] int;
+  ens: [4] u64;
+  eran: [4] bool;
+  if ok && !ar1[0].need_grow {
+    ok = CDRV_fe_eval_and_auth(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], src[0], f[..], opts, doff[0], dcnt[0], pl.run_checks, dc[..], ens[..], eran[..]);
+    cli[0].rep.decl_cnt = dc[0];
+    if eran[0] { CDRV_push_phase(cli[..], "prove", 0, ens[0]); }
+    if eran[1] { CDRV_push_phase(cli[..], "effect contracts", 0, ens[1]); }
+    if eran[2] { CDRV_push_phase(cli[..], "evaluate", 0, ens[2]); }
+    if eran[3] { CDRV_push_phase(cli[..], "authority", 0, ens[3]); }
+  }
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc := 1;
+  if !ok {
+    HEM_say_errors(mem1, ar1[..], ds[..]);
+  } else {
+    rc = CDRV_after_verify(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], src[0], f[..], cli[..], doff[0], dcnt[0]);
+  }
+  if ar1[0].need_grow || rc == CDRV_NEED_GROW { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc = CDRV_flush_reports(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], src[0], f[..], cli[..], rc);
+  if ar1[0].need_grow || rc == CDRV_NEED_GROW { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc = CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, rc);
+  return ifx ar1[0].need_grow || rc == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc;
+}
+
+CDRV_run_build :: (mem0: CDRV_HostMem, mem1: CDRV_HostMem, grow_req: [] s64) -> int #export_c #effects(all) {
+  ar1 := [1] HIO_Alloc.[HIO_Alloc.{mem_idx = 1}];
+  jpool: [1] HJB_Pool; cc_st: [1] HCC_State; ds: [1] HSL_DiagState;
+  ev_st := [1] HEV_State.[HEV_State.{}]; rq := [1] HSV_ReqState.[HSV_ReqState.{}];
+  ph_buf: [24] DDG_TimedPhase;
+  cli := [1] CDRV_Cli.[CDRV_Cli.{parsed = DCA_Parsed.{}, opts = HFE_EmitOpts.{}, phases = ph_buf[..]}];
+  erc: [1] int;
+  if CDRV_init_sub_entry(mem0, mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], erc[..]) {
+    return ifx ar1[0].need_grow || erc[0] == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else erc[0];
+  }
+  cmd := cli[0].parsed.cmd;
+  if cmd < DCA_CMD_RUN || cmd > DCA_CMD_SCRIPT {
+    HIO_err(mem1, ar1[..], DCA_usage());
+    rc0 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 2);
+    return ifx ar1[0].need_grow || rc0 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc0;
+  }
+  bk: [1] HSV_MemoBank;
+  CDRV_bind_child_bank(mem0.ints, mem0.u64s, mem0.bools, mem0.strs, cli[0].rep.has_memo, bk[..]);
+  p := cli[0].parsed;
+  pl := CDRV_make_fe_plan(ds[..], cli[..]);
+  ev_st[0].library_checks = pl.lib_checks;
+  if !CDRV_precheck_fe_cmd(mem1, ar1[..], ev_st[..], cli[..]) {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc1 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 1);
+    return ifx ar1[0].need_grow || rc1 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc1;
+  }
+  src: [1] HSL_Source;
+  doff: [1] int;
+  dcnt: [1] int;
+  mhits := HIO_bools(mem1, ar1[..], SU_MAX_UNITS + 4);
+  uh := HIO_u64s(mem1, ar1[..], 2048);
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  for i: 0..<mhits.count { mhits[i] = false; }
+  for i: 0..<rq[0].used_cnt { if i < uh.count && i < rq[0].used_hashes.count { uh[i] = rq[0].used_hashes[i]; } }
+  mstats := [4] int.[ifx rq[0].in_request then 1 else 0, cast,trunc(int)rq[0].hits, cast,trunc(int)rq[0].misses, rq[0].used_cnt];
+  t0 := cxhost_clock_monotonic();
+  ok := CDRV_only_load(mem0.unit_tokens, mem0.ints, mem0.u64s, mem0.strs, mem1, ar1[..], ds[..], p.input, p.pkg_count, cli[0].rep.has_memo, uh, mstats[..], mhits, src[..]);
+  for i: 0..<mstats[3] { if i < uh.count && i < rq[0].used_hashes.count { rq[0].used_hashes[i] = uh[i]; } }
+  toml_p := src[0].original_text;
+  src[0].original_text = "";
+  if !ar1[0].need_grow {
+    HSL_sync_serve_units(mem1, ar1[..], rq[..], cli[0].rep.has_memo, toml_p, src[0].unit_count, mhits, mstats[..]);
+  }
+  t1 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli[..], "load", t0, t1);
+  if !ok {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc2 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 1);
+    return ifx ar1[0].need_grow || rc2 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc2;
+  }
+  need_desc := pl.capture_desc || p.has_profile_report || rq[0].in_request;
+  ok = HSL_expand_proto_imports(mem1, ar1[..], ds[..], src[..], cli[0].opts.metal, need_desc);
+  t2 := cxhost_clock_monotonic();
+  CDRV_push_phase(cli[..], "imports", t1, t2);
+  if ok && !ar1[0].need_grow && !CDRV_fe_post_load(mem1, ar1[..], rq[..], src[0], p) {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc3 := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, 1);
+    return ifx ar1[0].need_grow || rc3 == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc3;
+  }
+  if ok && !ar1[0].need_grow && pl.lib_checks && !cli[0].opts.goals && src[0].unit_count >= 2 {
+    tl0 := cxhost_clock_monotonic();
+    dr := HEV_library_units_and_drop(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], src[..], cli[0].opts);
+    if !ar1[0].need_grow {
+      off := ar1[0].bool_pos;
+      dst := HIO_bools(mem1, ar1[..], ifx dr.count > 0 then dr.count else 1);
+      if !ar1[0].need_grow {
+        for i: 0..<dr.count { dst[i] = dr[i]; }
+        doff[0] = off;
+        dcnt[0] = dr.count;
+      }
+    }
+    if ar1[0].need_grow { ok = false; }
+    tl1 := cxhost_clock_monotonic();
+    CDRV_push_phase(cli[..], "libraries", tl0, tl1);
+  }
+  opts := cli[0].opts;
+  allow_sk := !p.timings_table && !p.has_timings_path && !p.has_profile_report &&
+              p.evidence_path.count == 0 && !opts.goals && !opts.lock_syscalls &&
+              opts.emit_sandbox_dir.count == 0 && opts.sandbox_target.count == 0;
+  sk: [1] HSV_SkeletonNow;
+  if ok && !ar1[0].need_grow {
+    sk_rc := CDRV_fe_try_skeleton(mem1, ar1[..], cc_st[..], ds[..], bk[..], rq[..], src[0], opts, pl.lib_mode, pl.lib_checks, pl.run_checks, allow_sk, sk[..]);
+    if sk_rc != 0 { ok = false; }
+  }
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  f: [1] HFE_File;
+  pns: [1] u64;
+  cns: [1] u64;
+  if ok && !ar1[0].need_grow {
+    ok = CDRV_fe_parse_check_only(mem1, ar1[..], ds[..], src[0], opts, pl.lib_mode, f[..], pns[..], cns[..]);
+    CDRV_push_phase(cli[..], "parse", 0, pns[0]);
+    CDRV_push_phase(cli[..], "check", 0, cns[0]);
+  }
+  if ok && !ar1[0].need_grow && !opts.goals && !f[0].has_holes && sk[0].made {
+    HSV_skeleton_passed(mem1, ar1[..], rq[..], ds[..], src[0], f[..], sk[0]);
+  }
+  dc: [1] int;
+  ens: [4] u64;
+  eran: [4] bool;
+  if ok && !ar1[0].need_grow {
+    ok = CDRV_fe_eval_and_auth(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], src[0], f[..], opts, doff[0], dcnt[0], pl.run_checks, dc[..], ens[..], eran[..]);
+    cli[0].rep.decl_cnt = dc[0];
+    if eran[0] { CDRV_push_phase(cli[..], "prove", 0, ens[0]); }
+    if eran[1] { CDRV_push_phase(cli[..], "effect contracts", 0, ens[1]); }
+    if eran[2] { CDRV_push_phase(cli[..], "evaluate", 0, ens[2]); }
+    if eran[3] { CDRV_push_phase(cli[..], "authority", 0, ens[3]); }
+  }
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc := 1;
+  if !ok {
+    HEM_say_errors(mem1, ar1[..], ds[..]);
+  } else {
+    rc = CDRV_after_build(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], src[0], f[..], cli[..]);
+  }
+  if ar1[0].need_grow || rc == CDRV_NEED_GROW { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc = CDRV_flush_reports(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], src[0], f[..], cli[..], rc);
+  if ar1[0].need_grow || rc == CDRV_NEED_GROW { return CDRV_fill_grow(ar1[0], grow_req); }
+  rc = CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], true, rc);
+  return ifx ar1[0].need_grow || rc == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc;
+}
+
+CDRV_run :: (mem0: CDRV_HostMem, mem1: CDRV_HostMem, grow_req: [] s64) -> int #export_c #effects(all) {
+  _ = cxhost_clock_monotonic();
+  ar0 := [1] HIO_Alloc.[HIO_Alloc.{mem_idx = 0}];
+  ar1 := [1] HIO_Alloc.[HIO_Alloc.{mem_idx = 1}];
+  bk: [1] HSV_MemoBank;
+  rq := [1] HSV_ReqState.[HSV_ReqState.{}];
+  ph_buf: [24] DDG_TimedPhase;
+  cli := [1] CDRV_Cli.[CDRV_Cli.{parsed = DCA_Parsed.{}, opts = HFE_EmitOpts.{}, phases = ph_buf[..]}];
+  sv_st: [1] int;
+  if CDRV_serve_dispatch(mem0, ar0[..], mem1, ar1[..], bk[..], rq[..], cli[..], sv_st[..]) {
+    if sv_st[0] == -2 {
+      if ar0[0].need_grow { return CDRV_fill_grow(ar0[0], grow_req); }
+      if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+      return 1;
+    }
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    return sv_st[0];
+  }
+  if ar0[0].need_grow { return CDRV_fill_grow(ar0[0], grow_req); }
+  if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+  jpool: [1] HJB_Pool; cc_st: [1] HCC_State; ds: [1] HSL_DiagState;
+  ev_st := [1] HEV_State.[HEV_State.{}];
+  st: [1] int;
+  if CDRV_try_raw_subcmd(mem1, ar1[..], jpool[..], cc_st[..], ds[..], ev_st[..], cli[0].args, st[..]) {
+    if ar1[0].need_grow { return CDRV_fill_grow(ar1[0], grow_req); }
+    rc := CDRV_finish_exit(mem1, ar1[..], cc_st[..], ds[..], ev_st[..], rq[..], cli[..], false, st[0]);
+    return ifx ar1[0].need_grow || rc == CDRV_NEED_GROW then CDRV_fill_grow(ar1[0], grow_req) else rc;
+  }
+  sub := ifx cli[0].args.count >= 2 then cli[0].args[1] else "";
+  if sub == "mutate" { return -101; }
+  if sub == "verify-codegen" || sub == "query" || sub == "proto" { return -102; }
+  if sub == "c" || sub == "header" || sub == "metal" || sub == "cuda" || sub == "metal-compute" || sub == "spirv" || sub == "wgsl" { return -103; }
+  if sub == "test" || sub == "check" || sub == "prove" || sub == "deps" || sub == "layout" || sub == "script" { return -104; }
+  return -105;
+}

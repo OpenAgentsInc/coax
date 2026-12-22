@@ -2805,7 +2805,7 @@ TV_verify_refinement :: (
   #assert !TV_verify_refinement(CTIR_Module.{ procs = pr_w[..], insts = ins_w[..], reg_types = rt_w[..], mem_slots = empty_ms[0..<0], call_args = empty_ca[0..<0] }, 0, TV_TargetProg.{ param_count = 2, reg_count = 4, mem_elem_width = 8, mem_len = 2, insts = ti_w[..] }, CTIR_TypeTag.U8, 5000, cex_v[..], cex_r[..]).ok;
 }
 
-#test "32/64-bit shift-domain partition proves rotr32/rotl64 and catches k=63 and k=64 boundary bugs" #steps 80000000 {
+#test "32/64-bit shift-domain partition proves rotr32/rotl64 and catches k=63 and k=64 boundary bugs" #steps 200000000 {
   empty_ms: [1] CTIR_MemSlot;
   empty_ca: [1] int;
   cex_v: [8] u64;

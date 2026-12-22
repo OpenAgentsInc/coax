@@ -724,11 +724,25 @@ EFF_check_contracts :: (
     return EFF_PassResult.{diag_count = dst[0].count, overflow = dst[0].overflow};
   }
 
+  for i: 0..<n { parent[i] = 0; }
+  for k: 0..<fc.site_count {
+    sp := ec_sites[k].procedure;
+    parent[sp] = cast(int)(cast(u32)parent[sp] | ec_sites[k].effects);
+  }
+  scnt := 0;
+  for i: 0..<n {
+    eff := cast(u32)parent[i];
+    if eff != 0 {
+      ec_sites[scnt] = EC_Site.{procedure = i, effects = eff};
+      scnt += 1;
+    }
+  }
+
   for root: 0..<n {
     row := ec_procs[root];
     if (!row.declared && !row.required) || !EC_needs_closure(row.declared, row.allowed) { continue; }
     pe := out_procs[root];
-    r := EC_trace(ec_procs[0..<n], ec_edges[0..<fc.edge_count], ec_sites[0..<fc.site_count], root, parent[0..<n], via[0..<n], queue[0..<n]);
+    r := EC_trace(ec_procs[0..<n], ec_edges[0..<fc.edge_count], ec_sites[0..<scnt], root, parent[0..<n], via[0..<n], queue[0..<n]);
     if r.status == 2 {
       m0 := dst[0].byte_pos;
       m1 := CNP_put3(dbuf, m0, "procedure '", EFF_entry_name(nodes, pe), "' requires #effects in this unit");

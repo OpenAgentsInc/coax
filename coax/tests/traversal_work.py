@@ -77,24 +77,13 @@ main :: () {}
 
     def test_actual_evaluator_under_sanitizers(self):
         with tempfile.TemporaryDirectory(prefix='coax-traversal-asan-') as d:
-            directory=Path(d); objects=[]
-            for name in ('budget','check-domains','profiles','mutation-schedule','lexer','parser','checker','sources','errors-pass','verify-pass','jobs-pass','trap-elide','cli-args-pass','diagnostics-pass','emit-c-pass','eval-pass','manifest-pass'):
-                obj=directory/(name+'.o')
-                subprocess.run(['cc','-std=c11','-O1','-g','-fsanitize=address,undefined',
-                                '-c',str(ROOT/'bootstrap'/(name+'.c')),'-o',str(obj)],
-                               check=True,capture_output=True,timeout=120)
-                objects.append(str(obj))
-            shim_obj=directory/'host_shim.o'
-            subprocess.run(['cc','-std=c11','-O1','-g','-fsanitize=address,undefined',
-                            '-c',str(ROOT/'src/host_shim.c'),'-o',str(shim_obj)],
-                           check=True,capture_output=True,timeout=120)
-            objects.append(str(shim_obj))
-            exe=directory/'traversal-test'
-            runtime=os.environ.get('COAX_TEST_RUNTIME_DIR',str(ROOT/'bin'))
-            subprocess.run(['c++','-std=c++20','-O1','-g','-fsanitize=address,undefined',
-                            '-DCOAX_BOOTSTRAP_IMPORTER','-I',str(ROOT/'bootstrap'),'-I',runtime,
-                            str(ROOT/'tests/ct_traversal.cpp'),*objects,'-o',str(exe)],
-                           check=True,capture_output=True,timeout=900)   # the whole compiler under ASan/UBSan: minutes on a busy build host
+            directory=Path(d); exe=directory/'traversal-test'
+            cc=os.environ.get('CC','cc')
+            subprocess.run([cc,'-std=c11','-O1','-g','-fsanitize=address,undefined',
+                            '-I',str(ROOT/'bootstrap'),'-I',str(ROOT/'tests'),
+                            str(ROOT/'tests/ct_traversal.c'),str(ROOT/'bootstrap/eval-pass.c'),str(ROOT/'bootstrap/budget.c'),
+                            '-lm','-o',str(exe)],
+                           check=True,capture_output=True,timeout=180)
             result=subprocess.run([str(exe)],capture_output=True,text=True,timeout=180,
                                   env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'})
             self.assertEqual(result.returncode,0,result.stderr)

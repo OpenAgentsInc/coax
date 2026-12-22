@@ -1,0 +1,231 @@
+// Standalone CLI subcommands & shared proto/source-digest helpers (R25, #34).
+// Implements version, status, explain, vocab, source-digest, stale-compiler hint, and proto.
+
+HSC_ProtoResult :: struct {
+  source:            string;
+  provenance:        string;
+  error:             string;
+  raw_bytes:         string;
+  descriptor_sha256: string;
+}
+
+HSC_source_digest :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, root: string) -> string #effects(foreign, io, reads, writes, traps) {
+  coax_dir := HIO_cat2(mem, ar, root, "/coax");
+  sub_dirs := [4] string.["src", "bootstrap", "lib/compiler", "lib/proto"];
+  rels := HIO_strs(mem, ar, 2048);
+  shas := HIO_strs(mem, ar, 2048);
+  if ar[0].need_grow { return ""; }
+  fcnt := 0;
+  for sd: sub_dirs {
+    base := HIO_cat3(mem, ar, coax_dir, "/", sd);
+    bb := HIO_str_to_bytes(mem, ar, base);
+    m0: [7] s64;
+    if ar[0].need_grow || cxhost_file_meta(bb, 1, m0[..]) != 0 || m0[0] != 2 { return ""; }
+    nbuf := HIO_bytes(mem, ar, 262144);
+    mbuf := HIO_ints(mem, ar, 2048 * 5);
+    if ar[0].need_grow { return ""; }
+    dcnt := cxhost_list_dir_bytes(bb, 1, nbuf, mbuf);
+    if dcnt == -2 {
+      HIO_ask_grow(ar, CDRV_F_BYTES, ar[0].byte_pos + 1048576);
+      HIO_ask_grow(ar, CDRV_F_INTS, ar[0].int_pos + 8192 * 5);
+      return "";
+    }
+    if dcnt < 0 { return ""; }
+    for i: 0..<cast(int)dcnt {
+      if mbuf[i * 5 + 2] != 1 { continue; }
+      leaf := cast(string)nbuf[mbuf[i * 5] ..< mbuf[i * 5] + mbuf[i * 5 + 1]];
+      rel := HIO_cat3(mem, ar, sd, "/", leaf);
+      if fcnt >= rels.count {
+        HIO_ask_grow(ar, CDRV_F_STRS, ar[0].str_pos + rels.count * 2);
+        return "";
+      }
+      rels[fcnt] = rel;
+      fcnt += 1;
+    }
+  }
+  gap := fcnt / 2;
+  while gap > 0 {
+    for i: gap ..< fcnt {
+      v := rels[i];
+      j := i;
+      while j >= gap && DRR_str_less(v, rels[j - gap]) {
+        rels[j] = rels[j - gap];
+        j -= gap;
+      }
+      rels[j] = v;
+    }
+    gap /= 2;
+  }
+  for i: 0..<fcnt {
+    full := HIO_cat3(mem, ar, coax_dir, "/", rels[i]);
+    h := HIO_file_sha256(mem, ar, full);
+    if ar[0].need_grow { return ""; }
+    if h.count == 0 { return ""; }
+    shas[i] = h;
+  }
+  lcap := 64 + fcnt * 160;
+  lbuf := HIO_bytes(mem, ar, lcap);
+  if ar[0].need_grow { return ""; }
+  llen := DCR_format_source_digest_input(rels[0..<fcnt], shas[0..<fcnt], lbuf);
+  if llen < 0 { return ""; }
+  return HIO_sha256_hex(mem, ar, cast(string)lbuf[0..<llen]);
+}
+
+HSC_path_basename :: (p: string) -> string #effects(reads, traps) {
+  i := p.count;
+  while i > 0 && p[i - 1] != '/' { i -= 1; }
+  return p[i..<p.count];
+}
+
+HSC_report_stale_compiler :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, diagnostics_json: bool) #effects(foreign, io, reads, writes, traps) {
+  exe := HIO_exe_path(mem, ar);
+  if exe.count == 0 || ar[0].need_grow { return; }
+  bin_dir := DMF_path_parent(exe);
+  coax_dir := DMF_path_parent(bin_dir);
+  root := DMF_path_parent(coax_dir);
+  if HSC_path_basename(bin_dir) != "bin" || HSC_path_basename(coax_dir) != "coax" || root.count == 0 { return; }
+  rf := HIO_read_file(mem, ar, HIO_cat2(mem, ar, bin_dir, "/source-digest"));
+  if !rf.ok || ar[0].need_grow { return; }
+  rl := rf.val.count;
+  while rl > 0 && (rf.val[rl - 1] == '\n' || rf.val[rl - 1] == '\r') { rl -= 1; }
+  recorded := rf.val[0..<rl];
+  now := HSC_source_digest(mem, ar, root);
+  if recorded.count == 0 || now.count == 0 || now == recorded || ar[0].need_grow { return; }
+  if diagnostics_json {
+    jb1 := HIO_bytes(mem, ar, root.count * 2 + 256);
+    jb2 := HIO_bytes(mem, ar, root.count * 2 + 256);
+    if ar[0].need_grow { return; }
+    m_txt := HIO_cat3(mem, ar, "this compiler is out of date: ", root, "/coax has different compiler sources than the ones it was built from, so the errors above may come from the old compiler");
+    f_txt := HIO_cat3(mem, ar, "rebuild it with ", root, "/coax/build.sh, then run the command again");
+    jm := DDG_json_string(m_txt, jb1);
+    jf := DDG_json_string(f_txt, jb2);
+    if !jm.overflow && !jf.overflow {
+      p0 := HIO_cat3(mem, ar, "{\"schema\":\"coax.diagnostic.v1\",\"severity\":\"note\",\"code\":\"\",\"message\":", cast(string)jb1[0..<jm.written], ",\"span\":null,\"notes\":[],\"fixes\":[{\"message\":");
+      HIO_err(mem, ar, HIO_cat3(mem, ar, p0, cast(string)jb2[0..<jf.written], ",\"edits\":[]}]}\n"));
+    }
+    return;
+  }
+  HIO_err(mem, ar, HIO_cat3(mem, ar, "coax: this compiler is out of date: ", root, "/coax has different compiler sources than the ones it was built from,\n"));
+  HIO_err(mem, ar, HIO_cat3(mem, ar, "  so the errors above may come from the old compiler. Rebuild it, then run the command again:\n  ", root, "/coax/build.sh\n"));
+}
+
+HSC_vocab :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, args: [] const string) -> int #effects(foreign, io, reads, writes, traps) {
+  if args.count < 3 { HIO_err(mem, ar, DCA_usage()); return 2; }
+  exe := HIO_exe_path(mem, ar);
+  coax_dir := DMF_path_parent(DMF_path_parent(exe));
+  tool := HIO_cat2(mem, ar, coax_dir, "/web/tool.sh");
+  tb := HIO_str_to_bytes(mem, ar, tool);
+  if ar[0].need_grow { return 2; }
+  if exe.count == 0 || cxhost_access_mode(tb, 0) != 0 {
+    HIO_err(mem, ar, "coax vocab: no coax/web/tool.sh beside this compiler; in a checkout run coax/web/tool.sh vocab NAME\n");
+    return 2;
+  }
+  av := HIO_strs(mem, ar, args.count);
+  if ar[0].need_grow { return 2; }
+  av[0] = tool;
+  av[1] = "vocab";
+  for i: 2..<args.count { av[i] = args[i]; }
+  ab := HIO_pack_nul(mem, ar, av);
+  if ar[0].need_grow { return 2; }
+  _ = cxhost_execv_replace(ab, cast(s32)av.count);
+  HIO_err_ln2(mem, ar, "coax vocab: cannot run ", tool);
+  return 2;
+}
+
+HSC_explain :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, p: DCA_Parsed) -> int #effects(foreign, io, reads, writes, traps) {
+  cv := ifx p.has_explain_code then p.explain_code else "";
+  cap := 262144;
+  while true {
+    buf := HIO_bytes(mem, ar, cap);
+    if ar[0].need_grow { return 1; }
+    r := DRE_explain_render(p.explain_all, p.explain_markdown, cv, buf);
+    if r.status == -1 { cap *= 2; continue; }
+    if r.status == 2 { HIO_err(mem, ar, DCA_usage()); return 2; }
+    if r.status == 1 { HIO_err_ln3(mem, ar, "coax: no error code '", cv, "'"); return 1; }
+    if r.written > 0 { _ = HIO_out_bytes(buf[0..<r.written]); }
+    return 0;
+  }
+  return 0;
+}
+
+HSC_proto_import_raw :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, raw: string, prefix: string, capture_desc: bool) -> HSC_ProtoResult #effects(all) {
+  core_s := HIO_embedded(mem, ar, 5);
+  mem_s := HIO_embedded(mem, ar, 6);
+  imp_s := HIO_embedded(mem, ar, 7);
+  fp_s := HIO_embedded(mem, ar, 8);
+  ver_s := HIO_embedded(mem, ar, 0);
+  if ar[0].need_grow { return HSC_ProtoResult.{}; }
+  if core_s.count == 0 {
+    return HSC_ProtoResult.{error = "proto imports are disabled in the build-only stage0 compiler"};
+  }
+  caps := DRP_caps();
+  if !HIO_require(ar, CDRV_F_D_TYPES, mem.d_types.count, caps.types * 2) ||
+     !HIO_require(ar, CDRV_F_D_FIELDS, mem.d_fields.count, caps.fields) ||
+     !HIO_require(ar, CDRV_F_D_VALUES, mem.d_values.count, caps.values) {
+    return HSC_ProtoResult.{};
+  }
+  rt_b := HIO_bytes(mem, ar, caps.runtime);
+  out_b := HIO_bytes(mem, ar, caps.output);
+  src_b := HIO_bytes(mem, ar, caps.source);
+  sha_b := HIO_bytes(mem, ar, 64);
+  groups := HIO_strs(mem, ar, caps.groups);
+  files := HIO_strs(mem, ar, caps.files);
+  deps := HIO_strs(mem, ar, caps.deps);
+  syms := HIO_strs(mem, ar, caps.symbols);
+  if ar[0].need_grow { return HSC_ProtoResult.{}; }
+  rr := DRP_prepare_runtime(core_s, mem_s, rt_b);
+  if rr.error.count > 0 { return HSC_ProtoResult.{error = rr.error}; }
+  rt_s := cast(string)rt_b[0..<rr.written];
+  att: DRP_Attempt;
+  asz := DRP_first_arena(raw.count);
+  while asz > 0 {
+    ab := HIO_bytes(mem, ar, asz);
+    if ar[0].need_grow { return HSC_ProtoResult.{}; }
+    att = DRP_import_attempt(mem.d_types[0..<caps.types], mem.d_types[caps.types..<caps.types * 2], mem.d_fields[0..<caps.fields], mem.d_values[0..<caps.values],
+                             groups, files, deps, syms, ab, out_b, raw, prefix, rt_s);
+    asz = att.retry_arena;
+  }
+  if att.error.count > 0 { return HSC_ProtoResult.{error = att.error}; }
+  pkg := DRP_import_package(raw, prefix, ver_s, rt_s, imp_s, fp_s, cast(string)out_b[0..<att.body_len], capture_desc, src_b, sha_b);
+  if pkg.error.count > 0 { return HSC_ProtoResult.{error = pkg.error}; }
+  return HSC_ProtoResult.{
+    source = cast(string)src_b[0..<pkg.source_len],
+    provenance = cast(string)src_b[0..<pkg.provenance_len],
+    raw_bytes = raw,
+    descriptor_sha256 = ifx capture_desc && pkg.sha_len == 64 then cast(string)sha_b[0..<64] else ""
+  };
+}
+
+HSC_proto_import_file :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, path: string, prefix: string, capture_desc: bool) -> HSC_ProtoResult #effects(all) {
+  core_s := HIO_embedded(mem, ar, 5);
+  if ar[0].need_grow { return HSC_ProtoResult.{}; }
+  if core_s.count == 0 {
+    return HSC_ProtoResult.{error = "proto imports are disabled in the build-only stage0 compiler"};
+  }
+  caps := DRP_caps();
+  pb := HIO_str_to_bytes(mem, ar, path);
+  m: [7] s64;
+  if ar[0].need_grow { return HSC_ProtoResult.{}; }
+  opened := cxhost_file_meta(pb, 1, m[..]) == 0 && m[0] == 1;
+  if !opened {
+    eb := HIO_bytes(mem, ar, path.count + 256);
+    if ar[0].need_grow { return HSC_ProtoResult.{}; }
+    rv := DRP_read_verdict(false, false, false, path, eb);
+    return HSC_ProtoResult.{error = cast(string)eb[0..<rv.err_len]};
+  }
+  if m[1] > caps.descriptor {
+    eb := HIO_bytes(mem, ar, path.count + 256);
+    if ar[0].need_grow { return HSC_ProtoResult.{}; }
+    rv := DRP_read_verdict(true, true, true, path, eb);
+    return HSC_ProtoResult.{error = cast(string)eb[0..<rv.err_len]};
+  }
+  rf := HIO_read_file(mem, ar, path);
+  if ar[0].need_grow { return HSC_ProtoResult.{}; }
+  if !rf.ok {
+    eb := HIO_bytes(mem, ar, path.count + 256);
+    if ar[0].need_grow { return HSC_ProtoResult.{}; }
+    rv := DRP_read_verdict(true, false, false, path, eb);
+    return HSC_ProtoResult.{error = cast(string)eb[0..<rv.err_len]};
+  }
+  return HSC_proto_import_raw(mem, ar, rf.val, prefix, capture_desc);
+}

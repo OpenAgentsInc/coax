@@ -248,11 +248,11 @@ tool_main :: () -> int #export_c #effects(all) {
   r = ask(c, fixture, "exports", "demo.circles", "", out[..], err[..]);
   bad += check(r.status == 1 && starts(cast(string) err[0..<r.err_n], 0, "coax: query: no module 'demo.circles'"), "an unknown module is refused");
 
-  // The compiler's sum-free sources, through every #load (prover/vcg.coax uses
-  // optionals, which coax.query.v1 refuses with E0911).
+  // The compiler's sum-free sources, through every #load (prover/, ctir/ and
+  // passes/trap-elide.coax use sums/switches, which coax.query.v1 refuses with E0911).
   comp_buf: [1024] u8;
   compiler := fs_join(dir, "compiler-query.coax", comp_buf[..]);
-  prep := [5] string.["sh", "-c", "grep -v -e 'prover/' -e 'ctir/' lib/compiler/compiler.coax | sed \"s|#load \\\"|#load \\\"$(pwd -P)/lib/compiler/|\" > \"$1\"", "sh", compiler];
+  prep := [5] string.["sh", "-c", "grep -v -e 'prover/' -e 'ctir/' -e 'passes/trap-elide.coax' lib/compiler/compiler.coax | sed \"s|#load \\\"|#load \\\"$(pwd -P)/lib/compiler/|\" > \"$1\"", "sh", compiler];
   r = proc_run(prep[..], 30000, out[..], err[..]);
   cold_t0 := proc_now_ms();
   r = ask(c, compiler, "defines", "CK_target", "--fresh", out[..], err[..]);

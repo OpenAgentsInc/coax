@@ -172,8 +172,7 @@ class Parser(unittest.TestCase):
             self.assertEqual(s.depth,0)
             if not accepted:self.assertEqual(LX.raw(s.code),b'E0221')
     def test_native_bridge_under_sanitizers(self):
-        # The complete compiler links the actual generated compiler modules.
-        # This covers pointer/value-list reconstruction as well as the C kernel.
+        # The complete compiler links the pure-C11 generated driver and host shim.
         # Private changed-code builds retain their coherent C/header tuple outside
         # bin; never silently mix it with an installed parser/checker header.
         artifacts=Path(os.environ.get('COAX_TEST_ARTIFACT_DIR',ROOT/'bin')).resolve()
@@ -181,13 +180,38 @@ class Parser(unittest.TestCase):
         if os.environ.get('COAX_NATIVE_BRIDGE_DIR'):
             native=Path(os.environ['COAX_NATIVE_BRIDGE_DIR']).resolve()
             native.mkdir(parents=True,exist_ok=False)
-        # The two units are minutes of compiling under the sanitizers, so their
-        # objects are kept by what they are made from and compiled side by side
-        # (sanitized_build.py, #13145); only the link runs every time.
-        exe=native/'coax-sanitized';flags=SB.FLAGS;cxx=os.environ.get('CXX','c++')
-        objs=SB.objects([(os.environ.get('CC','cc'),['-std=c11',*flags],artifacts/'proto_importer.c'),
-                         (cxx,['-std=c++20',*flags,'-I',artifacts],ROOT/'src/main.cpp')])
-        SB.link(cxx,flags,objs[::-1],exe)
+        # Both C11 units are cached by what they are made from and compiled side
+        # by side (sanitized_build.py, #13145); only the link runs every time.
+        exe=native/'coax-sanitized';flags=SB.FLAGS;cc=os.environ.get('CC','cc')
+        driver_c=artifacts/'coax-driver.c'
+        if not driver_c.is_file():driver_c=ROOT/'bootstrap/coax-driver.c'
+        shim_flags=['-std=c11',*flags,'-DCOAX_PURE_C11_DRIVER','-I',driver_c.parent,'-I',ROOT/'src']
+        if (artifacts/'proto_runtime.inc').is_file():
+            shim_flags+=['-DCOAX_HAS_PROTO_RUNTIME','-I',artifacts]
+        parts_dir=(artifacts if os.access(artifacts,os.W_OK) else native)/'.driver-parts'
+        parts_dir.mkdir(parents=True,exist_ok=True)
+        prelude=[];units={};cur=None
+        with driver_c.open('r',encoding='utf-8') as src_f:
+            for line in src_f:
+                s=line.rstrip('\r\n')
+                if s.startswith('/* coax-unit ') and s.endswith(' */') and s[13:-3].isalnum():
+                    cur=s[13:-3];units[cur]=['#include "driver.prelude.h"\n']
+                elif cur is None:prelude.append(line)
+                else:units[cur].append(line)
+        if units:
+            def stage(p,txt):
+                if not p.is_file() or p.read_text(encoding='utf-8')!=txt:
+                    tmp=p.with_name(f'{p.name}.{os.getpid()}.tmp');tmp.write_text(txt,encoding='utf-8');os.replace(tmp,p)
+            stage(parts_dir/'driver.prelude.h',''.join(prelude))
+            driver_units=[]
+            for uid,lines in units.items():
+                up=parts_dir/f'driver.u{uid}.c';stage(up,''.join(lines))
+                driver_units.append((cc,['-std=c11',*flags,'-I',parts_dir],up))
+        else:
+            driver_units=[(cc,['-std=c11',*flags],driver_c)]
+        objs=SB.objects([(cc,shim_flags,ROOT/'src/host_shim.c'),*driver_units])
+        link_libs=['-lm'] if sys.platform=='darwin' else ['-lm','-pthread']
+        SB.link(cc,flags,[*objs,*link_libs],exe)
         # A new compiler's first check of checker.coax runs every check under the
         # sanitizers, 660 CPU seconds: 77 s on an idle host and several times that
         # on a busy one, so SB.run's backstop, not 180 s on the clock.

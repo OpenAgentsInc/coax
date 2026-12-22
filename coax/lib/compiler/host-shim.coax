@@ -18,6 +18,84 @@ cxhost_set_sock_timeout :: (fd: s32, is_send: s32, sec: s32) -> s32 #foreign #ef
 cxhost_peek_state :: (fd: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(256);
 cxhost_resident_signals_init :: () -> s32 #foreign #effects(foreign, io) #stack_bound(256);
 cxhost_resident_wake_drain :: () -> s32 #foreign #effects(foreign, io) #stack_bound(512);
+cxhost_resident_signals_close_child :: () #foreign #effects(foreign, io) #stack_bound(128);
+
+cxhost_argc :: () -> s32 #foreign #effects(foreign) #stack_bound(64);
+cxhost_argv_at :: (idx: s32, out: [] u8) -> s64 #foreign #effects(foreign, writes) #stack_bound(256);
+cxhost_env_count :: () -> s32 #foreign #effects(foreign) #stack_bound(128);
+cxhost_env_at :: (idx: s32, out: [] u8) -> s64 #foreign #effects(foreign, writes) #stack_bound(256);
+cxhost_getenv_bytes :: (name: [] const u8, out: [] u8) -> s64 #foreign #effects(foreign, reads, writes) #stack_bound(1024);
+cxhost_getcwd_bytes :: (out: [] u8) -> s64 #foreign #effects(foreign, io, writes) #stack_bound(4608);
+cxhost_exe_path :: (out: [] u8) -> s64 #foreign #effects(foreign, io, writes) #stack_bound(9216);
+cxhost_getpid_self :: () -> s32 #foreign #effects(foreign, io) #stack_bound(64);
+cxhost_getppid_self :: () -> s32 #foreign #effects(foreign, io) #stack_bound(64);
+cxhost_time_sec :: () -> s64 #foreign #effects(clock, foreign) #stack_bound(64);
+cxhost_close_above :: (min_fd: s32) #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_pwrite_trunc_fd :: (fd: s32, data: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(256);
+cxhost_isatty_fd :: (fd: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(128);
+cxhost_umask_op :: (mask: s32, set_only: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(128);
+cxhost_chdir_bytes :: (path: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(4608);
+cxhost_adopt_serve_env :: (exe: [] const u8, cwd: [] const u8, mask: s32, args_blob: [] const u8, argc: s32, env_blob: [] const u8, envc: s32, stdio_fds: [] const s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(5120);
+cxhost_sleep_ms :: (ms: s32) #foreign #effects(clock, foreign, io) #stack_bound(256);
+cxhost_write_fd :: (fd: s32, data: [] const u8) -> s64 #foreign #effects(foreign, io, reads) #stack_bound(512);
+cxhost_read_fd_exact :: (fd: s32, out: [] u8) -> s64 #foreign #effects(foreign, io, writes) #stack_bound(512);
+cxhost_read_fd_some :: (fd: s32, out: [] u8, nonblock: s32) -> s64 #foreign #effects(foreign, io, writes) #stack_bound(512);
+cxhost_read_fd_all :: (fd: s32, out: [] u8) -> s64 #foreign #effects(foreign, io, writes) #stack_bound(512);
+cxhost_pread_fd_all :: (fd: s32, out: [] u8) -> s64 #foreign #effects(foreign, io, writes) #stack_bound(512);
+cxhost_dup2_fd :: (oldfd: s32, newfd: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(128);
+cxhost_close_fd :: (fd: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(128);
+cxhost_embedded_blob :: (kind: s32, out: [] u8) -> s64 #foreign #effects(foreign, writes) #stack_bound(256);
+
+cxhost_realpath_bytes :: (path: [] const u8, weak: s32, out: [] u8) -> s64 #foreign #effects(foreign, io, reads, writes) #stack_bound(11264);
+cxhost_file_meta :: (path: [] const u8, follow_links: s32, meta_out: [] s64) -> s32 #foreign #effects(foreign, io, reads, writes) #stack_bound(4608);
+cxhost_access_mode :: (path: [] const u8, mode: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(4608);
+cxhost_read_bytes :: (path: [] const u8, out: [] u8) -> s64 #foreign #effects(foreign, io, reads, writes) #stack_bound(5120);
+cxhost_write_bytes :: (path: [] const u8, data: [] const u8, mode: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(5120);
+cxhost_append_bytes :: (path: [] const u8, data: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(5120);
+cxhost_write_atomic_bytes :: (dest: [] const u8, tmp: [] const u8, data: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(2048);
+cxhost_unlink_bytes :: (path: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(4608);
+cxhost_rename_bytes :: (src: [] const u8, dst: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(1024);
+cxhost_touch_now :: (path: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(4608);
+cxhost_mkdir_p_bytes :: (path: [] const u8, mode: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(9216);
+cxhost_dir_usable_bytes :: (path: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(5120);
+cxhost_dir_nonempty_bytes :: (path: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(5120);
+cxhost_mkdtemp_bytes :: (prefix: [] const u8, out: [] u8) -> s64 #foreign #effects(foreign, io, reads, writes) #stack_bound(4608);
+cxhost_mkstemp_anon :: () -> s32 #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_rm_rf_bytes :: (path: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(9216);
+cxhost_list_dir_bytes :: (dir: [] const u8, recursive: s32, names_out: [] u8, meta_out: [] s64) -> s64 #foreign #effects(foreign, io, reads, writes) #stack_bound(9216);
+cxhost_token_try_lock_bytes :: (path: [] const u8, line: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(5120);
+cxhost_token_read_locked_bytes :: (path: [] const u8, out: [] u8) -> s64 #foreign #effects(foreign, io, reads, writes) #stack_bound(5120);
+cxhost_open_lock_bytes :: (path: [] const u8, exclusive: s32, nonblock: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(5120);
+cxhost_flock_fd :: (fd: s32, exclusive: s32, nonblocking: s32, unlock: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(256);
+
+cxhost_unix_listen_bytes :: (sock_path: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(5120);
+cxhost_unix_connect_bytes :: (sock_path: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(5120);
+cxhost_unix_accept :: (listener_fd: s32, rcv_timeout_sec: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(512);
+cxhost_send_head_bytes :: (fd: s32, head16: [] const u8, pass_stdio: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(1024);
+cxhost_recv_head_bytes :: (fd: s32, head16: [] u8, streams_out: [] s32) -> s32 #foreign #effects(foreign, io, writes) #stack_bound(1024);
+cxhost_report_pair_bytes :: (pair_out: [] s32) -> s32 #foreign #effects(foreign, io, writes) #stack_bound(512);
+cxhost_poll_in_bytes :: (fds: [] const s32, ready_out: [] u8, timeout_ms: s32) -> s32 #foreign #effects(foreign, io, reads, writes) #stack_bound(512);
+cxhost_spawn_daemon_bytes :: (exe: [] const u8, dir: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(1536);
+cxhost_log_line_bytes :: (log_fd: s32, msg: [] const u8) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(2560);
+cxhost_reap_any_bytes :: (status4_out: [] s32) -> s32 #foreign #effects(foreign, io, writes) #stack_bound(512);
+cxhost_open_append_fd :: (path: [] const u8, mode: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(4608);
+
+cxhost_spawn_sync :: (argv_blob: [] const u8, argc: s32, cwd: [] const u8, flags: s32, timeout_ms: s32, out_buf: [] u8, err_buf: [] u8, status_out: [] s64) -> s32 #foreign #effects(clock, foreign, io, reads, writes) #stack_bound(9216);
+cxhost_spawn_bg_detached :: (argv_blob: [] const u8, argc: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(2048);
+cxhost_execv_replace :: (argv_blob: [] const u8, argc: s32) -> s32 #foreign #effects(foreign, io, reads) #stack_bound(1024);
+cxhost_run_batch_procs :: (exe: [] const u8, args_blob: [] const u8, arg_spans: [] const s64, max_jobs: s32, timeout_ms: s32, stop_on_fail: s32, out_blob: [] u8, results_out: [] s64) -> s32 #foreign #effects(clock, foreign, io, reads, writes) #stack_bound(16384);
+cxhost_pipe_open :: (fds_out: [] s32) -> s32 #foreign #effects(foreign, io, writes) #stack_bound(256);
+cxhost_fork_child :: () -> s32 #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_exit_now :: (code: s32) #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_kill_pid :: (pid: s32, sig: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(128);
+cxhost_waitpid_one :: (pid: s32, nohang: s32, status4_out: [] s32) -> s32 #foreign #effects(foreign, io, writes) #stack_bound(256);
+cxhost_shm_open :: (byte_len: s64) -> s32 #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_shm_close :: (shm_id: s32) -> s32 #foreign #effects(foreign, io) #stack_bound(256);
+cxhost_shm_atomic_next :: (shm_id: s32, slot_idx: s64) -> s64 #foreign #effects(foreign, io) #stack_bound(128);
+cxhost_shm_u8_set :: (shm_id: s32, byte_off: s64, val: u8) #foreign #effects(foreign, io) #stack_bound(128);
+cxhost_shm_u8_get :: (shm_id: s32, byte_off: s64) -> u8 #foreign #effects(foreign, io) #stack_bound(128);
+cxhost_shm_s64_set :: (shm_id: s32, slot_idx: s64, val: s64) #foreign #effects(foreign, io) #stack_bound(128);
+cxhost_shm_s64_get :: (shm_id: s32, slot_idx: s64) -> s64 #foreign #effects(foreign, io) #stack_bound(128);
 
 HS_audit_read :: (path: string, slot: s32, cap: s64) -> int #export_c #effects(foreign, io, reads, writes, traps) #stack_bound(1024) {
   ok := DR_path_valid(path);
@@ -75,4 +153,93 @@ HS_audit_serve_ipc :: (fd: s32, sec: s32) -> int #export_c #effects(foreign, io,
   wfd := cxhost_resident_signals_init();
   if wfd < 0 { return -1; }
   return cast(int)cxhost_resident_wake_drain();
+}
+
+HS_audit_driver_fs_proc :: (buf: [] u8, meta: [] s64, fds: [] s32, probe_kind: s32) -> s64 #export_c #effects(clock, foreign, io, reads, writes, traps) #stack_bound(32768) {
+  if probe_kind == 0 {
+    ac := cxhost_argc();
+    ec := cxhost_env_count();
+    pid := cxhost_getpid_self();
+    ppid := cxhost_getppid_self();
+    tsec := cxhost_time_sec();
+    if probe_kind < 0 { cxhost_close_above(64); }
+    _ = cxhost_pwrite_trunc_fd(-1, buf);
+    tty := cxhost_isatty_fd(1);
+    um := cxhost_umask_op(0, 0);
+    _ = cxhost_argv_at(0, buf);
+    _ = cxhost_env_at(0, buf);
+    _ = cxhost_getenv_bytes(buf, buf);
+    _ = cxhost_getcwd_bytes(buf);
+    _ = cxhost_exe_path(buf);
+    _ = cxhost_embedded_blob(0, buf);
+    return cast(s64)ac + cast(s64)ec + cast(s64)pid + cast(s64)ppid + tsec + cast(s64)tty + cast(s64)um;
+  }
+  if probe_kind == 1 {
+    _ = cxhost_realpath_bytes(buf, 1, buf);
+    _ = cxhost_file_meta(buf, 1, meta);
+    _ = cxhost_access_mode(buf, 0);
+    _ = cxhost_read_bytes(buf, buf);
+    _ = cxhost_write_bytes(buf, buf, 420);
+    _ = cxhost_append_bytes(buf, buf);
+    _ = cxhost_write_atomic_bytes(buf, buf, buf);
+    _ = cxhost_unlink_bytes(buf);
+    _ = cxhost_rename_bytes(buf, buf);
+    _ = cxhost_touch_now(buf);
+    _ = cxhost_mkdir_p_bytes(buf, 493);
+    _ = cxhost_dir_usable_bytes(buf);
+    _ = cxhost_dir_nonempty_bytes(buf);
+    _ = cxhost_mkdtemp_bytes(buf, buf);
+    _ = cxhost_rm_rf_bytes(buf);
+    _ = cxhost_list_dir_bytes(buf, 0, buf, meta);
+    _ = cxhost_token_try_lock_bytes(buf, buf);
+    _ = cxhost_token_read_locked_bytes(buf, buf);
+    _ = cxhost_open_lock_bytes(buf, 1, 1);
+    return cast(s64)cxhost_flock_fd(-1, 0, 0, 1);
+  }
+  if probe_kind == 2 {
+    _ = cxhost_chdir_bytes(buf);
+    _ = cxhost_adopt_serve_env(buf, buf, 18, buf, 0, buf, 0, fds);
+    cxhost_sleep_ms(0);
+    _ = cxhost_write_fd(-1, buf);
+    _ = cxhost_read_fd_exact(-1, buf);
+    _ = cxhost_read_fd_some(-1, buf, 1);
+    _ = cxhost_read_fd_all(-1, buf);
+    _ = cxhost_pread_fd_all(-1, buf);
+    _ = cxhost_dup2_fd(-1, -1);
+    _ = cxhost_close_fd(-1);
+    _ = cxhost_mkstemp_anon();
+    _ = cxhost_unix_listen_bytes(buf);
+    _ = cxhost_unix_connect_bytes(buf);
+    _ = cxhost_unix_accept(-1, 0);
+    _ = cxhost_send_head_bytes(-1, buf, 0);
+    _ = cxhost_recv_head_bytes(-1, buf, fds);
+    _ = cxhost_report_pair_bytes(fds);
+    _ = cxhost_poll_in_bytes(fds, buf, 0);
+    _ = cxhost_spawn_daemon_bytes(buf, buf);
+    _ = cxhost_log_line_bytes(-1, buf);
+    _ = cxhost_reap_any_bytes(fds);
+    cxhost_resident_signals_close_child();
+    return cast(s64)cxhost_open_append_fd(buf, 384);
+  }
+  if probe_kind == 3 {
+    _ = cxhost_spawn_sync(buf, 0, buf, 0, 0, buf, buf, meta);
+    _ = cxhost_spawn_bg_detached(buf, 0);
+    _ = cxhost_execv_replace(buf, 0);
+    _ = cxhost_run_batch_procs(buf, buf, meta, 1, 0, 0, buf, meta);
+    _ = cxhost_pipe_open(fds);
+    if probe_kind < 0 {
+      _ = cxhost_fork_child();
+      cxhost_exit_now(0);
+    }
+    _ = cxhost_kill_pid(-1, 0);
+    _ = cxhost_waitpid_one(-1, 1, fds);
+    sid := cxhost_shm_open(0);
+    _ = cxhost_shm_atomic_next(sid, 0);
+    cxhost_shm_u8_set(sid, 0, 0);
+    _ = cxhost_shm_u8_get(sid, 0);
+    cxhost_shm_s64_set(sid, 0, 0);
+    _ = cxhost_shm_s64_get(sid, 0);
+    return cast(s64)cxhost_shm_close(sid);
+  }
+  return 0;
 }

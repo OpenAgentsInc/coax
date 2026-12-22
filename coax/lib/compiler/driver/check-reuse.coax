@@ -1,0 +1,2094 @@
+// Standalone #authority check-reuse, check-cache account/eviction, authority
+// capacity codec, check-times, NearWriter/NearReader, and JSON/source-digest
+// kernel for coax0 (R25, #34).
+// Loads only ../ast-graph.coax so coax test and coax mutate finish in ~2s.
+#load "../ast-graph.coax";
+#authority;
+
+DCR_CAPACITY_TOP     :: 5;
+DCR_NEAR_MAX         :: 8;
+DCR_AUTH_CAP_MAX     :: 32;
+DCR_AUTH_RECORD_MAX  :: 8388608;
+DCR_REUSE_NUMBERS    :: 10;
+DCR_REUSE_FIELDS     :: 15;
+DCR_U64_MAX_DIV10    :: cast(u64)1844674407370955161;
+DCR_U64_MAX_MOD10    :: cast(u64)5;
+DCR_MAX_SEC_NS       :: cast(u64)1800000000;
+
+DCR_EV_PASSED         :: cast(u32)0;
+DCR_EV_COUNTEREXAMPLE :: cast(u32)1;
+DCR_EV_INCONCLUSIVE   :: cast(u32)2;
+DCR_EV_INFRASTRUCTURE :: cast(u32)3;
+DCR_EV_NOT_CHECKED    :: cast(u32)4;
+
+DCR_Buf :: struct {
+  out: [] u8;
+  at: int;
+  overflow: bool;
+}
+
+DCR_ParseU64 :: struct {
+  ok: bool;
+  val: u64;
+  next: int;
+}
+
+DCR_Span :: struct {
+  start: int;
+  end_at: int;
+}
+
+DCR_CacheAccount :: struct {
+  known: bool;
+  records: u64;
+  bytes: u64;
+}
+
+DCR_CacheEntry :: struct {
+  when_ns: s64;
+  name: string;
+  size: u64;
+}
+
+DCR_EvictPlan :: struct {
+  removed: u64;
+  left_files: u64;
+  left_bytes: u64;
+}
+
+DCR_CapRow :: struct {
+  name: string;
+  code: string;
+  used: u64;
+  limit: u64;
+  unit: string;
+  fix: string;
+  consumer_start: int;
+  consumer_count: int;
+}
+
+DCR_CapConsumer :: struct {
+  what: string;
+  amount: u64;
+  at: string;
+  span_json: string;
+  place_json: string;
+}
+
+DCR_CapDecodeResult :: struct {
+  ok: bool;
+  overflow: bool;
+  row_count: int;
+  consumer_count: int;
+  arena_used: int;
+}
+
+DCR_NearRow :: struct {
+  key: string;
+  resource: string;
+  used: u64;
+  limit: u64;
+  unit: string;
+  fix: string;
+  consumer_start: int;
+  consumer_count: int;
+}
+
+DCR_NearRawConsumer :: struct {
+  what: string;
+  amount: u64;
+  has_loc: bool;
+  line: u64;
+  col: u64;
+  offset: u64;
+}
+
+DCR_NearIndexedConsumer :: struct {
+  what: string;
+  amount: u64;
+  has_loc: bool;
+  item_id: string;
+  full_digest: string;
+  rel_token: u64;
+}
+
+DCR_NearDecodeResult :: struct {
+  ok: bool;
+  overflow: bool;
+  row_count: int;
+  consumer_count: int;
+}
+
+DCR_ReuseEntry :: struct {
+  check_id: string;
+  key: string;
+  numbers: [10]u64;
+  ran_start: int;
+  ran_count: int;
+  committed_start: int;
+  committed_count: int;
+  near: string;
+}
+
+DCR_ReuseParseResult :: struct {
+  ok: bool;
+  overflow: bool;
+  proc_count: int;
+  entry_count: int;
+  id_count: int;
+  arena_used: int;
+}
+
+DCR_CheckTime :: struct {
+  name: string;
+  ns: u64;
+}
+
+DCR_CheckTimesResult :: struct {
+  ok: bool;
+  overflow: bool;
+  count: int;
+}
+
+DCR_HashRow :: struct {
+  path: string;
+  sha256: string;
+}
+
+DCR_ProfileReportSpec :: struct {
+  compiler: string;
+  command: string;
+  backend: string;
+  profile_identity: int;
+  arithmetic: int;
+  development: bool;
+  optimization: int;
+  is_native: bool;
+  native_invoked: bool;
+  debug_info: bool;
+  exit_status: int;
+  emitted_sha256: string;
+  artifact_sha256: string;
+}
+
+DCR_EvidenceClaim :: struct {
+  kind: string;
+  name: string;
+  outcome: u32 = 4;
+  has_at: bool;
+  file: string;
+  loc: AG_Loc;
+  cases: u64;
+  steps: u64;
+  code: string;
+  message: string;
+  counterexample: string;
+}
+
+DCR_EvidenceSpec :: struct {
+  command: string;
+  input: string;
+  compiler_version: string;
+  compiler_sha256: string;
+  wrapping: bool;
+  library: bool;
+  has_only: bool;
+  only: string;
+  list: bool;
+  root_only: bool;
+  check_steps: u64;
+  check_slots: u64;
+  check_containers: u64;
+  run_steps: u64;
+  checked: bool;
+  has_mutation: bool;
+  mutation_outcome: u32 = 4;
+  mutation_detail: string;
+  infrastructure: bool;
+  exit_status: int;
+}
+
+DCR_b_finish :: (b: [] DCR_Buf) -> int #effects(reads, traps) {
+  if b[0].overflow { return -1; }
+  return b[0].at;
+}
+
+DCR_w_byte :: (b: [] DCR_Buf, ch: u8) #effects(reads, writes, traps) {
+  if b[0].overflow { return; }
+  if b[0].at >= b[0].out.count { b[0].overflow = true; return; }
+  b[0].out[b[0].at] = ch;
+  b[0].at += 1;
+}
+
+DCR_w_str :: (b: [] DCR_Buf, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    DCR_w_byte(b, s[i]);
+  }
+}
+
+DCR_w_u64 :: (b: [] DCR_Buf, val: u64) #effects(reads, writes, traps) {
+  if val == 0 { DCR_w_byte(b, 48); return; }
+  digits: [20]u8;
+  n := 0;
+  cur := val;
+  while cur > 0 {
+    digits[n] = cast,trunc(u8)(48 + cur % 10);
+    cur = cur / 10;
+    n += 1;
+  }
+  while n > 0 {
+    n -= 1;
+    DCR_w_byte(b, digits[n]);
+  }
+}
+
+DCR_w_pad20_u64 :: (b: [] DCR_Buf, val: u64) #effects(reads, writes, traps) {
+  digits: [20]u8;
+  cur := val;
+  for k: 0..<20 {
+    digits[19 - k] = cast,trunc(u8)(48 + cur % 10);
+    cur = cur / 10;
+  }
+  for i: 0..<20 {
+    DCR_w_byte(b, digits[i]);
+  }
+}
+
+DCR_w_int :: (b: [] DCR_Buf, val: int) #effects(reads, writes, traps) {
+  if val < 0 {
+    DCR_w_byte(b, 45);
+    DCR_w_u64(b, (cast,trunc(u64)val ^ 0xFFFFFFFFFFFFFFFF) + 1);
+    return;
+  }
+  DCR_w_u64(b, cast(u64)val);
+}
+
+DCR_w_bool :: (b: [] DCR_Buf, v: bool) #effects(reads, writes, traps) {
+  DCR_w_str(b, ifx v then "true" else "false");
+}
+
+DCR_hex_digit :: (nib: u8) -> u8 #effects(traps) {
+  return ifx nib < 10 then 48 + nib else 87 + nib;
+}
+
+DCR_hex_nibble :: (c: u8) -> int #effects(traps) {
+  if c >= 48 && c <= 57 { return cast(int)(c - 48); }
+  if c >= 97 && c <= 102 { return cast(int)(c - 87); }
+  return -1;
+}
+
+DCR_w_hex_bytes :: (b: [] DCR_Buf, raw: string) #effects(reads, writes, traps) {
+  for i: 0..<raw.count {
+    c := raw[i];
+    DCR_w_byte(b, DCR_hex_digit(c >> 4));
+    DCR_w_byte(b, DCR_hex_digit(c & 15));
+  }
+}
+
+DCR_w_json_chars :: (b: [] DCR_Buf, s: string) #effects(reads, writes, traps) {
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 34 || c == 92 {
+      DCR_w_byte(b, 92);
+      DCR_w_byte(b, c);
+    } else if c == 10 {
+      DCR_w_str(b, "\\n");
+    } else if c < 32 {
+      DCR_w_str(b, "\\u00");
+      DCR_w_byte(b, DCR_hex_digit(c >> 4));
+      DCR_w_byte(b, DCR_hex_digit(c & 15));
+    } else {
+      DCR_w_byte(b, c);
+    }
+  }
+}
+
+DCR_w_json_str :: (b: [] DCR_Buf, s: string) #effects(reads, writes, traps) {
+  DCR_w_byte(b, 34);
+  DCR_w_json_chars(b, s);
+  DCR_w_byte(b, 34);
+}
+
+DCR_w_json_nullable :: (b: [] DCR_Buf, s: string) #effects(reads, writes, traps) {
+  if s == "" { DCR_w_str(b, "null"); return; }
+  DCR_w_json_str(b, s);
+}
+
+DCR_w_quoted :: (b: [] DCR_Buf, s: string) #effects(reads, writes, traps) {
+  DCR_w_byte(b, 34);
+  for i: 0..<s.count {
+    c := s[i];
+    if c == 34 || c == 92 { DCR_w_byte(b, 92); }
+    DCR_w_byte(b, c);
+  }
+  DCR_w_byte(b, 34);
+}
+
+DCR_is_ws :: (c: u8) -> bool #pure {
+  return c == 32 || (c >= 9 && c <= 13);
+}
+
+DCR_str_lt :: (a: string, b: string) -> bool #effects(reads, traps) {
+  lim := ifx a.count < b.count then a.count else b.count; // mutant: equivalent (at a.count == b.count both yield b.count)
+  for i: 0..<lim {
+    if a[i] != b[i] { return a[i] < b[i]; } // mutant: equivalent (guarded by a[i] != b[i])
+  }
+  return a.count < b.count;
+}
+
+DCR_starts_with :: (s: string, prefix: string) -> bool #effects(reads, traps) {
+  if s.count < prefix.count { return false; }
+  return s[0..<prefix.count] == prefix;
+}
+
+DCR_parse_u64_span :: (s: string, from: int, stop: int) -> DCR_ParseU64 #effects(reads, traps) {
+  if from >= stop { return DCR_ParseU64.{}; }
+  val: u64 = 0;
+  for i: from..<stop {
+    c := s[i];
+    if c < 48 || c > 57 { return DCR_ParseU64.{}; }
+    d := cast(u64)(c - 48);
+    if val > DCR_U64_MAX_DIV10 || (val == DCR_U64_MAX_DIV10 && d > DCR_U64_MAX_MOD10) {
+      return DCR_ParseU64.{};
+    }
+    val = val * 10 + d;
+  }
+  return DCR_ParseU64.{ok = true, val = val, next = stop};
+}
+
+DCR_parse_u64_ws :: (s: string, from: int, stop: int) -> DCR_ParseU64 #effects(reads, traps) {
+  i := from;
+  while i < stop && DCR_is_ws(s[i]) { i += 1; }
+  if i >= stop || s[i] < 48 || s[i] > 57 { return DCR_ParseU64.{}; }
+  val: u64 = 0;
+  while i < stop && s[i] >= 48 && s[i] <= 57 {
+    d := cast(u64)(s[i] - 48);
+    if val > DCR_U64_MAX_DIV10 || (val == DCR_U64_MAX_DIV10 && d > DCR_U64_MAX_MOD10) {
+      return DCR_ParseU64.{};
+    }
+    val = val * 10 + d;
+    i += 1;
+  }
+  return DCR_ParseU64.{ok = true, val = val, next = i};
+}
+
+DCR_valid_slice_range :: (start: int, count: int, total: int) -> bool #effects(traps) {
+  if count < 0 { return false; }
+  if count == 0 { return true; }
+  return start >= 0 && start <= total - count;
+}
+
+DCR_auth_record_admitted :: (n: int) -> bool #pure {
+  return n >= 0 && n <= DCR_AUTH_RECORD_MAX;
+}
+
+DCR_cache_apply :: (base: u64, delta: s64) -> u64 #export_c #effects(traps) {
+  if delta < 0 {
+    mag := (cast,trunc(u64)delta ^ 0xFFFFFFFFFFFFFFFF) + 1;
+    if mag > base { return 0; } // mutant: equivalent (at mag == base, base - mag is also 0)
+    return base - mag;
+  }
+  return base + cast(u64)delta;
+}
+
+DCR_cache_account_parse :: (raw: string) -> DCR_CacheAccount #export_c #effects(reads, traps) {
+  end_at := 0;
+  while end_at < raw.count && raw[end_at] != 0 { end_at += 1; }
+  at := 0;
+  while at < end_at && DCR_is_ws(raw[at]) { at += 1; }
+  s0 := at;
+  while at < end_at && !DCR_is_ws(raw[at]) { at += 1; }
+  if raw[s0..<at] != "coax.check-cache-account.v1" { return DCR_CacheAccount.{}; }
+  rec := DCR_parse_u64_ws(raw, at, end_at);
+  if !rec.ok || rec.next >= end_at || !DCR_is_ws(raw[rec.next]) { return DCR_CacheAccount.{}; }
+  byt := DCR_parse_u64_ws(raw, rec.next, end_at);
+  if !byt.ok { return DCR_CacheAccount.{}; }
+  tail := byt.next;
+  while tail < end_at && DCR_is_ws(raw[tail]) { tail += 1; }
+  if tail != end_at { return DCR_CacheAccount.{}; }
+  return DCR_CacheAccount.{known = true, records = rec.val, bytes = byt.val};
+}
+
+DCR_cache_account_format :: (acc: DCR_CacheAccount, out: [] u8) -> int #export_c #effects(reads, writes, traps) {
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  if acc.known {
+    DCR_w_str(b[..], "coax.check-cache-account.v1 ");
+    DCR_w_pad20_u64(b[..], acc.records);
+    DCR_w_byte(b[..], 32);
+    DCR_w_pad20_u64(b[..], acc.bytes);
+    DCR_w_byte(b[..], 10);
+  } else {
+    DCR_w_str(b[..], "coax.check-cache-account.v1 unknown\n");
+  }
+  return DCR_b_finish(b[..]);
+}
+
+DCR_cache_account_over :: (acc: DCR_CacheAccount, files_limit: u64, bytes_limit: u64) -> bool #export_c #pure {
+  return !acc.known || acc.records > files_limit || acc.bytes > bytes_limit;
+}
+
+DCR_cache_entry_lt :: (a: DCR_CacheEntry, b: DCR_CacheEntry) -> bool #effects(reads, traps) {
+  if a.when_ns != b.when_ns { return a.when_ns < b.when_ns; } // mutant: equivalent (guarded by a.when_ns != b.when_ns)
+  return DCR_str_lt(a.name, b.name);
+}
+
+DCR_cache_plan_eviction :: (
+  entries: [] DCR_CacheEntry,
+  files_limit: u64,
+  bytes_limit: u64,
+  evict_mask_out: [] bool
+) -> DCR_EvictPlan #export_c #effects(reads, writes, traps) {
+  for i: 0..<evict_mask_out.count {
+    evict_mask_out[i] = false;
+  }
+  for i: 0..<entries.count { // mutant: equivalent (at i == 0, j == 0 so loop body is a no-op)
+    cur := entries[i];
+    j := i;
+    while j > 0 && DCR_cache_entry_lt(cur, entries[j - 1]) {
+      entries[j] = entries[j - 1];
+      j -= 1;
+    }
+    entries[j] = cur;
+  }
+  left_files := cast(u64)entries.count;
+  left_bytes: u64 = 0;
+  for i: 0..<entries.count {
+    left_bytes += entries[i].size;
+  }
+  removed: u64 = 0;
+  if left_files > files_limit || left_bytes > bytes_limit {
+    keep_files := files_limit - files_limit / 8;
+    keep_bytes := bytes_limit - bytes_limit / 8;
+    lim := ifx entries.count < evict_mask_out.count then entries.count else evict_mask_out.count; // mutant: equivalent (at equal counts both yield evict_mask_out.count)
+    for i: 0..<lim {
+      if left_files <= keep_files && left_bytes <= keep_bytes { break; }
+      evict_mask_out[i] = true;
+      left_files -= 1;
+      left_bytes -= entries[i].size;
+      removed += 1;
+    }
+  }
+  return DCR_EvictPlan.{removed = removed, left_files = left_files, left_bytes = left_bytes};
+}
+
+DCR_render_check_cache_status :: (
+  dir: string,
+  acc: DCR_CacheAccount,
+  files_limit: u64,
+  bytes_limit: u64,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  DCR_w_str(b[..], "dir ");
+  DCR_w_str(b[..], dir);
+  DCR_w_byte(b[..], 10);
+  if acc.known {
+    DCR_w_str(b[..], "records ");
+    DCR_w_u64(b[..], acc.records);
+    DCR_w_str(b[..], "\nbytes ");
+    DCR_w_u64(b[..], acc.bytes);
+    DCR_w_byte(b[..], 10);
+  } else {
+    DCR_w_str(b[..], "records unknown\nbytes unknown\n");
+  }
+  DCR_w_str(b[..], "limit records ");
+  DCR_w_u64(b[..], files_limit);
+  DCR_w_str(b[..], "\nlimit bytes ");
+  DCR_w_u64(b[..], bytes_limit);
+  DCR_w_byte(b[..], 10);
+  return DCR_b_finish(b[..]);
+}
+
+DCR_QuotedTok :: struct {
+  ok: bool;
+  ulen: int;
+  body_start: int;
+  body_end: int;
+  next: int;
+}
+
+DCR_scan_quoted :: (s: string, from: int, stop: int) -> DCR_QuotedTok #effects(reads, traps) {
+  i := from;
+  while i < stop && DCR_is_ws(s[i]) { i += 1; }
+  if i >= stop || s[i] != 34 { return DCR_QuotedTok.{}; }
+  i += 1;
+  body_start := i;
+  ulen := 0;
+  while i < stop {
+    c := s[i];
+    if c == 34 {
+      return DCR_QuotedTok.{ok = true, ulen = ulen, body_start = body_start, body_end = i, next = i + 1};
+    }
+    if c == 92 {
+      i += 1;
+      if i >= stop { return DCR_QuotedTok.{}; } // mutant: equivalent (i < stop before i += 1 implies i <= stop)
+    }
+    ulen += 1;
+    i += 1;
+  }
+  return DCR_QuotedTok.{};
+}
+
+DCR_quoted_body_eq :: (s: string, a: DCR_Span, b: DCR_Span) -> bool #effects(reads, traps) {
+  ia := a.start;
+  ib := b.start;
+  while ia < a.end_at && ib < b.end_at {
+    ca := s[ia];
+    if ca == 92 { ia += 1; ca = s[ia]; }
+    ia += 1;
+    cb := s[ib];
+    if cb == 92 { ib += 1; cb = s[ib]; }
+    ib += 1;
+    if ca != cb { return false; }
+  }
+  return ia == a.end_at && ib == b.end_at;
+}
+
+DCR_materialize_quoted :: (
+  s: string,
+  tok: DCR_QuotedTok,
+  arena: [] u8,
+  arena_at: [] int,
+  overflow: [] bool
+) -> string #effects(reads, writes, traps) {
+  if tok.ulen == 0 { return ""; }
+  if arena_at[0] > arena.count - tok.ulen {
+    overflow[0] = true;
+    return "";
+  }
+  dst := arena_at[0];
+  i := tok.body_start;
+  while i < tok.body_end {
+    if s[i] == 92 { i += 1; }
+    arena[dst] = s[i];
+    dst += 1;
+    i += 1;
+  }
+  res := cast(string)arena[arena_at[0]..<dst];
+  arena_at[0] = dst;
+  return res;
+}
+
+DCR_authority_cap_encode :: (
+  rows: [] const DCR_CapRow,
+  consumers: [] const DCR_CapConsumer,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  for i: 0..<rows.count {
+    if !DCR_valid_slice_range(rows[i].consumer_start, rows[i].consumer_count, consumers.count) {
+      return -2;
+    }
+  }
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  DCR_w_str(b[..], "coax.authority-check.v2\n");
+  DCR_w_u64(b[..], cast(u64)rows.count);
+  DCR_w_byte(b[..], 10);
+  for i: 0..<rows.count {
+    r := rows[i];
+    DCR_w_quoted(b[..], r.name);
+    DCR_w_byte(b[..], 32);
+    DCR_w_quoted(b[..], r.code);
+    DCR_w_byte(b[..], 32);
+    DCR_w_u64(b[..], r.used);
+    DCR_w_byte(b[..], 32);
+    DCR_w_u64(b[..], r.limit);
+    DCR_w_byte(b[..], 32);
+    DCR_w_quoted(b[..], r.unit);
+    DCR_w_byte(b[..], 32);
+    DCR_w_quoted(b[..], r.fix);
+    DCR_w_byte(b[..], 32);
+    DCR_w_u64(b[..], cast(u64)r.consumer_count);
+    DCR_w_byte(b[..], 10);
+    for k: 0..<r.consumer_count {
+      v := consumers[r.consumer_start + k];
+      DCR_w_quoted(b[..], v.what);
+      DCR_w_byte(b[..], 32);
+      DCR_w_u64(b[..], v.amount);
+      DCR_w_byte(b[..], 32);
+      DCR_w_quoted(b[..], v.at);
+      DCR_w_byte(b[..], 32);
+      DCR_w_quoted(b[..], v.span_json);
+      DCR_w_byte(b[..], 32);
+      DCR_w_quoted(b[..], v.place_json);
+      DCR_w_byte(b[..], 10);
+    }
+  }
+  return DCR_b_finish(b[..]);
+}
+
+DCR_authority_cap_decode :: (
+  record: string,
+  arena: [] u8,
+  rows_out: [] DCR_CapRow,
+  consumers_out: [] DCR_CapConsumer
+) -> DCR_CapDecodeResult #export_c #effects(reads, writes, traps) {
+  if !DCR_auth_record_admitted(record.count) { return DCR_CapDecodeResult.{}; }
+  if !DCR_starts_with(record, "coax.authority-check.v2\n") { return DCR_CapDecodeResult.{}; }
+  cnt := DCR_parse_u64_ws(record, 24, record.count);
+  if !cnt.ok { return DCR_CapDecodeResult.{}; }
+  if cnt.val > cast(u64)DCR_AUTH_CAP_MAX { return DCR_CapDecodeResult.{}; }
+  row_n := cast,trunc(int)cnt.val;
+  at := cnt.next;
+  seen: [32]DCR_Span;
+  arena_at := [1]int.[0];
+  overflow := [1]bool.[false];
+  cons_at := 0;
+  for i: 0..<row_n {
+    q_name := DCR_scan_quoted(record, at, record.count);
+    if !q_name.ok || q_name.ulen == 0 { return DCR_CapDecodeResult.{}; }
+    name_span := DCR_Span.{start = q_name.body_start, end_at = q_name.body_end};
+    for j: 0..<i {
+      if DCR_quoted_body_eq(record, seen[j], name_span) { return DCR_CapDecodeResult.{}; }
+    }
+    seen[i] = name_span;
+    q_code := DCR_scan_quoted(record, q_name.next, record.count);
+    if !q_code.ok { return DCR_CapDecodeResult.{}; }
+    p_used := DCR_parse_u64_ws(record, q_code.next, record.count);
+    if !p_used.ok { return DCR_CapDecodeResult.{}; }
+    p_limit := DCR_parse_u64_ws(record, p_used.next, record.count);
+    if !p_limit.ok || p_limit.val == 0 { return DCR_CapDecodeResult.{}; }
+    q_unit := DCR_scan_quoted(record, p_limit.next, record.count);
+    if !q_unit.ok { return DCR_CapDecodeResult.{}; }
+    q_fix := DCR_scan_quoted(record, q_unit.next, record.count);
+    if !q_fix.ok { return DCR_CapDecodeResult.{}; }
+    p_cons := DCR_parse_u64_ws(record, q_fix.next, record.count);
+    if !p_cons.ok { return DCR_CapDecodeResult.{}; }
+    if p_cons.val > cast(u64)DCR_CAPACITY_TOP { return DCR_CapDecodeResult.{}; }
+    at = p_cons.next;
+
+    name_s := DCR_materialize_quoted(record, q_name, arena, arena_at[..], overflow[..]);
+    code_s := DCR_materialize_quoted(record, q_code, arena, arena_at[..], overflow[..]);
+    unit_s := DCR_materialize_quoted(record, q_unit, arena, arena_at[..], overflow[..]);
+    fix_s := DCR_materialize_quoted(record, q_fix, arena, arena_at[..], overflow[..]);
+
+    cc := cast,trunc(int)p_cons.val;
+    c_start := cons_at;
+    for k: 0..<cc {
+      q_what := DCR_scan_quoted(record, at, record.count);
+      if !q_what.ok { return DCR_CapDecodeResult.{}; }
+      p_amt := DCR_parse_u64_ws(record, q_what.next, record.count);
+      if !p_amt.ok { return DCR_CapDecodeResult.{}; }
+      q_at := DCR_scan_quoted(record, p_amt.next, record.count);
+      if !q_at.ok { return DCR_CapDecodeResult.{}; }
+      q_span := DCR_scan_quoted(record, q_at.next, record.count);
+      if !q_span.ok { return DCR_CapDecodeResult.{}; }
+      q_place := DCR_scan_quoted(record, q_span.next, record.count);
+      if !q_place.ok { return DCR_CapDecodeResult.{}; }
+      at = q_place.next;
+
+      what_s := DCR_materialize_quoted(record, q_what, arena, arena_at[..], overflow[..]);
+      at_s := DCR_materialize_quoted(record, q_at, arena, arena_at[..], overflow[..]);
+      span_s := DCR_materialize_quoted(record, q_span, arena, arena_at[..], overflow[..]);
+      place_s := DCR_materialize_quoted(record, q_place, arena, arena_at[..], overflow[..]);
+      if cons_at < consumers_out.count {
+        consumers_out[cons_at] = DCR_CapConsumer.{
+          what = what_s, amount = p_amt.val, at = at_s, span_json = span_s, place_json = place_s
+        };
+      } else {
+        overflow[0] = true;
+      }
+      cons_at += 1;
+    }
+    if i < rows_out.count {
+      rows_out[i] = DCR_CapRow.{
+        name = name_s, code = code_s, used = p_used.val, limit = p_limit.val,
+        unit = unit_s, fix = fix_s, consumer_start = c_start, consumer_count = cc
+      };
+    } else {
+      overflow[0] = true;
+    }
+  }
+  while at < record.count && DCR_is_ws(record[at]) { at += 1; }
+  if at != record.count { return DCR_CapDecodeResult.{}; }
+  if overflow[0] { return DCR_CapDecodeResult.{overflow = true}; }
+  return DCR_CapDecodeResult.{
+    ok = true, row_count = row_n, consumer_count = cons_at, arena_used = arena_at[0]
+  };
+}
+
+DCR_NearCur :: struct {
+  at: int;
+  ok: bool;
+}
+
+DCR_w_le64 :: (b: [] DCR_Buf, v: u64) #effects(reads, writes, traps) {
+  for k: 0..<8 {
+    DCR_w_byte(b, cast,trunc(u8)(v >> cast(u64)(k * 8)));
+  }
+}
+
+DCR_w_near_str :: (b: [] DCR_Buf, s: string) #effects(reads, writes, traps) {
+  DCR_w_le64(b, cast(u64)s.count);
+  DCR_w_str(b, s);
+}
+
+DCR_r_le64 :: (bytes: string, cur: [] DCR_NearCur) -> u64 #effects(reads, writes, traps) {
+  if !cur[0].ok { return 0; }
+  if bytes.count - cur[0].at < 8 { cur[0].ok = false; return 0; }
+  v: u64 = 0;
+  base := cur[0].at;
+  for k: 0..<8 {
+    v = v | (cast(u64)bytes[base + k] << cast(u64)(k * 8));
+  }
+  cur[0].at = base + 8;
+  return v;
+}
+
+DCR_r_near_str :: (bytes: string, cur: [] DCR_NearCur) -> string #effects(reads, writes, traps) {
+  n := DCR_r_le64(bytes, cur);
+  if !cur[0].ok { return ""; }
+  if n > cast(u64)(bytes.count - cur[0].at) {
+    cur[0].ok = false;
+    return "";
+  }
+  nn := cast,trunc(int)n;
+  res := bytes[cur[0].at..<cur[0].at + nn];
+  cur[0].at += nn;
+  return res;
+}
+
+DCR_w_near_row_head :: (b: [] DCR_Buf, r: DCR_NearRow) #effects(reads, writes, traps) {
+  DCR_w_near_str(b, r.key);
+  DCR_w_near_str(b, r.resource);
+  DCR_w_le64(b, r.used);
+  DCR_w_le64(b, r.limit);
+  DCR_w_near_str(b, r.unit);
+  DCR_w_near_str(b, r.fix);
+  DCR_w_le64(b, cast(u64)r.consumer_count);
+}
+
+DCR_near_encode_raw :: (
+  rows: [] const DCR_NearRow,
+  consumers: [] const DCR_NearRawConsumer,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  for i: 0..<rows.count {
+    if !DCR_valid_slice_range(rows[i].consumer_start, rows[i].consumer_count, consumers.count) {
+      return -2;
+    }
+  }
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  DCR_w_le64(b[..], cast(u64)rows.count);
+  for i: 0..<rows.count {
+    r := rows[i];
+    DCR_w_near_row_head(b[..], r);
+    for k: 0..<r.consumer_count {
+      c := consumers[r.consumer_start + k];
+      DCR_w_near_str(b[..], c.what);
+      DCR_w_le64(b[..], c.amount);
+      DCR_w_le64(b[..], ifx c.has_loc then cast(u64)1 else cast(u64)0);
+      if c.has_loc {
+        DCR_w_le64(b[..], c.line);
+        DCR_w_le64(b[..], c.col);
+        DCR_w_le64(b[..], c.offset);
+      }
+    }
+  }
+  return DCR_b_finish(b[..]);
+}
+
+DCR_near_decode_raw :: (
+  bytes: string,
+  rows_out: [] DCR_NearRow,
+  consumers_out: [] DCR_NearRawConsumer
+) -> DCR_NearDecodeResult #export_c #effects(reads, writes, traps) {
+  cur := [1]DCR_NearCur.[DCR_NearCur.{ok = true}];
+  n := DCR_r_le64(bytes, cur[..]);
+  if !cur[0].ok { return DCR_NearDecodeResult.{}; }
+  if n > cast(u64)DCR_NEAR_MAX { return DCR_NearDecodeResult.{}; }
+  rn := cast,trunc(int)n;
+  cons_at := 0;
+  overflow := false;
+  for i: 0..<rn {
+    key_s := DCR_r_near_str(bytes, cur[..]);
+    res_s := DCR_r_near_str(bytes, cur[..]);
+    used_v := DCR_r_le64(bytes, cur[..]);
+    lim_v := DCR_r_le64(bytes, cur[..]);
+    unit_s := DCR_r_near_str(bytes, cur[..]);
+    fix_s := DCR_r_near_str(bytes, cur[..]);
+    cc_u := DCR_r_le64(bytes, cur[..]);
+    if !cur[0].ok { return DCR_NearDecodeResult.{}; }
+    if cc_u > cast(u64)DCR_CAPACITY_TOP { return DCR_NearDecodeResult.{}; }
+    cc := cast,trunc(int)cc_u;
+    c_start := cons_at;
+    for k: 0..<cc {
+      what_s := DCR_r_near_str(bytes, cur[..]);
+      amt_v := DCR_r_le64(bytes, cur[..]);
+      has_loc := DCR_r_le64(bytes, cur[..]) != 0;
+      ln: u64 = 0;
+      cl: u64 = 0;
+      of_v: u64 = 0;
+      if has_loc {
+        ln = DCR_r_le64(bytes, cur[..]);
+        cl = DCR_r_le64(bytes, cur[..]);
+        of_v = DCR_r_le64(bytes, cur[..]);
+      }
+      if !cur[0].ok { return DCR_NearDecodeResult.{}; }
+      if cons_at < consumers_out.count {
+        consumers_out[cons_at] = DCR_NearRawConsumer.{
+          what = what_s, amount = amt_v, has_loc = has_loc, line = ln, col = cl, offset = of_v
+        };
+      } else {
+        overflow = true;
+      }
+      cons_at += 1;
+    }
+    if i < rows_out.count {
+      rows_out[i] = DCR_NearRow.{
+        key = key_s, resource = res_s, used = used_v, limit = lim_v,
+        unit = unit_s, fix = fix_s, consumer_start = c_start, consumer_count = cc
+      };
+    } else {
+      overflow = true;
+    }
+  }
+  if !cur[0].ok { return DCR_NearDecodeResult.{}; }
+  if cur[0].at != bytes.count { return DCR_NearDecodeResult.{}; }
+  if overflow { return DCR_NearDecodeResult.{overflow = true}; }
+  return DCR_NearDecodeResult.{ok = true, row_count = rn, consumer_count = cons_at};
+}
+
+DCR_near_encode_indexed :: (
+  rows: [] const DCR_NearRow,
+  consumers: [] const DCR_NearIndexedConsumer,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  for i: 0..<rows.count {
+    if !DCR_valid_slice_range(rows[i].consumer_start, rows[i].consumer_count, consumers.count) {
+      return -2;
+    }
+  }
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  DCR_w_le64(b[..], cast(u64)rows.count);
+  for i: 0..<rows.count {
+    r := rows[i];
+    DCR_w_near_row_head(b[..], r);
+    for k: 0..<r.consumer_count {
+      c := consumers[r.consumer_start + k];
+      DCR_w_near_str(b[..], c.what);
+      DCR_w_le64(b[..], c.amount);
+      DCR_w_le64(b[..], ifx c.has_loc then cast(u64)1 else cast(u64)0);
+      if c.has_loc {
+        DCR_w_near_str(b[..], c.item_id);
+        DCR_w_near_str(b[..], c.full_digest);
+        DCR_w_le64(b[..], c.rel_token);
+      }
+    }
+  }
+  return DCR_b_finish(b[..]);
+}
+
+DCR_near_decode_indexed :: (
+  bytes: string,
+  rows_out: [] DCR_NearRow,
+  consumers_out: [] DCR_NearIndexedConsumer
+) -> DCR_NearDecodeResult #export_c #effects(reads, writes, traps) {
+  cur := [1]DCR_NearCur.[DCR_NearCur.{ok = true}];
+  n := DCR_r_le64(bytes, cur[..]);
+  if !cur[0].ok { return DCR_NearDecodeResult.{}; }
+  if n > cast(u64)DCR_NEAR_MAX { return DCR_NearDecodeResult.{}; }
+  rn := cast,trunc(int)n;
+  cons_at := 0;
+  overflow := false;
+  for i: 0..<rn {
+    key_s := DCR_r_near_str(bytes, cur[..]);
+    res_s := DCR_r_near_str(bytes, cur[..]);
+    used_v := DCR_r_le64(bytes, cur[..]);
+    lim_v := DCR_r_le64(bytes, cur[..]);
+    unit_s := DCR_r_near_str(bytes, cur[..]);
+    fix_s := DCR_r_near_str(bytes, cur[..]);
+    cc_u := DCR_r_le64(bytes, cur[..]);
+    if !cur[0].ok { return DCR_NearDecodeResult.{}; }
+    if cc_u > cast(u64)DCR_CAPACITY_TOP { return DCR_NearDecodeResult.{}; }
+    cc := cast,trunc(int)cc_u;
+    c_start := cons_at;
+    for k: 0..<cc {
+      what_s := DCR_r_near_str(bytes, cur[..]);
+      amt_v := DCR_r_le64(bytes, cur[..]);
+      has_loc := DCR_r_le64(bytes, cur[..]) != 0;
+      id_s := "";
+      dig_s := "";
+      rtok: u64 = 0;
+      if has_loc {
+        id_s = DCR_r_near_str(bytes, cur[..]);
+        dig_s = DCR_r_near_str(bytes, cur[..]);
+        rtok = DCR_r_le64(bytes, cur[..]);
+      }
+      if !cur[0].ok { return DCR_NearDecodeResult.{}; }
+      if cons_at < consumers_out.count {
+        consumers_out[cons_at] = DCR_NearIndexedConsumer.{
+          what = what_s, amount = amt_v, has_loc = has_loc,
+          item_id = id_s, full_digest = dig_s, rel_token = rtok
+        };
+      } else {
+        overflow = true;
+      }
+      cons_at += 1;
+    }
+    if i < rows_out.count {
+      rows_out[i] = DCR_NearRow.{
+        key = key_s, resource = res_s, used = used_v, limit = lim_v,
+        unit = unit_s, fix = fix_s, consumer_start = c_start, consumer_count = cc
+      };
+    } else {
+      overflow = true;
+    }
+  }
+  if !cur[0].ok { return DCR_NearDecodeResult.{}; }
+  if cur[0].at != bytes.count { return DCR_NearDecodeResult.{}; }
+  if overflow { return DCR_NearDecodeResult.{overflow = true}; }
+  return DCR_NearDecodeResult.{ok = true, row_count = rn, consumer_count = cons_at};
+}
+
+DCR_reuse_parse_csv :: (
+  text: string,
+  from: int,
+  stop: int,
+  proc_total: int,
+  ids_out: [] u32,
+  id_at: [] int,
+  overflow: [] bool
+) -> int #effects(reads, writes, traps) {
+  if from == stop { return 0; }
+  if text[stop - 1] == 44 { return -1; }
+  s := from;
+  cnt := 0;
+  while s < stop { // mutant: equivalent (from < stop and text[stop - 1] != ',' imply s is either < stop or stop + 1)
+    comma := s;
+    while comma < stop && text[comma] != 44 { comma += 1; }
+    p := DCR_parse_u64_span(text, s, comma);
+    if !p.ok || p.val >= cast(u64)proc_total { return -1; }
+    if id_at[0] < ids_out.count {
+      ids_out[id_at[0]] = cast,trunc(u32)p.val;
+    } else {
+      overflow[0] = true;
+    }
+    id_at[0] += 1;
+    cnt += 1;
+    s = comma + 1;
+  }
+  return cnt;
+}
+
+DCR_reuse_parse :: (
+  text: string,
+  arena: [] u8,
+  procs_out: [] string,
+  entries_out: [] DCR_ReuseEntry,
+  proc_ids_out: [] u32
+) -> DCR_ReuseParseResult #export_c #effects(reads, writes, traps) {
+  if !DCR_starts_with(text, "coax.check-reuse.v3\n") { return DCR_ReuseParseResult.{}; }
+  at := 20;
+  proc_total := 0;
+  entry_count := 0;
+  arena_at := 0;
+  id_at := [1]int.[0];
+  overflow := [1]bool.[false];
+  while at < text.count {
+    end_at := at;
+    while end_at < text.count && text[end_at] != 10 { end_at += 1; }
+    if end_at == text.count { return DCR_ReuseParseResult.{}; }
+    from := at;
+    at = end_at + 1;
+    line := text[from..<end_at];
+    if DCR_starts_with(line, "p\t") {
+      if proc_total < procs_out.count {
+        procs_out[proc_total] = line[2..<line.count];
+      } else {
+        overflow[0] = true;
+      }
+      proc_total += 1;
+    } else {
+      if !DCR_starts_with(line, "c\t") {
+        return DCR_ReuseParseResult.{};
+      }
+      f_start: [15]int;
+      f_end: [15]int;
+      fc := 0;
+      s := from + 2;
+      while true {
+        tab := s;
+        while tab < end_at && text[tab] != 9 { tab += 1; }
+        if fc == DCR_REUSE_FIELDS { return DCR_ReuseParseResult.{}; }
+        f_start[fc] = s;
+        f_end[fc] = tab;
+        fc += 1;
+        if tab == end_at { break; }
+        s = tab + 1;
+      }
+      if fc != DCR_REUSE_FIELDS { return DCR_ReuseParseResult.{}; }
+      hx := text[f_start[14]..<f_end[14]];
+      if hx.count % 2 != 0 { return DCR_ReuseParseResult.{}; }
+      raw_n := hx.count / 2;
+      for h: 0..<raw_n {
+        if DCR_hex_nibble(hx[h * 2]) < 0 || DCR_hex_nibble(hx[h * 2 + 1]) < 0 {
+          return DCR_ReuseParseResult.{};
+        }
+      }
+      near_s := "";
+      if raw_n > 0 { // mutant: equivalent (at raw_n == 0, loop runs 0 times and empty slice yields "")
+        if arena_at > arena.count - raw_n {
+          overflow[0] = true;
+        } else {
+          for h: 0..<raw_n {
+            hi := DCR_hex_nibble(hx[h * 2]);
+            lo := DCR_hex_nibble(hx[h * 2 + 1]);
+            arena[arena_at + h] = cast,trunc(u8)(hi * 16 + lo);
+          }
+          near_s = cast(string)arena[arena_at..<arena_at + raw_n];
+          arena_at += raw_n;
+        }
+      }
+      nums: [10]u64;
+      for m: 0..<DCR_REUSE_NUMBERS {
+        pn := DCR_parse_u64_span(text, f_start[2 + m], f_end[2 + m]);
+        if !pn.ok { return DCR_ReuseParseResult.{}; }
+        nums[m] = pn.val;
+      }
+      r_start := id_at[0];
+      r_cnt := DCR_reuse_parse_csv(text, f_start[12], f_end[12], proc_total, proc_ids_out, id_at[..], overflow[..]);
+      if r_cnt < 0 { return DCR_ReuseParseResult.{}; }
+      c_start := id_at[0];
+      c_cnt := DCR_reuse_parse_csv(text, f_start[13], f_end[13], proc_total, proc_ids_out, id_at[..], overflow[..]);
+      if c_cnt < 0 { return DCR_ReuseParseResult.{}; }
+
+      cid := text[f_start[0]..<f_end[0]];
+      ent := DCR_ReuseEntry.{
+        check_id = cid, key = text[f_start[1]..<f_end[1]], numbers = nums,
+        ran_start = r_start, ran_count = r_cnt,
+        committed_start = c_start, committed_count = c_cnt, near = near_s
+      };
+      pos := 0;
+      while pos < entry_count && DCR_str_lt(entries_out[pos].check_id, cid) { pos += 1; }
+      if pos < entry_count && entries_out[pos].check_id == cid {
+        entries_out[pos] = ent;
+      } else if entry_count < entries_out.count {
+        j := entry_count;
+        while j > pos { entries_out[j] = entries_out[j - 1]; j -= 1; }
+        entries_out[pos] = ent;
+        entry_count += 1;
+      } else {
+        overflow[0] = true;
+      }
+    }
+  }
+  if overflow[0] { return DCR_ReuseParseResult.{overflow = true}; }
+  return DCR_ReuseParseResult.{
+    ok = true, proc_count = proc_total, entry_count = entry_count,
+    id_count = id_at[0], arena_used = arena_at
+  };
+}
+
+DCR_reuse_serialize :: (
+  procs: [] const string,
+  entries: [] const DCR_ReuseEntry,
+  proc_ids: [] const u32,
+  remap_scratch: [] int,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  for i: 0..<entries.count {
+    e := entries[i];
+    if !DCR_valid_slice_range(e.ran_start, e.ran_count, proc_ids.count) { return -2; }
+    if !DCR_valid_slice_range(e.committed_start, e.committed_count, proc_ids.count) { return -2; }
+    for k: 0..<e.ran_count {
+      if cast(u64)proc_ids[e.ran_start + k] >= cast(u64)procs.count { return -2; }
+    }
+    for k: 0..<e.committed_count {
+      if cast(u64)proc_ids[e.committed_start + k] >= cast(u64)procs.count { return -2; }
+    }
+  }
+  if remap_scratch.count < procs.count { return -1; }
+  for i: 0..<procs.count { remap_scratch[i] = -1; }
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  DCR_w_str(b[..], "coax.check-reuse.v3\n");
+  next_id := 0;
+  for i: 0..<entries.count {
+    e := entries[i];
+    for k: 0..<e.ran_count {
+      idx := cast(int)proc_ids[e.ran_start + k];
+      if remap_scratch[idx] < 0 {
+        remap_scratch[idx] = next_id;
+        next_id += 1;
+        DCR_w_str(b[..], "p\t");
+        DCR_w_str(b[..], procs[idx]);
+        DCR_w_byte(b[..], 10);
+      }
+    }
+    for k: 0..<e.committed_count {
+      idx := cast(int)proc_ids[e.committed_start + k];
+      if remap_scratch[idx] < 0 {
+        remap_scratch[idx] = next_id;
+        next_id += 1;
+        DCR_w_str(b[..], "p\t");
+        DCR_w_str(b[..], procs[idx]);
+        DCR_w_byte(b[..], 10);
+      }
+    }
+  }
+  for i: 0..<entries.count {
+    e := entries[i];
+    DCR_w_str(b[..], "c\t");
+    DCR_w_str(b[..], e.check_id);
+    DCR_w_byte(b[..], 9);
+    DCR_w_str(b[..], e.key);
+    for m: 0..<DCR_REUSE_NUMBERS {
+      DCR_w_byte(b[..], 9);
+      DCR_w_u64(b[..], e.numbers[m]);
+    }
+    DCR_w_byte(b[..], 9);
+    for k: 0..<e.ran_count {
+      if k > 0 { DCR_w_byte(b[..], 44); }
+      DCR_w_u64(b[..], cast(u64)remap_scratch[cast(int)proc_ids[e.ran_start + k]]);
+    }
+    DCR_w_byte(b[..], 9);
+    for k: 0..<e.committed_count {
+      if k > 0 { DCR_w_byte(b[..], 44); }
+      DCR_w_u64(b[..], cast(u64)remap_scratch[cast(int)proc_ids[e.committed_start + k]]);
+    }
+    DCR_w_byte(b[..], 9);
+    DCR_w_hex_bytes(b[..], e.near);
+    DCR_w_byte(b[..], 10);
+  }
+  return DCR_b_finish(b[..]);
+}
+
+DCR_parse_sec_ns :: (s: string) -> DCR_ParseU64 #effects(reads, traps) {
+  at := 0;
+  while at < s.count && s[at] == 32 { at += 1; }
+  sec: u64 = 0;
+  has_digit := false;
+  while at < s.count && s[at] >= 48 && s[at] <= 57 {
+    d := cast(u64)(s[at] - 48);
+    if sec > DCR_MAX_SEC_NS { return DCR_ParseU64.{}; }
+    sec = sec * 10 + d;
+    has_digit = true;
+    at += 1;
+  }
+  frac_ns: u64 = 0;
+  round_add: u64 = 0;
+  if at < s.count && s[at] == 46 {
+    at += 1;
+    frac_pos := 0;
+    while at < s.count && s[at] >= 48 && s[at] <= 57 {
+      d := cast(u64)(s[at] - 48);
+      if frac_pos < 9 {
+        frac_ns = frac_ns * 10 + d;
+        frac_pos += 1;
+      } else if frac_pos == 9 {
+        if d >= 5 { round_add = 1; }
+        frac_pos += 1; // mutant: equivalent (any frac_pos >= 10 skips all < 9 and == 9 branches)
+      }
+      has_digit = true;
+      at += 1;
+    }
+    while frac_pos < 9 {
+      frac_ns = frac_ns * 10;
+      frac_pos += 1;
+    }
+  }
+  while at < s.count && s[at] == 32 { at += 1; }
+  if !has_digit || at != s.count { return DCR_ParseU64.{}; }
+  return DCR_ParseU64.{ok = true, val = sec * 1000000000 + frac_ns + round_add, next = at};
+}
+
+DCR_check_times_parse :: (
+  text: string,
+  rows_out: [] DCR_CheckTime
+) -> DCR_CheckTimesResult #export_c #effects(reads, writes, traps) {
+  at := 0;
+  count := 0;
+  overflow := false;
+  while at < text.count { // mutant: equivalent (at == text.count immediately hits end_at == text.count break)
+    end_at := at;
+    while end_at < text.count && text[end_at] != 10 { end_at += 1; }
+    if end_at == text.count { break; }
+    tab := at;
+    while tab < end_at && text[tab] != 9 { tab += 1; } // mutant: equivalent (end_at < text.count and text[end_at] == 10 != 9, so both skip line)
+    if tab < end_at {
+      ps := DCR_parse_sec_ns(text[at..<tab]);
+      if ps.ok {
+        nm := text[tab + 1..<end_at];
+        row := DCR_CheckTime.{name = nm, ns = ps.val};
+        pos := 0;
+        while pos < count && DCR_str_lt(rows_out[pos].name, nm) { pos += 1; }
+        if pos < count && rows_out[pos].name == nm {
+          rows_out[pos] = row;
+        } else if count < rows_out.count {
+          j := count;
+          while j > pos { rows_out[j] = rows_out[j - 1]; j -= 1; }
+          rows_out[pos] = row;
+          count += 1;
+        } else {
+          overflow = true;
+        }
+      }
+    }
+    at = end_at + 1;
+  }
+  if overflow { return DCR_CheckTimesResult.{overflow = true}; }
+  return DCR_CheckTimesResult.{ok = true, count = count};
+}
+
+DCR_check_times_format :: (
+  rows: [] const DCR_CheckTime,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  for i: 0..<rows.count {
+    r := rows[i];
+    has_nl := false;
+    for j: 0..<r.name.count {
+      if r.name[j] == 10 { has_nl = true; break; }
+    }
+    if !has_nl {
+      ms := (r.ns / 1000000) + ifx (r.ns % 1000000) >= 500000 then cast(u64)1 else cast(u64)0;
+      DCR_w_u64(b[..], ms / 1000);
+      DCR_w_byte(b[..], 46);
+      rem := ms % 1000;
+      DCR_w_byte(b[..], cast,trunc(u8)(48 + rem / 100));
+      DCR_w_byte(b[..], cast,trunc(u8)(48 + (rem / 10) % 10));
+      DCR_w_byte(b[..], cast,trunc(u8)(48 + rem % 10));
+      DCR_w_byte(b[..], 9);
+      DCR_w_str(b[..], r.name);
+      DCR_w_byte(b[..], 10);
+    }
+  }
+  return DCR_b_finish(b[..]);
+}
+
+DCR_ev_add :: (bits: u32, outcome: u32) -> u32 #export_c #pure {
+  if outcome == DCR_EV_PASSED { return bits | 1; }
+  if outcome == DCR_EV_NOT_CHECKED { return bits | 2; }
+  if outcome == DCR_EV_INCONCLUSIVE { return bits | 4; }
+  if outcome == DCR_EV_COUNTEREXAMPLE { return bits | 8; }
+  return bits | 16;
+}
+
+DCR_ev_verdict :: (bits: u32) -> u32 #export_c #pure {
+  if (bits & 16) != 0 { return DCR_EV_INFRASTRUCTURE; }
+  if (bits & 8) != 0 { return DCR_EV_COUNTEREXAMPLE; }
+  if (bits & 4) != 0 { return DCR_EV_INCONCLUSIVE; }
+  if (bits & 1) != 0 && (bits & 2) == 0 { return DCR_EV_PASSED; }
+  return DCR_EV_NOT_CHECKED;
+}
+
+DCR_w_ev_outcome :: (b: [] DCR_Buf, outcome: u32) #effects(reads, writes, traps) {
+  if outcome == DCR_EV_PASSED { DCR_w_str(b, "\"passed\""); return; }
+  if outcome == DCR_EV_COUNTEREXAMPLE { DCR_w_str(b, "\"counterexample\""); return; }
+  if outcome == DCR_EV_INCONCLUSIVE { DCR_w_str(b, "\"inconclusive\""); return; }
+  if outcome == DCR_EV_NOT_CHECKED { DCR_w_str(b, "\"not-checked\""); return; }
+  DCR_w_str(b, "\"infrastructure-error\"");
+}
+
+DCR_w_hash_rows :: (b: [] DCR_Buf, rows: [] const DCR_HashRow) #effects(reads, writes, traps) {
+  DCR_w_byte(b, 91);
+  for i: 0..<rows.count {
+    if i > 0 { DCR_w_byte(b, 44); }
+    DCR_w_str(b, "{\"path\":");
+    DCR_w_json_str(b, rows[i].path);
+    DCR_w_str(b, ",\"sha256\":");
+    DCR_w_json_str(b, rows[i].sha256);
+    DCR_w_byte(b, 125);
+  }
+  DCR_w_byte(b, 93);
+}
+
+DCR_render_deps_json :: (
+  run_steps: u64,
+  slot_lim: u64,
+  cont_lim: u64,
+  trav_lim: u64,
+  str_live_lim: u64,
+  str_work_lim: u64,
+  sources: [] const string,
+  descriptors: [] const string,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  DCR_w_str(b[..], "{\"schema_version\":1,\"run_steps\":");
+  DCR_w_u64(b[..], run_steps);
+  DCR_w_str(b[..], ",\"aggregate_slot_limit\":");
+  DCR_w_u64(b[..], slot_lim);
+  DCR_w_str(b[..], ",\"aggregate_container_limit\":");
+  DCR_w_u64(b[..], cont_lim);
+  DCR_w_str(b[..], ",\"aggregate_traversal_limit\":");
+  DCR_w_u64(b[..], trav_lim);
+  DCR_w_str(b[..], ",\"string_live_byte_limit\":");
+  DCR_w_u64(b[..], str_live_lim);
+  DCR_w_str(b[..], ",\"string_materialization_work_limit\":");
+  DCR_w_u64(b[..], str_work_lim);
+  DCR_w_str(b[..], ",\"sources\":[");
+  for i: 0..<sources.count {
+    if i > 0 { DCR_w_byte(b[..], 44); }
+    DCR_w_json_str(b[..], sources[i]);
+  }
+  DCR_w_str(b[..], "],\"descriptors\":[");
+  for i: 0..<descriptors.count {
+    if i > 0 { DCR_w_byte(b[..], 44); }
+    DCR_w_json_str(b[..], descriptors[i]);
+  }
+  DCR_w_str(b[..], "]}\n");
+  return DCR_b_finish(b[..]);
+}
+
+DCR_render_profile_report :: (
+  spec: DCR_ProfileReportSpec,
+  sources: [] const DCR_HashRow,
+  descriptors: [] const DCR_HashRow,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  eff_artifact := ifx !spec.is_native && spec.exit_status == 0 then spec.emitted_sha256 else spec.artifact_sha256;
+  DCR_w_str(b[..], "{\"schema_version\":1,\"compiler\":");
+  DCR_w_json_str(b[..], spec.compiler);
+  DCR_w_str(b[..], ",\"command\":");
+  DCR_w_json_str(b[..], spec.command);
+  DCR_w_str(b[..], ",\"backend\":");
+  DCR_w_json_str(b[..], spec.backend);
+  DCR_w_str(b[..], ",\"profile_identity\":");
+  DCR_w_int(b[..], spec.profile_identity);
+  DCR_w_str(b[..], ",\"runtime_arithmetic\":");
+  DCR_w_str(b[..], ifx spec.arithmetic == 1 then "\"wrapping\"" else "\"checked\"");
+  DCR_w_str(b[..], ",\"interpreter_arithmetic\":\"checked\",\"build_profile\":");
+  DCR_w_str(b[..], ifx spec.development then "\"development\"" else "\"release\"");
+  DCR_w_str(b[..], ",\"selected_optimization_level\":");
+  DCR_w_int(b[..], spec.optimization);
+  DCR_w_str(b[..], ",\"native_optimization_flag\":");
+  if spec.native_invoked {
+    DCR_w_str(b[..], "\"-O");
+    DCR_w_int(b[..], spec.optimization);
+    DCR_w_byte(b[..], 34);
+  } else {
+    DCR_w_str(b[..], "null");
+  }
+  DCR_w_str(b[..], ",\"debug_info\":");
+  DCR_w_bool(b[..], spec.debug_info);
+  DCR_w_str(b[..], ",\"success\":");
+  DCR_w_bool(b[..], spec.exit_status == 0);
+  DCR_w_str(b[..], ",\"exit_status\":");
+  DCR_w_int(b[..], spec.exit_status);
+  DCR_w_str(b[..], ",\"sources\":");
+  DCR_w_hash_rows(b[..], sources);
+  DCR_w_str(b[..], ",\"descriptors\":");
+  DCR_w_hash_rows(b[..], descriptors);
+  DCR_w_str(b[..], ",\"emitted_sha256\":");
+  DCR_w_json_nullable(b[..], spec.emitted_sha256);
+  DCR_w_str(b[..], ",\"artifact_sha256\":");
+  DCR_w_json_nullable(b[..], eff_artifact);
+  DCR_w_str(b[..], "}\n");
+  return DCR_b_finish(b[..]);
+}
+
+DCR_render_evidence_json :: (
+  spec: DCR_EvidenceSpec,
+  sources: [] const DCR_HashRow,
+  claims: [] const DCR_EvidenceClaim,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  DCR_w_str(b[..], "{\"schema\":\"coax.evidence.v1\",\"command\":");
+  DCR_w_json_str(b[..], spec.command);
+  DCR_w_str(b[..], ",\"input\":");
+  DCR_w_json_str(b[..], spec.input);
+  DCR_w_str(b[..], ",\"compiler\":{\"version\":");
+  DCR_w_json_str(b[..], spec.compiler_version);
+  DCR_w_str(b[..], ",\"sha256\":");
+  DCR_w_json_nullable(b[..], spec.compiler_sha256);
+  DCR_w_str(b[..], "},\"target\":{\"name\":\"coax-evaluator\",\"note\":\"checks run in the compile-time evaluator, not generated code\"},\"profile\":{\"arithmetic\":\"checked\",\"selected_runtime_arithmetic\":");
+  DCR_w_str(b[..], ifx spec.wrapping then "\"wrapping\"" else "\"checked\"");
+  DCR_w_str(b[..], ",\"library\":");
+  DCR_w_bool(b[..], spec.library);
+  DCR_w_str(b[..], "},\"selection\":{\"only\":");
+  if spec.has_only {
+    DCR_w_json_str(b[..], spec.only);
+  } else {
+    DCR_w_str(b[..], "null");
+  }
+  DCR_w_str(b[..], ",\"list\":");
+  DCR_w_bool(b[..], spec.list);
+  DCR_w_str(b[..], ",\"root_only\":");
+  DCR_w_bool(b[..], spec.root_only);
+  DCR_w_str(b[..], "},\"budgets\":{\"check_steps\":");
+  DCR_w_u64(b[..], spec.check_steps);
+  DCR_w_str(b[..], ",\"check_slots\":");
+  DCR_w_u64(b[..], spec.check_slots);
+  DCR_w_str(b[..], ",\"check_containers\":");
+  DCR_w_u64(b[..], spec.check_containers);
+  DCR_w_str(b[..], ",\"run_steps\":");
+  DCR_w_u64(b[..], spec.run_steps);
+  DCR_w_str(b[..], "},\"sources\":");
+  DCR_w_hash_rows(b[..], sources);
+  DCR_w_str(b[..], ",\"front_end\":");
+  DCR_w_str(b[..], ifx spec.checked then "\"ok\"" else "\"failed\"");
+  DCR_w_str(b[..], ",\"claims\":[");
+
+  bits: u32 = 0;
+  for i: 0..<claims.count {
+    c := claims[i];
+    bits = DCR_ev_add(bits, c.outcome);
+    if i > 0 { DCR_w_byte(b[..], 44); }
+    DCR_w_str(b[..], "{\"kind\":");
+    DCR_w_json_str(b[..], c.kind);
+    DCR_w_str(b[..], ",\"name\":");
+    DCR_w_json_str(b[..], c.name);
+    DCR_w_str(b[..], ",\"outcome\":");
+    DCR_w_ev_outcome(b[..], c.outcome);
+    DCR_w_str(b[..], ",\"at\":");
+    if c.has_at {
+      DCR_w_str(b[..], "{\"file\":");
+      DCR_w_json_str(b[..], c.file);
+      DCR_w_str(b[..], ",\"line\":");
+      DCR_w_int(b[..], c.loc.line);
+      DCR_w_str(b[..], ",\"col\":");
+      DCR_w_int(b[..], c.loc.column);
+      DCR_w_byte(b[..], 125);
+    } else {
+      DCR_w_str(b[..], "null");
+    }
+    DCR_w_str(b[..], ",\"cases\":");
+    DCR_w_u64(b[..], c.cases);
+    DCR_w_str(b[..], ",\"steps\":");
+    DCR_w_u64(b[..], c.steps);
+    if c.code != "" {
+      DCR_w_str(b[..], ",\"code\":");
+      DCR_w_json_str(b[..], c.code);
+    }
+    if c.message != "" {
+      DCR_w_str(b[..], ",\"message\":");
+      DCR_w_json_str(b[..], c.message);
+    }
+    if c.counterexample != "" {
+      DCR_w_str(b[..], ",\"counterexample\":");
+      DCR_w_json_str(b[..], c.counterexample);
+    }
+    DCR_w_byte(b[..], 125);
+  }
+  DCR_w_str(b[..], "],\"mutation\":");
+  if spec.command == "mutate" {
+    m: u32 = ifx spec.infrastructure then DCR_EV_INFRASTRUCTURE else ifx spec.has_mutation && spec.mutation_detail != "" && spec.checked then spec.mutation_outcome else DCR_EV_NOT_CHECKED;
+    if DCR_starts_with(spec.mutation_detail, "\"reason\"") { m = DCR_EV_NOT_CHECKED; }
+    bits = DCR_ev_add(bits, m);
+    DCR_w_str(b[..], "{\"outcome\":");
+    DCR_w_ev_outcome(b[..], m);
+    if spec.mutation_detail != "" {
+      DCR_w_byte(b[..], 44);
+      DCR_w_str(b[..], spec.mutation_detail);
+    }
+    DCR_w_byte(b[..], 125);
+  } else {
+    DCR_w_str(b[..], "null");
+  }
+  if spec.infrastructure { bits = DCR_ev_add(bits, DCR_EV_INFRASTRUCTURE); }
+  if !spec.checked { bits = DCR_ev_add(bits, DCR_EV_NOT_CHECKED); }
+  DCR_w_str(b[..], ",\"exit_status\":");
+  DCR_w_int(b[..], spec.exit_status);
+  DCR_w_str(b[..], ",\"verdict\":");
+  DCR_w_ev_outcome(b[..], DCR_ev_verdict(bits));
+  DCR_w_str(b[..], "}\n");
+  return DCR_b_finish(b[..]);
+}
+
+DCR_format_source_digest_input :: (
+  rel_paths: [] const string,
+  hashes: [] const string,
+  out: [] u8
+) -> int #export_c #effects(reads, writes, traps) {
+  if rel_paths.count != hashes.count { return -2; }
+  for i: 0..<hashes.count {
+    if hashes[i] == "" { return -2; }
+  }
+  b := [1]DCR_Buf.[DCR_Buf.{out = out}];
+  DCR_w_str(b[..], "coax-source-digest-v1");
+  DCR_w_byte(b[..], 0);
+  for i: 0..<rel_paths.count {
+    DCR_w_str(b[..], rel_paths[i]);
+    DCR_w_byte(b[..], 0);
+    DCR_w_str(b[..], hashes[i]);
+    DCR_w_byte(b[..], 0);
+  }
+  return DCR_b_finish(b[..]);
+}
+
+#test "core buffer, hex, whitespace, string, and u64 parsing helpers" {
+  #assert !DCR_is_ws(8) && DCR_is_ws(9) && DCR_is_ws(10) && DCR_is_ws(11) && DCR_is_ws(12) && DCR_is_ws(13) && !DCR_is_ws(14);
+  #assert !DCR_is_ws(31) && DCR_is_ws(32) && !DCR_is_ws(33);
+
+  #assert DCR_hex_digit(0) == 48 && DCR_hex_digit(9) == 57 && DCR_hex_digit(10) == 97 && DCR_hex_digit(15) == 102;
+  #assert DCR_hex_nibble(47) == -1 && DCR_hex_nibble(48) == 0 && DCR_hex_nibble(57) == 9 && DCR_hex_nibble(58) == -1;
+  #assert DCR_hex_nibble(96) == -1 && DCR_hex_nibble(97) == 10 && DCR_hex_nibble(102) == 15 && DCR_hex_nibble(103) == -1;
+  #assert DCR_hex_nibble(65) == -1;
+
+  #assert DCR_str_lt("", "a") && !DCR_str_lt("a", "") && !DCR_str_lt("ab", "ab");
+  #assert DCR_str_lt("ab", "ac") && !DCR_str_lt("ac", "ab") && DCR_str_lt("ab", "abc") && !DCR_str_lt("abc", "ab");
+  #assert DCR_starts_with("hello", "") && DCR_starts_with("hello", "hel") && DCR_starts_with("hello", "hello");
+  #assert !DCR_starts_with("hel", "hello") && !DCR_starts_with("hello", "hx");
+
+  #assert !DCR_parse_u64_span("123", 2, 2).ok && !DCR_parse_u64_span("123", 3, 2).ok;
+  #assert !DCR_parse_u64_span("/1", 0, 2).ok && !DCR_parse_u64_span("1:", 0, 2).ok;
+  p_zero := DCR_parse_u64_span("0", 0, 1);
+  #assert p_zero.ok && p_zero.val == 0 && p_zero.next == 1;
+  p_max := DCR_parse_u64_span("18446744073709551615", 0, 20);
+  #assert p_max.ok && p_max.val == 0xFFFFFFFFFFFFFFFF;
+  #assert !DCR_parse_u64_span("18446744073709551616", 0, 20).ok;
+  #assert !DCR_parse_u64_span("18446744073709551620", 0, 20).ok;
+
+  pw_max := DCR_parse_u64_ws(" \t\r\n18446744073709551615!", 0, 25);
+  #assert pw_max.ok && pw_max.val == 0xFFFFFFFFFFFFFFFF && pw_max.next == 24;
+  pw_col := DCR_parse_u64_ws(" 12:", 0, 4);
+  #assert pw_col.ok && pw_col.val == 12 && pw_col.next == 3;
+  #assert !DCR_parse_u64_ws("   ", 0, 3).ok && !DCR_parse_u64_ws(" /", 0, 2).ok && !DCR_parse_u64_ws(" :", 0, 2).ok;
+  #assert !DCR_parse_u64_ws(" 18446744073709551616", 0, 21).ok;
+  #assert !DCR_parse_u64_ws(" 18446744073709551620", 0, 21).ok;
+
+  #assert DCR_valid_slice_range(5, 0, 2) && DCR_valid_slice_range(0, 1, 1) && !DCR_valid_slice_range(0, -1, 2) && !DCR_valid_slice_range(-1, 1, 2);
+  #assert DCR_valid_slice_range(1, 2, 3) && !DCR_valid_slice_range(2, 2, 3);
+  #assert DCR_quoted_body_eq("a", DCR_Span.{start = 0, end_at = 1}, DCR_Span.{start = 0, end_at = 1});
+  #assert !DCR_quoted_body_eq("a", DCR_Span.{start = 1, end_at = 1}, DCR_Span.{start = 0, end_at = 1});
+  #assert !DCR_quoted_body_eq("a", DCR_Span.{start = 0, end_at = 1}, DCR_Span.{start = 1, end_at = 1});
+  #assert !DCR_auth_record_admitted(-1) && DCR_auth_record_admitted(0);
+  #assert DCR_auth_record_admitted(8388608) && !DCR_auth_record_admitted(8388609);
+
+  raw: [128]u8;
+  b := [1]DCR_Buf.[DCR_Buf.{out = raw[..]}];
+  DCR_w_int(b[..], 0);
+  DCR_w_byte(b[..], 44);
+  DCR_w_int(b[..], -1);
+  DCR_w_byte(b[..], 44);
+  DCR_w_int(b[..], -9223372036854775807 - 1);
+  DCR_w_byte(b[..], 44);
+  DCR_w_json_str(b[..], "a\"b\\c\nd\t\x00\x1f ");
+  DCR_w_byte(b[..], 44);
+  DCR_w_json_nullable(b[..], "");
+  DCR_w_byte(b[..], 44);
+  DCR_w_quoted(b[..], "q\"s\\t\n");
+  written := DCR_b_finish(b[..]);
+  #assert written > 0;
+  got := cast(string)raw[0..<written];
+  #assert got == "0,-1,-9223372036854775808,\"a\\\"b\\\\c\\nd\\u0009\\u0000\\u001f \",null,\"q\\\"s\\\\t\n\"";
+
+  tiny: [3]u8;
+  bt := [1]DCR_Buf.[DCR_Buf.{out = tiny[..]}];
+  DCR_w_str(bt[..], "abcd");
+  DCR_w_byte(bt[..], 65);
+  #assert DCR_b_finish(bt[..]) == -1;
+}
+
+#test "check-cache account apply, parse, format, over, status, and eviction planner" {
+  #assert DCR_cache_apply(10, 0) == 10 && DCR_cache_apply(10, 5) == 15;
+  #assert DCR_cache_apply(10, -9) == 1 && DCR_cache_apply(10, -10) == 0 && DCR_cache_apply(10, -11) == 0;
+  min_s64: s64 = -9223372036854775807 - 1;
+  #assert DCR_cache_apply(100, min_s64) == 0;
+  #assert DCR_cache_apply(0x9000000000000000, min_s64) == 0x1000000000000000;
+
+  buf: [128]u8;
+  known_acc := DCR_CacheAccount.{known = true, records = 42, bytes = 104857};
+  #assert DCR_cache_account_format(known_acc, buf[0..<69]) == -1;
+  n_known := DCR_cache_account_format(known_acc, buf[0..<70]);
+  #assert n_known == 70;
+  s_known := cast(string)buf[0..<70];
+  #assert s_known == "coax.check-cache-account.v1 00000000000000000042 00000000000000104857\n";
+  parsed_k := DCR_cache_account_parse(s_known);
+  #assert parsed_k.known && parsed_k.records == 42 && parsed_k.bytes == 104857;
+
+  unk_acc := DCR_CacheAccount.{};
+  #assert DCR_cache_account_format(unk_acc, buf[0..<35]) == -1;
+  n_unk := DCR_cache_account_format(unk_acc, buf[0..<36]);
+  #assert n_unk == 36 && cast(string)buf[0..<36] == "coax.check-cache-account.v1 unknown\n";
+  #assert !DCR_cache_account_parse(cast(string)buf[0..<36]).known;
+
+  p_nul := DCR_cache_account_parse(" coax.check-cache-account.v1\t7\r\n99\x00bad");
+  #assert p_nul.known && p_nul.records == 7 && p_nul.bytes == 99;
+  p_nul2 := DCR_cache_account_parse("  coax.check-cache-account.v1 7 9\x00bad");
+  #assert p_nul2.known && p_nul2.records == 7 && p_nul2.bytes == 9;
+  p_eof := DCR_cache_account_parse("coax.check-cache-account.v1 0 18446744073709551615");
+  #assert p_eof.known && p_eof.records == 0 && p_eof.bytes == 0xFFFFFFFFFFFFFFFF;
+  #assert !DCR_cache_account_parse("").known;
+  #assert !DCR_cache_account_parse("coax.check-cache-account.v2 1 2\n").known;
+  #assert !DCR_cache_account_parse("coax.check-cache-account.v1 12").known;
+  #assert !DCR_cache_account_parse("coax.check-cache-account.v1 12a 3\n").known;
+  #assert !DCR_cache_account_parse("coax.check-cache-account.v1 12 3x\n").known;
+  #assert !DCR_cache_account_parse("coax.check-cache-account.v1 12 \n").known;
+
+  #assert DCR_cache_account_over(unk_acc, 100, 1000);
+  #assert !DCR_cache_account_over(DCR_CacheAccount.{known = true, records = 100, bytes = 1000}, 100, 1000);
+  #assert DCR_cache_account_over(DCR_CacheAccount.{known = true, records = 101, bytes = 1000}, 100, 1000);
+  #assert DCR_cache_account_over(DCR_CacheAccount.{known = true, records = 100, bytes = 1001}, 100, 1000);
+
+  st_buf: [256]u8;
+  ns1 := DCR_render_check_cache_status("/tmp/cc", known_acc, 100, 2048, st_buf[..]);
+  #assert ns1 > 0 && DCR_render_check_cache_status("/tmp/cc", known_acc, 100, 2048, st_buf[0..<ns1 - 1]) == -1;
+  #assert cast(string)st_buf[0..<ns1] == "dir /tmp/cc\nrecords 42\nbytes 104857\nlimit records 100\nlimit bytes 2048\n";
+  ns2 := DCR_render_check_cache_status("/tmp/cc", unk_acc, 50, 99, st_buf[..]);
+  #assert ns2 > 0 && cast(string)st_buf[0..<ns2] == "dir /tmp/cc\nrecords unknown\nbytes unknown\nlimit records 50\nlimit bytes 99\n";
+
+  ents := [4]DCR_CacheEntry.[
+    DCR_CacheEntry.{when_ns = 20, name = "b", size = 100},
+    DCR_CacheEntry.{when_ns = 10, name = "z", size = 200},
+    DCR_CacheEntry.{when_ns = 20, name = "a", size = 300},
+    DCR_CacheEntry.{when_ns = -5, name = "m", size = 400}
+  ];
+  mask := [4]bool.[true, true, true, true];
+  plan_ok := DCR_cache_plan_eviction(ents[..], 4, 1000, mask[..]);
+  #assert plan_ok.removed == 0 && plan_ok.left_files == 4 && plan_ok.left_bytes == 1000;
+  #assert ents[0].name == "m" && ents[1].name == "z" && ents[2].name == "a" && ents[3].name == "b";
+  #assert !mask[0] && !mask[1] && !mask[2] && !mask[3];
+
+  ents16: [17]DCR_CacheEntry;
+  mask16: [17]bool;
+  for i: 0..<17 {
+    ents16[i] = DCR_CacheEntry.{when_ns = cast(s64)(100 - i), name = "f", size = 10};
+  }
+  plan_f := DCR_cache_plan_eviction(ents16[..], 16, 10000, mask16[..]);
+  #assert plan_f.removed == 3 && plan_f.left_files == 14 && plan_f.left_bytes == 140;
+  #assert mask16[0] && mask16[1] && mask16[2] && !mask16[3] && !mask16[16];
+
+  ents_b := [4]DCR_CacheEntry.[
+    DCR_CacheEntry.{when_ns = 1, name = "a", size = 95},
+    DCR_CacheEntry.{when_ns = 2, name = "b", size = 100},
+    DCR_CacheEntry.{when_ns = 3, name = "c", size = 355},
+    DCR_CacheEntry.{when_ns = 4, name = "d", size = 350}
+  ];
+  plan_b := DCR_cache_plan_eviction(ents_b[..], 100, 800, mask[..]);
+  #assert plan_b.removed == 3 && plan_b.left_files == 1 && plan_b.left_bytes == 350;
+  #assert mask[0] && mask[1] && mask[2] && !mask[3];
+
+  short_mask: [1]bool;
+  plan_short := DCR_cache_plan_eviction(ents_b[..], 100, 800, short_mask[..]);
+  #assert plan_short.removed == 1 && short_mask[0] && plan_short.left_files == 3 && plan_short.left_bytes == 805;
+
+  ents_exact := [4]DCR_CacheEntry.[
+    DCR_CacheEntry.{when_ns = 1, name = "a", size = 150},
+    DCR_CacheEntry.{when_ns = 2, name = "b", size = 100},
+    DCR_CacheEntry.{when_ns = 3, name = "c", size = 350},
+    DCR_CacheEntry.{when_ns = 4, name = "d", size = 350}
+  ];
+  plan_ex := DCR_cache_plan_eviction(ents_exact[..], 100, 800, mask[..]);
+  #assert plan_ex.removed == 2 && plan_ex.left_bytes == 700;
+}
+
+#test "authority capacity v2 encode and decode roundtrip, escapes, and rejections" {
+  cons := [2]DCR_CapConsumer.[
+    DCR_CapConsumer.{
+      what = "#test \"quoted \\\"title\\\" and \\\\ slash\"",
+      amount = 32000,
+      at = "main.coax:3:1",
+      span_json = "{\"file\":\"main.coax\",\"line\":3}",
+      place_json = "{\"kind\":\"test\"}"
+    },
+    DCR_CapConsumer.{what = "helper\nline2", amount = 500, at = "", span_json = "null", place_json = "null"}
+  ];
+  rows := [2]DCR_CapRow.[
+    DCR_CapRow.{
+      name = "compile-time steps", code = "E0400", used = 32500, limit = 40000,
+      unit = "steps", fix = "reduce loop", consumer_start = 0, consumer_count = 2
+    },
+    DCR_CapRow.{
+      name = "slots", code = "E0404", used = 0, limit = 1,
+      unit = "", fix = "", consumer_start = 2, consumer_count = 0
+    }
+  ];
+  out: [2048]u8;
+  #assert DCR_authority_cap_encode(rows[..], cons[0..<1], out[..]) == -2;
+  bad_neg := [1]DCR_CapRow.[DCR_CapRow.{name = "x", limit = 1, consumer_start = 0, consumer_count = -1}];
+  bad_st := [1]DCR_CapRow.[DCR_CapRow.{name = "x", limit = 1, consumer_start = -1, consumer_count = 1}];
+  #assert DCR_authority_cap_encode(bad_neg[..], cons[..], out[..]) == -2;
+  #assert DCR_authority_cap_encode(bad_st[..], cons[..], out[..]) == -2;
+
+  enc_n := DCR_authority_cap_encode(rows[..], cons[..], out[..]);
+  #assert enc_n > 0;
+  #assert DCR_authority_cap_encode(rows[..], cons[..], out[0..<enc_n - 1]) == -1;
+  #assert DCR_authority_cap_encode(rows[..], cons[..], out[0..<enc_n]) == enc_n;
+  rec := cast(string)out[0..<enc_n];
+  want_cap := "coax.authority-check.v2\n2\n\"compile-time steps\" \"E0400\" 32500 40000 \"steps\" \"reduce loop\" 2\n\"#test \\\"quoted \\\\\\\"title\\\\\\\" and \\\\\\\\ slash\\\"\" 32000 \"main.coax:3:1\" \"{\\\"file\\\":\\\"main.coax\\\",\\\"line\\\":3}\" \"{\\\"kind\\\":\\\"test\\\"}\"\n\"helper\nline2\" 500 \"\" \"null\" \"null\"\n\"slots\" \"E0404\" 0 1 \"\" \"\" 0\n";
+  #assert rec == want_cap;
+
+  arena: [2048]u8;
+  r_out: [4]DCR_CapRow;
+  c_out: [6]DCR_CapConsumer;
+  dec := DCR_authority_cap_decode(rec, arena[..], r_out[..], c_out[..]);
+  #assert dec.ok && !dec.overflow && dec.row_count == 2 && dec.consumer_count == 2 && dec.arena_used == 163;
+  dec_exact := DCR_authority_cap_decode(rec, arena[0..<163], r_out[..], c_out[..]);
+  #assert dec_exact.ok && !dec_exact.overflow && dec_exact.arena_used == 163 && r_out[0].name == "compile-time steps";
+  #assert r_out[0].code == "E0400" && r_out[0].used == 32500 && r_out[0].limit == 40000;
+  #assert r_out[0].unit == "steps" && r_out[0].fix == "reduce loop" && r_out[0].consumer_start == 0 && r_out[0].consumer_count == 2;
+  #assert r_out[1].name == "slots" && r_out[1].limit == 1 && r_out[1].unit == "" && r_out[1].consumer_count == 0;
+  #assert c_out[0].what == cons[0].what && c_out[0].amount == 32000 && c_out[0].span_json == cons[0].span_json;
+  #assert c_out[1].what == "helper\nline2" && c_out[1].at == "" && c_out[1].place_json == "null";
+
+  // Adjacent tokens without optional spaces + prefix-related distinct names ("a", "ab", "b").
+  tight := "coax.authority-check.v2\n3\n\"a\"\"E\"1 2\"\"\"\"0\n\"ab\"\"F\"3 4\"\"\"\"0\n\"b\"\"G\"5 6\"\"\"\"0\n";
+  dt := DCR_authority_cap_decode(tight, arena[..], r_out[..], c_out[..]);
+  #assert dt.ok && dt.row_count == 3 && r_out[0].name == "a" && r_out[0].code == "E" && r_out[1].name == "ab" && r_out[2].name == "b";
+  tight_rev := "coax.authority-check.v2\n2\n\"ab\" \"E\" 1 2 \"\" \"\" 0\n\"a\" \"E\" 1 2 \"\" \"\" 0\n";
+  #assert DCR_authority_cap_decode(tight_rev, arena[..], r_out[..], c_out[..]).ok;
+
+  ov_a := DCR_authority_cap_decode(rec, arena[0..<dec.arena_used - 1], r_out[..], c_out[..]);
+  #assert !ov_a.ok && ov_a.overflow;
+  ov_r := DCR_authority_cap_decode(rec, arena[..], r_out[0..<1], c_out[..]);
+  #assert !ov_r.ok && ov_r.overflow;
+  ov_c := DCR_authority_cap_decode(rec, arena[..], r_out[..], c_out[0..<1]);
+  #assert !ov_c.ok && ov_c.overflow;
+
+  // Exact 32 rows & 5 consumers pass; 33 rows & 6 consumers fail without overflow.
+  r33: [33]DCR_CapRow;
+  names33 := [33]string.[
+    "n00","n01","n02","n03","n04","n05","n06","n07","n08","n09","n10","n11","n12","n13","n14","n15",
+    "n16","n17","n18","n19","n20","n21","n22","n23","n24","n25","n26","n27","n28","n29","n30","n31","n32"
+  ];
+  c6: [6]DCR_CapConsumer;
+  for k: 0..<6 { c6[k] = DCR_CapConsumer.{what = "w", amount = 1}; }
+  for i: 0..<33 {
+    r33[i] = DCR_CapRow.{
+      name = names33[i], code = "E", used = 1, limit = 2,
+      consumer_start = 0, consumer_count = ifx i == 0 then 5 else 0
+    };
+  }
+  big_buf: [4096]u8;
+  n32 := DCR_authority_cap_encode(r33[0..<32], c6[0..<5], big_buf[..]);
+  #assert n32 > 0;
+  r33_out: [33]DCR_CapRow;
+  c6_out: [6]DCR_CapConsumer;
+  d32 := DCR_authority_cap_decode(cast(string)big_buf[0..<n32], arena[..], r33_out[..], c6_out[..]);
+  #assert d32.ok && d32.row_count == 32 && d32.consumer_count == 5 && r33_out[0].code == "E";
+  n33 := DCR_authority_cap_encode(r33[..], c6[0..<5], big_buf[..]);
+  #assert n33 > 0 && !DCR_authority_cap_decode(cast(string)big_buf[0..<n33], arena[..], r33_out[..], c6_out[..]).ok;
+  r_c6 := [1]DCR_CapRow.[DCR_CapRow.{name = "n", code = "E", used = 1, limit = 2, consumer_start = 0, consumer_count = 6}];
+  nc6 := DCR_authority_cap_encode(r_c6[..], c6[..], big_buf[..]);
+  #assert nc6 > 0 && !DCR_authority_cap_decode(cast(string)big_buf[0..<nc6], arena[..], r33_out[..], c6_out[..]).ok;
+
+  #assert !DCR_authority_cap_decode("bad\n0\n", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\nbad\n", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\n1\n\"\" \"E\" 1 10 \"u\" \"f\" 0\n", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\n1\n\"n\" \"E\" 1 0 \"u\" \"f\" 0\n", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\n1\n\"n\" \"E\" 1 10 \"u\" \"f\" 6\n", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\n2\n\"a\\\"b\" \"E\" 1 2 \"\" \"\" 0\n\"a\\\"b\" \"E\" 1 2 \"\" \"\" 0\n", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\n2\n\"a\" \"E\" 1 2 \"\" \"\" 0\n\"ab\" \"E\" 1 2 \"\" \"\" 0\njunk", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\n1\nunq \"E\" 1 2 \"\" \"\" 0\n", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\n1\n\"unterminated", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\n1\n\"esc\\", arena[..], r_out[..], c_out[..]).ok;
+  #assert !DCR_authority_cap_decode("coax.authority-check.v2\n1\n\"n\" \"E\" 1 2 \"\" \"\" 1\n\"w\" 5 \"a\" \"s\"\n", arena[..], r_out[..], c_out[..]).ok;
+}
+
+#test "NearWriter and NearReader raw and indexed binary codecs" {
+  rc := [2]DCR_NearRawConsumer.[
+    DCR_NearRawConsumer.{what = "spin", amount = 0x0102030405060708, has_loc = true, line = 12, col = 4, offset = 345},
+    DCR_NearRawConsumer.{what = "idle", amount = 9, has_loc = false, line = 99, col = 99, offset = 99}
+  ];
+  nr := [1]DCR_NearRow.[
+    DCR_NearRow.{
+      key = "compile-time steps", resource = "E0400", used = 8000, limit = 10000,
+      unit = "steps", fix = "raise #steps", consumer_start = 0, consumer_count = 2
+    }
+  ];
+  nbuf: [1024]u8;
+  #assert DCR_near_encode_raw(nr[..], rc[0..<1], nbuf[..]) == -2;
+  nb := DCR_near_encode_raw(nr[..], rc[..], nbuf[..]);
+  #assert nb > 0 && DCR_near_encode_raw(nr[..], rc[..], nbuf[0..<nb - 1]) == -1;
+  nbytes := cast(string)nbuf[0..<nb];
+
+  nr_out: [8]DCR_NearRow;
+  rc_out: [5]DCR_NearRawConsumer;
+  dr := DCR_near_decode_raw(nbytes, nr_out[..], rc_out[..]);
+  #assert dr.ok && !dr.overflow && dr.row_count == 1 && dr.consumer_count == 2;
+  #assert nr_out[0].key == "compile-time steps" && nr_out[0].resource == "E0400" && nr_out[0].used == 8000 && nr_out[0].limit == 10000;
+  #assert rc_out[0].what == "spin" && rc_out[0].amount == 0x0102030405060708 && rc_out[0].has_loc && rc_out[0].line == 12 && rc_out[0].col == 4 && rc_out[0].offset == 345;
+  #assert rc_out[1].what == "idle" && !rc_out[1].has_loc && rc_out[1].line == 0 && rc_out[1].col == 0 && rc_out[1].offset == 0;
+  #assert DCR_near_decode_raw(nbytes, nr_out[0..<0], rc_out[..]).overflow;
+  #assert DCR_near_decode_raw(nbytes, nr_out[..], rc_out[0..<1]).overflow;
+  #assert !DCR_near_decode_raw(nbytes[0..<nb - 1], nr_out[..], rc_out[..]).ok;
+  nbuf[nb] = 0;
+  #assert !DCR_near_decode_raw(cast(string)nbuf[0..<nb + 1], nr_out[..], rc_out[..]).ok;
+
+  // Direct NearCur boundary checks for DCR_r_le64 and DCR_r_near_str.
+  nc_bad := [1]DCR_NearCur.[DCR_NearCur.{at = 0, ok = false}];
+  #assert DCR_r_le64("12345678", nc_bad[..]) == 0 && DCR_r_near_str("12345678", nc_bad[..]) == "";
+  nc_short := [1]DCR_NearCur.[DCR_NearCur.{at = 1, ok = true}];
+  #assert DCR_r_le64("12345678", nc_short[..]) == 0 && !nc_short[0].ok;
+  s_test: [24]u8;
+  sb := [1]DCR_Buf.[DCR_Buf.{out = s_test[..]}];
+  DCR_w_le64(sb[..], 99);
+  DCR_w_near_str(sb[..], "abc");
+  nc_ok := [1]DCR_NearCur.[DCR_NearCur.{at = 8, ok = true}];
+  #assert DCR_r_near_str(cast(string)s_test[0..<19], nc_ok[..]) == "abc" && nc_ok[0].ok && nc_ok[0].at == 19;
+  nc_ov := [1]DCR_NearCur.[DCR_NearCur.{at = 8, ok = true}];
+  #assert DCR_r_near_str(cast(string)s_test[0..<18], nc_ov[..]) == "" && !nc_ov[0].ok;
+
+  ic := [2]DCR_NearIndexedConsumer.[
+    DCR_NearIndexedConsumer.{what = "spin", amount = 50, has_loc = true, item_id = "proc:spin", full_digest = "deadbeef", rel_token = 7},
+    DCR_NearIndexedConsumer.{what = "none", amount = 1, has_loc = false}
+  ];
+  #assert DCR_near_encode_indexed(nr[..], ic[0..<1], nbuf[..]) == -2;
+  ib := DCR_near_encode_indexed(nr[..], ic[..], nbuf[..]);
+  #assert ib > 0 && DCR_near_encode_indexed(nr[..], ic[..], nbuf[0..<ib - 1]) == -1;
+  ibytes := cast(string)nbuf[0..<ib];
+  inr_out: [9]DCR_NearRow;
+  ic_out: [6]DCR_NearIndexedConsumer;
+  di := DCR_near_decode_indexed(ibytes, inr_out[..], ic_out[..]);
+  #assert di.ok && !di.overflow && di.row_count == 1 && di.consumer_count == 2;
+  #assert inr_out[0].key == "compile-time steps" && inr_out[0].resource == "E0400" && inr_out[0].used == 8000 && inr_out[0].limit == 10000;
+  #assert ic_out[0].has_loc && ic_out[0].item_id == "proc:spin" && ic_out[0].full_digest == "deadbeef" && ic_out[0].rel_token == 7;
+  #assert !ic_out[1].has_loc && ic_out[1].item_id == "" && ic_out[1].rel_token == 0;
+  #assert DCR_near_decode_indexed(ibytes, inr_out[0..<0], ic_out[..]).overflow;
+  #assert DCR_near_decode_indexed(ibytes, inr_out[..], ic_out[0..<1]).overflow;
+  #assert !DCR_near_decode_indexed(ibytes[0..<ib - 1], inr_out[..], ic_out[..]).ok;
+  nbuf[ib] = 0;
+  #assert !DCR_near_decode_indexed(cast(string)nbuf[0..<ib + 1], inr_out[..], ic_out[..]).ok;
+
+  // Verify exact wire encoding of has_loc == 1 (not 2) in both raw and indexed encoders.
+  one_raw := [1]DCR_NearRawConsumer.[DCR_NearRawConsumer.{what = "", amount = 0, has_loc = true, line = 1, col = 2, offset = 3}];
+  one_idx := [1]DCR_NearIndexedConsumer.[DCR_NearIndexedConsumer.{what = "", amount = 0, has_loc = true, item_id = "", full_digest = "", rel_token = 4}];
+  one_row := [1]DCR_NearRow.[DCR_NearRow.{consumer_count = 1}];
+  n1r := DCR_near_encode_raw(one_row[..], one_raw[..], nbuf[..]);
+  #assert n1r == 112 && nbuf[80] == 1;
+  n1i := DCR_near_encode_indexed(one_row[..], one_idx[..], nbuf[..]);
+  #assert n1i == 112 && nbuf[80] == 1;
+
+  // Test 8-row boundary (ok) vs 9-row rejection, 5-consumer boundary vs 6-consumer rejection (with large enough out buffers!).
+  nr_out9: [9]DCR_NearRow;
+  rc_out6: [6]DCR_NearRawConsumer;
+  nr8: [8]DCR_NearRow;
+  nb8 := DCR_near_encode_raw(nr8[..], rc[0..<0], nbuf[..]);
+  #assert DCR_near_decode_raw(cast(string)nbuf[0..<nb8], nr_out9[..], rc_out6[..]).ok;
+  #assert DCR_near_decode_indexed(cast(string)nbuf[0..<nb8], inr_out[..], ic_out[..]).ok;
+  nr9: [9]DCR_NearRow;
+  nb9 := DCR_near_encode_raw(nr9[..], rc[0..<0], nbuf[..]);
+  #assert !DCR_near_decode_raw(cast(string)nbuf[0..<nb9], nr_out9[..], rc_out6[..]).ok;
+  #assert !DCR_near_decode_indexed(cast(string)nbuf[0..<nb9], inr_out[..], ic_out[..]).ok;
+
+  rc5: [5]DCR_NearRawConsumer;
+  ic5: [5]DCR_NearIndexedConsumer;
+  nr_c5 := [1]DCR_NearRow.[DCR_NearRow.{consumer_count = 5}];
+  nb_c5 := DCR_near_encode_raw(nr_c5[..], rc5[..], nbuf[..]);
+  ib_c5 := DCR_near_encode_indexed(nr_c5[..], ic5[..], nbuf[512..<1024]);
+  #assert DCR_near_decode_raw(cast(string)nbuf[0..<nb_c5], nr_out9[..], rc_out6[..]).ok;
+  #assert DCR_near_decode_indexed(cast(string)nbuf[512..<512 + ib_c5], inr_out[..], ic_out[..]).ok;
+  rc6: [6]DCR_NearRawConsumer;
+  ic6: [6]DCR_NearIndexedConsumer;
+  nr_c6 := [1]DCR_NearRow.[DCR_NearRow.{consumer_count = 6}];
+  nb_c6 := DCR_near_encode_raw(nr_c6[..], rc6[..], nbuf[..]);
+  ib_c6 := DCR_near_encode_indexed(nr_c6[..], ic6[..], nbuf[512..<1024]);
+  #assert !DCR_near_decode_raw(cast(string)nbuf[0..<nb_c6], nr_out9[..], rc_out6[..]).ok;
+  #assert !DCR_near_decode_indexed(cast(string)nbuf[512..<512 + ib_c6], inr_out[..], ic_out[..]).ok;
+  #assert !DCR_near_decode_raw("short", nr_out9[..], rc_out6[..]).ok;
+  #assert !DCR_near_decode_indexed("short", inr_out[..], ic_out[..]).ok;
+}
+
+#test "coax.check-reuse.v3 and coax.check-times.v2 codecs" {
+  procs := [5]string.["proc_a", "unused_proc", "proc_b", "proc_c", "proc_d"];
+  pids := [6]u32.[0, 2, 3, 0, 4, 0];
+  near_bin := "\x5a\x00\xab\xff";
+  entries := [2]DCR_ReuseEntry.[
+    DCR_ReuseEntry.{
+      check_id = "chk_1", key = "k1",
+      numbers = [10]u64.[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      ran_start = 0, ran_count = 2, committed_start = 2, committed_count = 3, near = near_bin
+    },
+    DCR_ReuseEntry.{
+      check_id = "chk_2", key = "k2",
+      numbers = [10]u64.[10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+      ran_start = 5, ran_count = 1, committed_start = 1, committed_count = 0, near = "\x7f"
+    }
+  ];
+  scratch := [5]int.[99, 99, 99, 99, 99];
+  rbuf: [1024]u8;
+  #assert DCR_reuse_serialize(procs[..], entries[..], pids[..], scratch[0..<4], rbuf[..]) == -1;
+  #assert DCR_reuse_serialize(procs[0..<4], entries[..], pids[..], scratch[..], rbuf[..]) == -2;
+  bad_ran_idx := [1]DCR_ReuseEntry.[DCR_ReuseEntry.{ran_start = 4, ran_count = 1}];
+  bad_com_idx := [1]DCR_ReuseEntry.[DCR_ReuseEntry.{committed_start = 4, committed_count = 1}];
+  #assert DCR_reuse_serialize(procs[0..<4], bad_ran_idx[..], pids[..], scratch[..], rbuf[..]) == -2;
+  #assert DCR_reuse_serialize(procs[0..<4], bad_com_idx[..], pids[..], scratch[..], rbuf[..]) == -2;
+  bad_ran_rng := [1]DCR_ReuseEntry.[DCR_ReuseEntry.{ran_start = 6, ran_count = 1}];
+  #assert DCR_reuse_serialize(procs[..], bad_ran_rng[..], pids[..], scratch[..], rbuf[..]) == -2;
+  #assert DCR_reuse_serialize(procs[..], entries[..], pids[0..<4], scratch[..], rbuf[..]) == -2;
+  rn := DCR_reuse_serialize(procs[..], entries[..], pids[..], scratch[..], rbuf[..]);
+  #assert rn > 0 && DCR_reuse_serialize(procs[..], entries[..], pids[..], scratch[..], rbuf[0..<rn - 1]) == -1;
+  rtext := cast(string)rbuf[0..<rn];
+  want_r := "coax.check-reuse.v3\np\tproc_a\np\tproc_b\np\tproc_c\np\tproc_d\nc\tchk_1\tk1\t1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t0,1\t2,0,3\t5a00abff\nc\tchk_2\tk2\t10\t20\t30\t40\t50\t60\t70\t80\t90\t100\t0\t\t7f\n";
+  #assert rtext == want_r;
+
+  arena: [256]u8;
+  p_out: [8]string;
+  e_out: [8]DCR_ReuseEntry;
+  id_out: [16]u32;
+  rp := DCR_reuse_parse(rtext, arena[0..<5], p_out[..], e_out[..], id_out[..]);
+  #assert rp.ok && !rp.overflow && rp.proc_count == 4 && rp.entry_count == 2 && rp.id_count == 6 && rp.arena_used == 5;
+  #assert p_out[0] == "proc_a" && p_out[1] == "proc_b" && p_out[2] == "proc_c" && p_out[3] == "proc_d";
+  #assert e_out[0].check_id == "chk_1" && e_out[0].near == near_bin && e_out[0].numbers[9] == 10;
+  #assert e_out[0].ran_count == 2 && e_out[0].committed_count == 3 && e_out[1].ran_count == 1 && e_out[1].committed_count == 0 && e_out[1].near == "\x7f";
+  #assert id_out[0] == 0 && id_out[1] == 1 && id_out[2] == 2 && id_out[3] == 0 && id_out[4] == 3 && id_out[5] == 0;
+
+  #assert DCR_reuse_parse(rtext, arena[0..<4], p_out[..], e_out[..], id_out[..]).overflow;
+  #assert DCR_reuse_parse(rtext, arena[..], p_out[0..<3], e_out[..], id_out[..]).overflow;
+  #assert DCR_reuse_parse(rtext, arena[..], p_out[..], e_out[0..<1], id_out[..]).overflow;
+  #assert DCR_reuse_parse(rtext, arena[..], p_out[..], e_out[..], id_out[0..<5]).overflow;
+
+  // Duplicate check_id replacement + 4-item out-of-order sorting + empty proc_id & empty near.
+  dup_txt := "coax.check-reuse.v3\np\t\nc\td\tkd\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t\t\t\nc\tb\tkb\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t\t\t\nc\tc\tkc\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t\t\t\nc\ta\tk1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t\t\t\nc\ta\tk2\t9\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t\n";
+  dp := DCR_reuse_parse(dup_txt, arena[0..<0], p_out[..], e_out[..], id_out[..]);
+  #assert dp.ok && dp.proc_count == 1 && p_out[0] == "" && dp.entry_count == 4 && dp.arena_used == 0;
+  #assert e_out[0].check_id == "a" && e_out[0].key == "k2" && e_out[0].numbers[0] == 9;
+  #assert e_out[1].check_id == "b" && e_out[2].check_id == "c" && e_out[3].check_id == "d";
+
+  #assert !DCR_reuse_parse("bad\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\np\tf", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\n\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\nx\tf\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\nc\ta\tk\t1\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\nc\ta\tk\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t\t\t\textra\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\nc\ta\tk\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t\t\t00a\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\nc\ta\tk\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t\t\t0g\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\nc\ta\tk\tx\t0\t0\t0\t0\t0\t0\t0\t0\t0\t\t\t\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\np\tf\nc\ta\tk\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t1\t\t\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\np\tf\nc\ta\tk\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0,\t\t\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+  #assert !DCR_reuse_parse("coax.check-reuse.v3\np\tf\nc\ta\tk\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t,0\t\t\n", arena[..], p_out[..], e_out[..], id_out[..]).ok;
+
+  #assert !DCR_parse_sec_ns("   ").ok && !DCR_parse_sec_ns("1:").ok && !DCR_parse_sec_ns("1.2:").ok;
+  #assert DCR_parse_sec_ns("0.25").ok && DCR_parse_sec_ns("0.25").val == 250000000;
+  #assert DCR_parse_sec_ns("1.9").ok && DCR_parse_sec_ns("1.9").val == 1900000000;
+  #assert DCR_parse_sec_ns("0.00000000049").ok && DCR_parse_sec_ns("0.00000000049").val == 0;
+
+  t_in := "1.235\tzeta\n0.042\talpha\n .5 \tbeta\n0.0000000015\tnano_up\n0.0000000014\tnano_dn\n18000000009\tmax_ok\n18000000010\ttoo_big\nbad\tign\n.\tign2\n0.100\n1.000\talpha\n2.000\tzeta\nincomplete\t9";
+  t_rows: [8]DCR_CheckTime;
+  tp := DCR_check_times_parse(t_in, t_rows[..]);
+  #assert tp.ok && !tp.overflow && tp.count == 6;
+  #assert t_rows[0].name == "alpha" && t_rows[0].ns == 1000000000;
+  #assert t_rows[1].name == "beta" && t_rows[1].ns == 500000000;
+  #assert t_rows[2].name == "max_ok" && t_rows[2].ns == 18000000009000000000;
+  #assert t_rows[3].name == "nano_dn" && t_rows[3].ns == 1;
+  #assert t_rows[4].name == "nano_up" && t_rows[4].ns == 2;
+  #assert t_rows[5].name == "zeta" && t_rows[5].ns == 2000000000;
+  #assert DCR_check_times_parse("0.100\ta\n", t_rows[..]).count == 1;
+  #assert DCR_check_times_parse(t_in, t_rows[0..<5]).overflow;
+
+  t_one := DCR_check_times_parse("9.000\tonly\n", t_rows[..]);
+  #assert t_one.ok && t_one.count == 1 && t_rows[0].ns == 9000000000;
+  #assert DCR_check_times_parse("1.000\ta\n2.000\tb\n", t_rows[0..<1]).overflow;
+
+  fmt_in := [8]DCR_CheckTime.[
+    DCR_CheckTime.{name = "a", ns = 499999},
+    DCR_CheckTime.{name = "b", ns = 500000},
+    DCR_CheckTime.{name = "c", ns = 1000000},
+    DCR_CheckTime.{name = "\nlead", ns = 9000000},
+    DCR_CheckTime.{name = "skip\nme", ns = 9000000},
+    DCR_CheckTime.{name = "h", ns = 100000000},
+    DCR_CheckTime.{name = "m", ns = 1234500000},
+    DCR_CheckTime.{name = "s", ns = 1000000000}
+  ];
+  tn := DCR_check_times_format(fmt_in[..], rbuf[..]);
+  #assert tn > 0 && DCR_check_times_format(fmt_in[..], rbuf[0..<tn - 1]) == -1;
+  #assert cast(string)rbuf[0..<tn] == "0.000\ta\n0.001\tb\n0.001\tc\n0.100\th\n1.235\tm\n1.000\ts\n";
+}
+
+#forall "DCR_ev_add and DCR_ev_verdict implement the worst-outcome lattice" a: 0..<6, b: 0..<6 {
+  rank := [6]u32.[0, 3, 2, 4, 1, 4];
+  out := [6]u32.[0, 1, 2, 3, 4, 3];
+  bits := DCR_ev_add(DCR_ev_add(0, cast(u32)a + ifx a == 5 then 4 else 0), cast(u32)b + ifx b == 5 then 9 else 0);
+  #assert DCR_ev_verdict(bits) == (ifx rank[a] >= rank[b] then out[a] else out[b]);
+  #assert (DCR_ev_verdict(bits) == DCR_EV_PASSED) == (a == 0 && b == 0);
+}
+
+#test "deps JSON, profile report JSON, evidence JSON, and source digest input" {
+  #assert DCR_ev_verdict(0) == DCR_EV_NOT_CHECKED;
+  #assert DCR_ev_add(0, 0) == 1 && DCR_ev_add(0, 4) == 2 && DCR_ev_add(0, 2) == 4 && DCR_ev_add(0, 1) == 8 && DCR_ev_add(0, 3) == 16 && DCR_ev_add(2, 7) == 18;
+  buf: [4096]u8;
+  srcs := [2]string.["a.coax", "b.coax"];
+  descs := [2]string.["p.binpb", "q.binpb"];
+  dn := DCR_render_deps_json(100000, 200, 300, 400, 500, 600, srcs[..], descs[..], buf[..]);
+  #assert dn > 0 && DCR_render_deps_json(100000, 200, 300, 400, 500, 600, srcs[..], descs[..], buf[0..<dn - 1]) == -1;
+  #assert cast(string)buf[0..<dn] == "{\"schema_version\":1,\"run_steps\":100000,\"aggregate_slot_limit\":200,\"aggregate_container_limit\":300,\"aggregate_traversal_limit\":400,\"string_live_byte_limit\":500,\"string_materialization_work_limit\":600,\"sources\":[\"a.coax\",\"b.coax\"],\"descriptors\":[\"p.binpb\",\"q.binpb\"]}\n";
+
+  h_src := [2]DCR_HashRow.[DCR_HashRow.{path = "a.coax", sha256 = "h1"}, DCR_HashRow.{path = "b.coax", sha256 = "h2"}];
+  pspec := DCR_ProfileReportSpec.{
+    compiler = "coax0 0.53.0", command = "c", backend = "c11", profile_identity = 0,
+    arithmetic = 0, development = true, optimization = 0, is_native = false,
+    native_invoked = false, debug_info = false, exit_status = 0, emitted_sha256 = "em1", artifact_sha256 = ""
+  };
+  pn := DCR_render_profile_report(pspec, h_src[..], h_src[0..<0], buf[..]);
+  #assert pn > 0 && DCR_render_profile_report(pspec, h_src[..], h_src[0..<0], buf[0..<pn - 1]) == -1;
+  #assert cast(string)buf[0..<pn] == "{\"schema_version\":1,\"compiler\":\"coax0 0.53.0\",\"command\":\"c\",\"backend\":\"c11\",\"profile_identity\":0,\"runtime_arithmetic\":\"checked\",\"interpreter_arithmetic\":\"checked\",\"build_profile\":\"development\",\"selected_optimization_level\":0,\"native_optimization_flag\":null,\"debug_info\":false,\"success\":true,\"exit_status\":0,\"sources\":[{\"path\":\"a.coax\",\"sha256\":\"h1\"},{\"path\":\"b.coax\",\"sha256\":\"h2\"}],\"descriptors\":[],\"emitted_sha256\":\"em1\",\"artifact_sha256\":\"em1\"}\n";
+
+  // Non-native failing compile must NOT copy emitted_sha256 to artifact_sha256.
+  pspec_fail_nn := DCR_ProfileReportSpec.{
+    compiler = "c", command = "c", backend = "c11", is_native = false, exit_status = 1, emitted_sha256 = "em1", artifact_sha256 = ""
+  };
+  pfn := DCR_render_profile_report(pspec_fail_nn, h_src[0..<0], h_src[0..<0], buf[..]);
+  pfn_s := cast(string)buf[0..<pfn];
+  pfn_tail := "\"emitted_sha256\":\"em1\",\"artifact_sha256\":null}\n";
+  #assert pfn > pfn_tail.count && pfn_s[pfn_s.count - pfn_tail.count..<pfn_s.count] == pfn_tail;
+
+  pspec2 := DCR_ProfileReportSpec.{
+    compiler = "coax0", command = "build", backend = "native", profile_identity = 3,
+    arithmetic = 1, development = false, optimization = 2, is_native = true,
+    native_invoked = true, debug_info = true, exit_status = 1, emitted_sha256 = "", artifact_sha256 = "ar2"
+  };
+  pn2 := DCR_render_profile_report(pspec2, h_src[0..<0], h_src[0..<1], buf[..]);
+  #assert pn2 > 0 && cast(string)buf[0..<pn2] == "{\"schema_version\":1,\"compiler\":\"coax0\",\"command\":\"build\",\"backend\":\"native\",\"profile_identity\":3,\"runtime_arithmetic\":\"wrapping\",\"interpreter_arithmetic\":\"checked\",\"build_profile\":\"release\",\"selected_optimization_level\":2,\"native_optimization_flag\":\"-O2\",\"debug_info\":true,\"success\":false,\"exit_status\":1,\"sources\":[],\"descriptors\":[{\"path\":\"a.coax\",\"sha256\":\"h1\"}],\"emitted_sha256\":null,\"artifact_sha256\":\"ar2\"}\n";
+
+  claims := [3]DCR_EvidenceClaim.[
+    DCR_EvidenceClaim.{kind = "#test", name = "ok1", outcome = 0, has_at = true, file = "a.coax", loc = AG_Loc.{line = 4, column = 2}, cases = 1, steps = 12},
+    DCR_EvidenceClaim.{kind = "#test", name = "spin", outcome = 2, has_at = false, cases = 1, steps = 50},
+    DCR_EvidenceClaim.{kind = "#forall", name = "bad", outcome = 1, has_at = false, cases = 3, steps = 99, code = "E0406", message = "boom", counterexample = "x = 2"}
+  ];
+  espec := DCR_EvidenceSpec.{
+    command = "test", input = "a.coax", compiler_version = "coax0", compiler_sha256 = "cs",
+    wrapping = false, library = true, has_only = true, only = "ok", list = false, root_only = true,
+    check_steps = 20000000, check_slots = 100, check_containers = 50, run_steps = 1000, checked = true, exit_status = 1
+  };
+  en := DCR_render_evidence_json(espec, h_src[0..<1], claims[..], buf[..]);
+  #assert en > 0 && DCR_render_evidence_json(espec, h_src[0..<1], claims[..], buf[0..<en - 1]) == -1;
+  #assert cast(string)buf[0..<en] == "{\"schema\":\"coax.evidence.v1\",\"command\":\"test\",\"input\":\"a.coax\",\"compiler\":{\"version\":\"coax0\",\"sha256\":\"cs\"},\"target\":{\"name\":\"coax-evaluator\",\"note\":\"checks run in the compile-time evaluator, not generated code\"},\"profile\":{\"arithmetic\":\"checked\",\"selected_runtime_arithmetic\":\"checked\",\"library\":true},\"selection\":{\"only\":\"ok\",\"list\":false,\"root_only\":true},\"budgets\":{\"check_steps\":20000000,\"check_slots\":100,\"check_containers\":50,\"run_steps\":1000},\"sources\":[{\"path\":\"a.coax\",\"sha256\":\"h1\"}],\"front_end\":\"ok\",\"claims\":[{\"kind\":\"#test\",\"name\":\"ok1\",\"outcome\":\"passed\",\"at\":{\"file\":\"a.coax\",\"line\":4,\"col\":2},\"cases\":1,\"steps\":12},{\"kind\":\"#test\",\"name\":\"spin\",\"outcome\":\"inconclusive\",\"at\":null,\"cases\":1,\"steps\":50},{\"kind\":\"#forall\",\"name\":\"bad\",\"outcome\":\"counterexample\",\"at\":null,\"cases\":3,\"steps\":99,\"code\":\"E0406\",\"message\":\"boom\",\"counterexample\":\"x = 2\"}],\"mutation\":null,\"exit_status\":1,\"verdict\":\"counterexample\"}\n";
+
+  // Empty claims with checked = true -> verdict not-checked; has_only = false -> "only":null.
+  empty_ev := DCR_EvidenceSpec.{command = "test", input = "a.coax", compiler_version = "v", checked = true};
+  ee := DCR_render_evidence_json(empty_ev, h_src[0..<0], claims[0..<0], buf[..]);
+  #assert ee > 0 && cast(string)buf[0..<ee] == "{\"schema\":\"coax.evidence.v1\",\"command\":\"test\",\"input\":\"a.coax\",\"compiler\":{\"version\":\"v\",\"sha256\":null},\"target\":{\"name\":\"coax-evaluator\",\"note\":\"checks run in the compile-time evaluator, not generated code\"},\"profile\":{\"arithmetic\":\"checked\",\"selected_runtime_arithmetic\":\"checked\",\"library\":false},\"selection\":{\"only\":null,\"list\":false,\"root_only\":false},\"budgets\":{\"check_steps\":0,\"check_slots\":0,\"check_containers\":0,\"run_steps\":0},\"sources\":[],\"front_end\":\"ok\",\"claims\":[],\"mutation\":null,\"exit_status\":0,\"verdict\":\"not-checked\"}\n";
+
+  ok_claim := [1]DCR_EvidenceClaim.[DCR_EvidenceClaim.{kind = "#test", name = "t", outcome = 0, cases = 1, steps = 5}];
+  fe_fail := DCR_EvidenceSpec.{command = "test", input = "a.coax", compiler_version = "v", checked = false, exit_status = 1};
+  fn := DCR_render_evidence_json(fe_fail, h_src[0..<0], ok_claim[..], buf[..]);
+  fn_s := cast(string)buf[0..<fn];
+  fn_tail := "\"verdict\":\"not-checked\"}\n";
+  #assert fn_s[fn_s.count - fn_tail.count..<fn_s.count] == fn_tail;
+
+  mspec := DCR_EvidenceSpec.{
+    command = "mutate", input = "a.coax", compiler_version = "v", wrapping = true,
+    checked = true, has_mutation = true, mutation_outcome = 1, mutation_detail = "\"survived\":1", exit_status = 1
+  };
+  mn := DCR_render_evidence_json(mspec, h_src[0..<0], ok_claim[..], buf[..]);
+  mstr := cast(string)buf[0..<mn];
+  tail1 := "\"mutation\":{\"outcome\":\"counterexample\",\"survived\":1},\"exit_status\":1,\"verdict\":\"counterexample\"}\n";
+  #assert mn > tail1.count && mstr[mstr.count - tail1.count..<mstr.count] == tail1;
+
+  // Guard checks on has_mutation && mutation_detail != "" && checked.
+  m_no_flag := DCR_EvidenceSpec.{command = "mutate", checked = true, has_mutation = false, mutation_outcome = 0, mutation_detail = "\"k\":1"};
+  m_no_det := DCR_EvidenceSpec.{command = "mutate", checked = true, has_mutation = true, mutation_outcome = 0, mutation_detail = ""};
+  m_no_chk := DCR_EvidenceSpec.{command = "mutate", checked = false, has_mutation = true, mutation_outcome = 0, mutation_detail = "\"k\":1"};
+  nf := DCR_render_evidence_json(m_no_flag, h_src[0..<0], ok_claim[..], buf[..]);
+  nd := DCR_render_evidence_json(m_no_det, h_src[0..<0], ok_claim[..], buf[1024..<2048]);
+  nc := DCR_render_evidence_json(m_no_chk, h_src[0..<0], ok_claim[..], buf[2048..<3072]);
+  #assert cast(string)buf[nf - fn_tail.count..<nf] == fn_tail;
+  #assert cast(string)buf[1024 + nd - fn_tail.count..<1024 + nd] == fn_tail;
+  #assert cast(string)buf[2048 + nc - fn_tail.count..<2048 + nc] == fn_tail;
+
+  mspec_r := DCR_EvidenceSpec.{
+    command = "mutate", input = "a.coax", compiler_version = "v", list = true,
+    checked = false, has_mutation = true, mutation_outcome = 0, mutation_detail = "\"reason\":\"no sites\"", infrastructure = true, exit_status = 1
+  };
+  mr := DCR_render_evidence_json(mspec_r, h_src[0..<0], ok_claim[0..<0], buf[..]);
+  mr_s := cast(string)buf[0..<mr];
+  tail2 := "\"mutation\":{\"outcome\":\"not-checked\",\"reason\":\"no sites\"},\"exit_status\":1,\"verdict\":\"infrastructure-error\"}\n";
+  #assert mr > tail2.count && mr_s[mr_s.count - tail2.count..<mr_s.count] == tail2;
+
+  rp := [2]string.["src/a.cpp", "src/b.cpp"];
+  rh := [2]string.["h1", "h2"];
+  bad_rh0 := [2]string.["", "h2"];
+  bad_rh1 := [2]string.["h1", ""];
+  #assert DCR_format_source_digest_input(rp[..], rh[0..<1], buf[..]) == -2;
+  #assert DCR_format_source_digest_input(rp[..], bad_rh0[..], buf[..]) == -2;
+  #assert DCR_format_source_digest_input(rp[..], bad_rh1[..], buf[..]) == -2;
+  dn0 := DCR_format_source_digest_input(rp[0..<0], rh[0..<0], buf[..]);
+  #assert dn0 == 22 && cast(string)buf[0..<22] == "coax-source-digest-v1\x00";
+  dns := DCR_format_source_digest_input(rp[..], rh[..], buf[..]);
+  #assert dns > 0 && DCR_format_source_digest_input(rp[..], rh[..], buf[0..<dns - 1]) == -1;
+  #assert cast(string)buf[0..<dns] == "coax-source-digest-v1\x00src/a.cpp\x00h1\x00src/b.cpp\x00h2\x00";
+}

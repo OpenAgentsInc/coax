@@ -1,0 +1,837 @@
+// Host memory arena & OS I/O wrappers for the pure-Coax CLI driver (R25, #34).
+// Non-authority orchestration layer pairing compiler.coax with host-shim.coax.
+
+CDRV_NEED_GROW :: -99;
+
+CDRV_F_BYTES        :: 0;
+CDRV_F_INTS         :: 1;
+CDRV_F_U64S         :: 2;
+CDRV_F_U32S         :: 3;
+CDRV_F_S32S         :: 4;
+CDRV_F_BOOLS        :: 5;
+CDRV_F_STRS         :: 6;
+CDRV_F_LX_TOKENS    :: 7;
+CDRV_F_UNIT_TOKENS  :: 8;
+CDRV_F_SU_TOKENS    :: 9;
+CDRV_F_SU_LOADS     :: 10;
+CDRV_F_SU_EXPORTS   :: 11;
+CDRV_F_PS_TOKENS    :: 12;
+CDRV_F_PS_NODES     :: 13;
+CDRV_F_CK_NODES     :: 14;
+CDRV_F_CK_TYPES     :: 15;
+CDRV_F_CK_LOCALS    :: 16;
+CDRV_F_CK_ERRORS    :: 17;
+CDRV_F_CK_ALIASES   :: 18;
+CDRV_F_CK_EXPORTS   :: 19;
+CDRV_F_CK_LOADS     :: 20;
+CDRV_F_CK_BQUERIES  :: 21;
+CDRV_F_BS_ORIGINS   :: 22;
+CDRV_F_CK_REFFECTS  :: 23;
+CDRV_F_CK_RREPORTS  :: 24;
+CDRV_F_AG_NODES     :: 25;
+CDRV_F_AG_TYPES     :: 26;
+CDRV_F_AG_UNITS     :: 27;
+CDRV_F_AG_DIAGS     :: 28;
+CDRV_F_AG_LOCS      :: 29;
+CDRV_F_EVM_STORAGES :: 30;
+CDRV_F_EVM_VALS     :: 31;
+CDRV_F_EVM_STRS     :: 32;
+CDRV_F_EVM_HOLDERS  :: 33;
+CDRV_F_EVE_LOCALS   :: 34;
+CDRV_F_EVE_DECVALS  :: 35;
+CDRV_F_EVE_OPENCOST :: 36;
+CDRV_F_EVE_COSTROWS :: 37;
+CDRV_F_EVE_PROFROWS :: 38;
+CDRV_F_EVE_NOTES    :: 39;
+CDRV_F_EVE_TXLOGS   :: 40;
+CDRV_F_EVE_TXSEEN   :: 41;
+CDRV_F_EVE_TXWORK   :: 42;
+CDRV_F_EVE_LENT     :: 43;
+CDRV_F_ETY_CTVALS   :: 44;
+CDRV_F_ERT_SPANS    :: 45;
+CDRV_F_ERT_URANGES  :: 46;
+CDRV_F_ERT_GRANGES  :: 47;
+CDRV_F_ECB_NOTES    :: 48;
+CDRV_F_ECB_TXLOCS   :: 49;
+CDRV_F_ECB_SCOPES   :: 50;
+CDRV_F_ECB_RETAINED :: 51;
+CDRV_F_ETY_TXITEMS  :: 52;
+CDRV_F_TEP_SYMS     :: 53;
+CDRV_F_TEP_DOMS     :: 54;
+CDRV_F_PVA_DAGS     :: 55;
+CDRV_F_PVA_CTXS     :: 56;
+CDRV_F_EFF_PROCS    :: 57;
+CDRV_F_EF_EDGES     :: 58;
+CDRV_F_EF_SITES     :: 59;
+CDRV_F_EC_PROCS     :: 60;
+CDRV_F_EC_EDGES     :: 61;
+CDRV_F_EC_SITES     :: 62;
+CDRV_F_KC_ROWS      :: 63;
+CDRV_F_DRC_DEFS     :: 64;
+CDRV_F_DRC_VALS     :: 65;
+CDRV_F_DRQ_UNITS    :: 66;
+CDRV_F_DRQ_DESCS    :: 67;
+CDRV_F_DRQ_DECLS    :: 68;
+CDRV_F_DRQ_REFS     :: 69;
+CDRV_F_DRQ_GENS     :: 70;
+CDRV_F_D_TYPES      :: 71;
+CDRV_F_D_FIELDS     :: 72;
+CDRV_F_D_VALUES     :: 73;
+CDRV_F_DDG_UNITS    :: 74;
+CDRV_F_DDG_GENS     :: 75;
+CDRV_F_DMF_PKGS     :: 76;
+CDRV_F_DAB_BLANKS   :: 77;
+CDRV_F_PS_IMPORTS   :: 78;
+CDRV_F_SU_EDGES     :: 79;
+CDRV_F_DSC_SPANS    :: 80;
+CDRV_F_DSC_OWNERS   :: 81;
+CDRV_F_DSC_LEDGES   :: 82;
+CDRV_F_DSC_ALIASES  :: 83;
+CDRV_F_HSL_UNITS      :: 84;
+CDRV_F_HSL_ALIASES    :: 85;
+CDRV_F_HSL_EXPORTS    :: 86;
+CDRV_F_HSL_GENS       :: 87;
+CDRV_F_TEP_RETAINED   :: 88;
+CDRV_F_CNP_DIAGS      :: 89;
+CDRV_F_CNP_GENS       :: 90;
+CDRV_F_CNP_SUMS       :: 91;
+CDRV_F_CNP_CALLEES    :: 92;
+CDRV_F_CNP_INTERVALS  :: 93;
+CDRV_F_SP_EDGES       :: 94;
+CDRV_F_EFR_GRANTS     :: 95;
+CDRV_F_EFR_SPANS      :: 96;
+CDRV_F_EFR_EQS        :: 97;
+CDRV_F_SSU_RECS       :: 98;
+CDRV_F_SSU_FRAMES     :: 99;
+CDRV_F_SSU_CINFOS     :: 100;
+CDRV_F_SSU_HEDGES     :: 101;
+CDRV_F_SSU_GNODES     :: 102;
+CDRV_F_SSU_WSTEPS     :: 103;
+CDRV_F_SB_NODES       :: 104;
+CDRV_F_SB_EDGES       :: 105;
+CDRV_F_ECD_SPROCS     :: 106;
+CDRV_F_ERT_HEDGES     :: 107;
+CDRV_F_ECD_CENTRIES   :: 108;
+CDRV_F_ECD_CDOMS      :: 109;
+CDRV_F_ECB_MSITES     :: 110;
+CDRV_F_LSP_GENS       :: 111;
+CDRV_F_LSP_SUMS       :: 112;
+CDRV_F_LSP_SYMS       :: 113;
+CDRV_F_LSP_SLOTS      :: 114;
+CDRV_F_GLP_UNITS      :: 115;
+CDRV_F_GLP_GENS       :: 116;
+CDRV_F_GLP_GOALS      :: 117;
+CDRV_F_GLP_VARS       :: 118;
+CDRV_F_GLP_SPANS      :: 119;
+CDRV_F_PVA_PREPS      :: 120;
+CDRV_F_PVA_CONES      :: 121;
+CDRV_F_PVA_MODELS     :: 122;
+CDRV_F_PVA_STATES     :: 123;
+CDRV_F_PVA_RETS       :: 124;
+CDRV_F_PVA_REPORTS    :: 125;
+CDRV_F_SHT_TSLOTS     :: 126;
+CDRV_F_SHT_ENTRIES    :: 127;
+CDRV_F_SHT_PNAMES     :: 128;
+CDRV_F_SHT_SCOPES     :: 129;
+CDRV_F_SVT_SCOPES     :: 130;
+CDRV_F_CMA_FACTS      :: 131;
+CDRV_F_CMA_DIAGS      :: 132;
+CDRV_F_CMA_ARRAYS     :: 133;
+CDRV_F_CMA_RANGES     :: 134;
+CDRV_F_CMA_GIDXS      :: 135;
+CDRV_F_EGN_NIVS       :: 136;
+CDRV_F_EGN_NOTES      :: 137;
+CDRV_F_NC_PROCS       :: 138;
+CDRV_F_NC_CHECKS      :: 139;
+CDRV_F_NC_EDGES       :: 140;
+CDRV_F_VRP_SITES      :: 141;
+CDRV_F_VRP_NOTES      :: 142;
+CDRV_F_VRM_MUTANTS    :: 143;
+CDRV_F_VRM_SLOTS      :: 144;
+CDRV_F_VRM_DSPANS     :: 145;
+CDRV_F_VRR_RITEMS     :: 146;
+CDRV_F_VRR_PREPS      :: 147;
+CDRV_F_VRR_SURV       :: 148;
+CDRV_F_EVL_DOMS       :: 149;
+CDRV_F_DRR_UNITS      :: 150;
+CDRV_F_DRR_GENS       :: 151;
+CDRV_F_DRR_MODS       :: 152;
+CDRV_F_DRR_DEFERS     :: 153;
+CDRV_F_DRR_TLITES     :: 154;
+CDRV_F_CCH_RAWTOKS    :: 155;
+CDRV_F_CCH_GENS       :: 156;
+CDRV_F_CCH_ULEX       :: 157;
+CDRV_F_CCH_DECLS      :: 158;
+CDRV_F_CCR_UMETAS     :: 159;
+CDRV_F_CCR_LEDGES     :: 160;
+CDRV_F_CCR_AEDGES     :: 161;
+CDRV_F_CCR_DEPS       :: 162;
+CDRV_F_CCR_SPANS      :: 163;
+CDRV_F_CCR_PUNITS     :: 164;
+CDRV_F_CCR_PBINDS     :: 165;
+CDRV_F_CCR_PREADS     :: 166;
+CDRV_F_CCR_PDECLS     :: 167;
+CDRV_F_CCR_DEVSTATS   :: 168;
+CDRV_F_DRS_TOKS       :: 169;
+CDRV_F_DRS_DECLS      :: 170;
+CDRV_F_DRS_RANGES     :: 171;
+CDRV_F_DRS_ITEMS      :: 172;
+CDRV_F_DRS_USPANS     :: 173;
+CDRV_F_DRS_UMETAS     :: 174;
+CDRV_F_DRS_ERRS       :: 175;
+CDRV_F_DRS_CAPS       :: 176;
+CDRV_F_DDG_DCOSTS     :: 177;
+CDRV_F_DDG_TPHASES    :: 178;
+CDRV_F_DDG_TWORKS     :: 179;
+CDRV_F_DDG_TCHECKS    :: 180;
+CDRV_F_DDG_TCAPS      :: 181;
+CDRV_F_DDG_CONS       :: 182;
+CDRV_F_DDG_TLIBS      :: 183;
+CDRV_F_CTIR_PROCS     :: 184;
+CDRV_F_CTIR_INSTS     :: 185;
+CDRV_F_CTIR_TAGS      :: 186;
+CDRV_F_CTIR_MSLOTS    :: 187;
+CDRV_F_DRV_WATCHED    :: 188;
+CDRV_F_DRV_TSPANS     :: 189;
+CDRV_F_DRJ_RHOLDERS   :: 190;
+CDRV_F_DRJ_HROWS      :: 191;
+CDRV_F_DCA_PKGS       :: 192;
+CDRV_F_DCR_RENTRIES   :: 193;
+CDRV_F_DCR_NROWS      :: 194;
+CDRV_F_DCR_NRCONS     :: 195;
+CDRV_F_DCR_NICONS     :: 196;
+CDRV_F_DCR_CTIMES     :: 197;
+CDRV_F_DCR_HROWS      :: 198;
+CDRV_F_DCR_ECLAIMS    :: 199;
+CDRV_F_DPL_MCHUNKS    :: 200;
+CDRV_F_DPL_CSLOTS     :: 201;
+CDRV_F_DPL_MRESULTS   :: 202;
+CDRV_F_DSC_HTOKS      :: 203;
+CDRV_F_CTP_OWRITES    :: 204;
+CDRV_FIELD_COUNT      :: 205;
+
+HSL_Alias :: struct {
+  name:   string;
+  target: int;
+  offset: int;
+}
+
+HSL_Export :: struct {
+  name: string;
+  loc:  AG_Loc;
+}
+
+HSL_Unit :: struct {
+  path:          string;
+  canonical:     string;
+  tree_path:     string;
+  module_name:   string;
+  text:          string;
+  masked:        string;
+  decoded:       string;
+  token_sum:     string;
+  text_sha:      string;
+  script_name:   string;
+  script_kind:   u8;
+  script_at:     AG_Loc;
+  claims:        bool;
+  authority:     bool;
+  check_unit:    bool;
+  syntax_ok:     bool;
+  lex_ok:        bool;
+  balanced:      bool = true;
+  state:         u8 = 1;
+  tok_off:       int;
+  tok_cnt:       int;
+  load_off:      int;
+  load_cnt:      int;
+  alias_off:     int;
+  alias_cnt:     int;
+  export_off:    int;
+  export_cnt:    int;
+  pkg_off:       int;
+  pkg_cnt:       int;
+  blank_off:     int;
+  blank_cnt:     int;
+  begin_off:     int;
+  end_off:       int;
+  first_line:    int = 1;
+}
+
+HSL_GenRegion :: struct {
+  start_off: int;
+  end_off:   int;
+  dir_loc:   AG_Loc;
+  prefix:    string;
+}
+
+CDRV_HostMem :: struct {
+  bytes:        [] u8;
+  ints:         [] int;
+  u64s:         [] u64;
+  u32s:         [] u32;
+  s32s:         [] s32;
+  bools:        [] bool;
+  strs:         [] string;
+  lx_tokens:    [] LX_Token;
+  unit_tokens:  [] DAB_UnitToken;
+  su_tokens:    [] SU_Token;
+  su_loads:     [] SU_Load;
+  su_exports:   [] SU_Export;
+  ps_tokens:    [] PS_Token;
+  ps_nodes:     [] PS_Node;
+  ck_nodes:     [] CK_Node;
+  ck_types:     [] CK_Type;
+  ck_locals:    [] CK_Local;
+  ck_errors:    [] CK_Error;
+  ck_aliases:   [] CK_Alias;
+  ck_exports:   [] CK_Export;
+  ck_loads:     [] CK_Load;
+  ck_bqueries:  [] CK_BorrowQuery;
+  bs_origins:   [] BS_Origin;
+  ck_reffects:  [] CK_RetainEffect;
+  ck_rreports:  [] CK_RetainObservation;
+  ag_nodes:     [] AG_Node;
+  ag_types:     [] AG_Type;
+  ag_units:     [] AG_Unit;
+  ag_diags:     [] AG_Diag;
+  ag_locs:      [] AG_Loc;
+  evm_storages: [] EVM_Storage;
+  evm_vals:     [] EVM_Val;
+  evm_strs:     [] EVM_Str;
+  evm_holders:  [] EVM_Holder;
+  eve_locals:   [] EVE_Local;
+  eve_decvals:  [] EVE_DecVal;
+  eve_opencost: [] EVE_OpenCost;
+  eve_costrows: [] EVE_CostRow;
+  eve_profrows: [] EVE_ProfRow;
+  eve_notes:    [] EVE_OptNote;
+  eve_txlogs:   [] EVE_TxLog;
+  eve_txseen:   [] EVE_TxSeen;
+  eve_txwork:   [] EVE_TxWork;
+  eve_lent:     [] EVE_LentCheck;
+  ety_ctvals:   [] ETY_CtVal;
+  ert_spans:    [] ERT_Span;
+  ert_uranges:  [] ERT_UnitRange;
+  ert_granges:  [] ERT_GenRange;
+  ecb_notes:    [] ECB_OptNote;
+  ecb_txlocs:   [] ECB_TxLocal;
+  ecb_scopes:   [] ECB_DeferScope;
+  ecb_retained: [] ECB_RetainedSite;
+  ety_txitems:  [] ETY_TxCapItem;
+  tep_syms:     [] TEP_SymInfo;
+  tep_doms:     [] TEP_RelDomain;
+  pva_dags:     [] PVA_Dag;
+  pva_ctxs:     [] PVA_VcgCtx;
+  eff_procs:    [] EFF_ProcEntry;
+  ef_edges:     [] EF_Edge;
+  ef_sites:     [] EF_Site;
+  ec_procs:     [] EC_Procedure;
+  ec_edges:     [] EC_Edge;
+  ec_sites:     [] EC_Site;
+  kc_rows:      [] KC_Row;
+  drc_defs:     [] DRC_FieldDefault;
+  drc_vals:     [] DRC_Val;
+  drq_units:    [] DRQ_Unit;
+  drq_descs:    [] DRQ_Desc;
+  drq_decls:    [] DRQ_Decl;
+  drq_refs:     [] DRQ_Ref;
+  drq_gens:     [] DRQ_Gen;
+  d_types:      [] D_Type;
+  d_fields:     [] D_Field;
+  d_values:     [] D_Value;
+  ddg_units:    [] DDG_UnitSpan;
+  ddg_gens:     [] DDG_GenRegion;
+  dmf_pkgs:     [] DMF_PkgEntry;
+  dab_blanks:   [] DAB_BlankSpan;
+  ps_imports:   [] PS_Import;
+  su_edges:     [] SU_PkgEdge;
+  dsc_spans:    [] DSC_Span;
+  dsc_owners:   [] DSC_OwnerUnit;
+  dsc_ledges:   [] DSC_LoaderEdge;
+  dsc_aliases:  [] DSC_AliasEntry;
+  hsl_units:     [] HSL_Unit;
+  hsl_aliases:   [] HSL_Alias;
+  hsl_exports:   [] HSL_Export;
+  hsl_gens:      [] HSL_GenRegion;
+  tep_retained:  [] TEP_RetainedSite;
+  cnp_diags:     [] CNP_Diag;
+  cnp_gens:      [] CNP_GenRegion;
+  cnp_sums:      [] CNP_ProcSummary;
+  cnp_callees:   [] CNP_Callee;
+  cnp_intervals: [] CNP_Interval;
+  sp_edges:      [] SP_Edge;
+  efr_grants:    [] EFR_PkgGrant;
+  efr_spans:     [] EFR_Span;
+  efr_eqs:       [] EFR_EqMutant;
+  ssu_recs:      [] SSU_SuRecord;
+  ssu_frames:    [] SSU_Frame;
+  ssu_cinfos:    [] SSU_ProcCInfo;
+  ssu_hedges:    [] SSU_HelperEdge;
+  ssu_gnodes:    [] SSU_GraphNode;
+  ssu_wsteps:    [] SSU_WitnessStep;
+  sb_nodes:      [] SB_Node;
+  sb_edges:      [] SB_Edge;
+  ecd_sprocs:    [] ECD_StackProcOut;
+  ert_hedges:    [] ERT_HelperEdge;
+  ecd_centries:  [] ECD_CheckEntry;
+  ecd_cdoms:     [] ECD_CheckDomain;
+  ecb_msites:    [] ECB_MutSite;
+  lsp_gens:      [] LSP_GenRegion;
+  lsp_sums:      [] LSP_ProcSummary;
+  lsp_syms:      [] LSP_SymEntry;
+  lsp_slots:     [] LSP_VarSlot;
+  glp_units:     [] GLP_UnitSpan;
+  glp_gens:      [] GLP_GenRegion;
+  glp_goals:     [] GLP_Goal;
+  glp_vars:      [] GLP_ScopeVar;
+  glp_spans:     [] GLP_Span;
+  pva_preps:     [] PVA_PrepWork;
+  pva_cones:     [] PVA_Cone;
+  pva_models:    [] PVA_ModelData;
+  pva_states:    [] PVA_SsaState;
+  pva_rets:      [] PVA_ReturnEdge;
+  pva_reports:   [] PVA_ReportItem;
+  sht_tslots:    [] SHT_TypeSlot;
+  sht_entries:   [] SHT_Entry;
+  sht_pnames:    [] SHT_ProcNames;
+  sht_scopes:    [] SHT_Scope;
+  svt_scopes:    [] SVT_Scope;
+  cma_facts:     [] CMA_Fact;
+  cma_diags:     [] CMA_DiagItem;
+  cma_arrays:    [] CMA_ArrayUse;
+  cma_ranges:    [] CMA_Range;
+  cma_gidxs:     [] CMA_GroupIdx;
+  egn_nivs:      [] EGN_NIv;
+  egn_notes:     [] EGN_Note;
+  nc_procs:      [] NC_Proc;
+  nc_checks:     [] NC_Check;
+  nc_edges:      [] NC_Edge;
+  vrp_sites:     [] VRP_HazardSite;
+  vrp_notes:     [] VRP_Note;
+  vrm_mutants:   [] VRM_Mutant;
+  vrm_slots:     [] VRM_Slot;
+  vrm_dspans:    [] VRM_DeclSpan;
+  vrr_ritems:    [] VRR_ReuseItem;
+  vrr_preps:     [] VRR_ParallelReport;
+  vrr_surv:      [] VRR_SurvivorJson;
+  evl_doms:      [] EVL_FD_Domain;
+  drr_units:     [] DRR_UnitMeta;
+  drr_gens:      [] DRR_GenRegion;
+  drr_mods:      [] DRR_ModEntry;
+  drr_defers:    [] DRR_Defer;
+  drr_tlites:    [] DRR_TokenLite;
+  cch_rawtoks:   [] CCH_RawTok;
+  cch_gens:      [] CCH_GenRegion;
+  cch_ulex:      [] CCH_UnitLex;
+  cch_decls:     [] CCH_Decl;
+  ccr_umetas:    [] CCR_UnitMeta;
+  ccr_ledges:    [] CCR_LoadEdge;
+  ccr_aedges:    [] CCR_AliasEdge;
+  ccr_deps:      [] CCR_DepInput;
+  ccr_spans:     [] CCR_Span;
+  ccr_punits:    [] CCR_ParsedUnit;
+  ccr_pbinds:    [] CCR_ParsedBind;
+  ccr_preads:    [] CCR_ParsedRead;
+  ccr_pdecls:    [] CCR_ParsedDecl;
+  ccr_devstats:  [] CCR_DevClangStat;
+  drs_toks:      [] DRS_Tok;
+  drs_decls:     [] DRS_Decl;
+  drs_ranges:    [] DRS_Range;
+  drs_items:     [] DRS_Item;
+  drs_uspans:    [] DRS_UnitSpan;
+  drs_umetas:    [] DRS_UnitMeta;
+  drs_errs:      [] DRS_Error;
+  drs_caps:      [] DRS_CapEntry;
+  ddg_dcosts:    [] DDG_DeclCost;
+  ddg_tphases:   [] DDG_TimedPhase;
+  ddg_tworks:    [] DDG_TimedWork;
+  ddg_tchecks:   [] DDG_TimedCheck;
+  ddg_tcaps:     [] DDG_TimedCap;
+  ddg_cons:      [] DDG_Consumer;
+  ddg_tlibs:     [] DDG_TimedLib;
+  ctir_procs:    [] CTIR_Proc;
+  ctir_insts:    [] CTIR_Inst;
+  ctir_tags:     [] CTIR_TypeTag;
+  ctir_mslots:   [] CTIR_MemSlot;
+  drv_watched:   [] DRV_Watched;
+  drv_tspans:    [] DRV_TokenSpan;
+  drj_rholders:  [] DRJ_RawHolder;
+  drj_hrows:     [] DRJ_HolderRow;
+  dca_pkgs:      [] DCA_PkgEntry;
+  dcr_rentries:  [] DCR_ReuseEntry;
+  dcr_nrows:     [] DCR_NearRow;
+  dcr_nrcons:    [] DCR_NearRawConsumer;
+  dcr_nicons:    [] DCR_NearIndexedConsumer;
+  dcr_ctimes:    [] DCR_CheckTime;
+  dcr_hrows:     [] DCR_HashRow;
+  dcr_eclaims:   [] DCR_EvidenceClaim;
+  dpl_mchunks:   [] DPL_MutationChunk;
+  dpl_cslots:    [] DPL_ChunkSlot;
+  dpl_mresults:  [] DPL_MutantResult;
+  dsc_htoks:     [] DSC_HashTok;
+  ctp_owrites:   [] CTP_OldWrite;
+}
+
+HIO_Alloc :: struct {
+  mem_idx:   int;
+  byte_pos:  int;
+  int_pos:   int;
+  u64_pos:   int;
+  u32_pos:   int;
+  s32_pos:   int;
+  bool_pos:  int;
+  str_pos:   int;
+  need_grow: bool;
+  grow_mem:  int;
+  grow_fld:  int;
+  grow_min:  int;
+}
+
+HIO_OptStr :: struct {
+  ok:  bool;
+  val: string;
+}
+
+HIO_SpawnRes :: struct {
+  rc:        s32;
+  timed_out: bool;
+  exit_code: int;
+  term_sig:  int;
+  stdout_s:  string;
+  stderr_s:  string;
+}
+
+HIO_ask_grow :: (ar: [] HIO_Alloc, fld: int, want: int) #effects(reads, writes, traps) {
+  if !ar[0].need_grow || (ar[0].grow_fld == fld && want > ar[0].grow_min) {
+    ar[0].need_grow = true;
+    ar[0].grow_mem = ar[0].mem_idx;
+    ar[0].grow_fld = fld;
+    ar[0].grow_min = ifx want > 16 then want else 16;
+  }
+}
+
+HIO_require :: (ar: [] HIO_Alloc, fld: int, have: int, want: int) -> bool #effects(reads, writes, traps) {
+  if want <= have { return true; }
+  HIO_ask_grow(ar, fld, want);
+  return false;
+}
+
+HIO_bytes :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, n: int) -> [] u8 #effects(reads, writes, traps) {
+  if n <= 0 { return mem.bytes[0..<0]; }
+  end := ar[0].byte_pos + n;
+  if end > mem.bytes.count { HIO_ask_grow(ar, CDRV_F_BYTES, end); return mem.bytes[0..<0]; }
+  s := mem.bytes[ar[0].byte_pos ..< end];
+  ar[0].byte_pos = end;
+  return s;
+}
+
+HIO_ints :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, n: int) -> [] int #effects(reads, writes, traps) {
+  if n <= 0 { return mem.ints[0..<0]; }
+  end := ar[0].int_pos + n;
+  if end > mem.ints.count { HIO_ask_grow(ar, CDRV_F_INTS, end); return mem.ints[0..<0]; }
+  s := mem.ints[ar[0].int_pos ..< end];
+  ar[0].int_pos = end;
+  return s;
+}
+
+HIO_u64s :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, n: int) -> [] u64 #effects(reads, writes, traps) {
+  if n <= 0 { return mem.u64s[0..<0]; }
+  end := ar[0].u64_pos + n;
+  if end > mem.u64s.count { HIO_ask_grow(ar, CDRV_F_U64S, end); return mem.u64s[0..<0]; }
+  s := mem.u64s[ar[0].u64_pos ..< end];
+  ar[0].u64_pos = end;
+  return s;
+}
+
+HIO_u32s :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, n: int) -> [] u32 #effects(reads, writes, traps) {
+  if n <= 0 { return mem.u32s[0..<0]; }
+  end := ar[0].u32_pos + n;
+  if end > mem.u32s.count { HIO_ask_grow(ar, CDRV_F_U32S, end); return mem.u32s[0..<0]; }
+  s := mem.u32s[ar[0].u32_pos ..< end];
+  ar[0].u32_pos = end;
+  return s;
+}
+
+HIO_s32s :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, n: int) -> [] s32 #effects(reads, writes, traps) {
+  if n <= 0 { return mem.s32s[0..<0]; }
+  end := ar[0].s32_pos + n;
+  if end > mem.s32s.count { HIO_ask_grow(ar, CDRV_F_S32S, end); return mem.s32s[0..<0]; }
+  s := mem.s32s[ar[0].s32_pos ..< end];
+  ar[0].s32_pos = end;
+  return s;
+}
+
+HIO_bools :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, n: int) -> [] bool #effects(reads, writes, traps) {
+  if n <= 0 { return mem.bools[0..<0]; }
+  end := ar[0].bool_pos + n;
+  if end > mem.bools.count { HIO_ask_grow(ar, CDRV_F_BOOLS, end); return mem.bools[0..<0]; }
+  s := mem.bools[ar[0].bool_pos ..< end];
+  ar[0].bool_pos = end;
+  return s;
+}
+
+HIO_strs :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, n: int) -> [] string #effects(reads, writes, traps) {
+  if n <= 0 { return mem.strs[0..<0]; }
+  end := ar[0].str_pos + n;
+  if end > mem.strs.count { HIO_ask_grow(ar, CDRV_F_STRS, end); return mem.strs[0..<0]; }
+  s := mem.strs[ar[0].str_pos ..< end];
+  ar[0].str_pos = end;
+  return s;
+}
+
+HIO_str_to_bytes :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, s: string) -> [] u8 #effects(reads, writes, traps) {
+  b := HIO_bytes(mem, ar, s.count);
+  if ar[0].need_grow { return b; }
+  for i: 0..<s.count { b[i] = s[i]; }
+  return b;
+}
+
+HIO_dup_str :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, s: string) -> string #effects(reads, writes, traps) {
+  if s.count == 0 { return ""; }
+  b := HIO_str_to_bytes(mem, ar, s);
+  return cast(string) b;
+}
+
+HIO_cat2 :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, a: string, b: string) -> string #effects(reads, writes, traps) {
+  tot := a.count + b.count;
+  if tot == 0 { return ""; }
+  dst := HIO_bytes(mem, ar, tot);
+  if ar[0].need_grow { return ""; }
+  for i: 0..<a.count { dst[i] = a[i]; }
+  for i: 0..<b.count { dst[a.count + i] = b[i]; }
+  return cast(string) dst;
+}
+
+HIO_cat3 :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, a: string, b: string, c: string) -> string #effects(reads, writes, traps) {
+  return HIO_cat2(mem, ar, HIO_cat2(mem, ar, a, b), c);
+}
+
+HIO_cat4 :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, a: string, b: string, c: string, d: string) -> string #effects(reads, writes, traps) {
+  return HIO_cat2(mem, ar, HIO_cat3(mem, ar, a, b, c), d);
+}
+
+HIO_u64_str :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, v: u64) -> string #effects(reads, writes, traps) {
+  tmp: [32] u8;
+  if v == 0 {
+    b0 := HIO_bytes(mem, ar, 1);
+    if !ar[0].need_grow { b0[0] = '0'; }
+    return cast(string) b0;
+  }
+  x := v;
+  n := 0;
+  while x > 0 {
+    tmp[n] = cast(u8)('0' + cast(u8)(x % 10));
+    x /= 10;
+    n += 1;
+  }
+  b := HIO_bytes(mem, ar, n);
+  if !ar[0].need_grow {
+    for i: 0..<n { b[i] = tmp[n - 1 - i]; }
+  }
+  return cast(string) b;
+}
+
+HIO_out_bytes :: (b: [] const u8) -> bool #effects(foreign, io, reads) {
+  return cxhost_write_fd(1, b) == b.count;
+}
+
+HIO_err_bytes :: (b: [] const u8) -> bool #effects(foreign, io, reads) {
+  return cxhost_write_fd(2, b) == b.count;
+}
+
+HIO_out :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, s: string) #effects(foreign, io, reads, writes, traps) {
+  if s.count == 0 { return; }
+  saved := ar[0].byte_pos;
+  b := HIO_str_to_bytes(mem, ar, s);
+  if !ar[0].need_grow { _ = cxhost_write_fd(1, b); ar[0].byte_pos = saved; }
+}
+
+HIO_err :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, s: string) #effects(foreign, io, reads, writes, traps) {
+  if s.count == 0 { return; }
+  saved := ar[0].byte_pos;
+  b := HIO_str_to_bytes(mem, ar, s);
+  if !ar[0].need_grow { _ = cxhost_write_fd(2, b); ar[0].byte_pos = saved; }
+}
+
+HIO_err_ln2 :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, a: string, b: string) #effects(foreign, io, reads, writes, traps) {
+  HIO_err(mem, ar, a); HIO_err(mem, ar, b); HIO_err(mem, ar, "\n");
+}
+
+HIO_err_ln3 :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, a: string, b: string, c: string) #effects(foreign, io, reads, writes, traps) {
+  HIO_err(mem, ar, a); HIO_err(mem, ar, b); HIO_err(mem, ar, c); HIO_err(mem, ar, "\n");
+}
+
+HIO_getenv :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, name: string) -> HIO_OptStr #effects(foreign, reads, writes, traps) {
+  kb := HIO_str_to_bytes(mem, ar, name);
+  if ar[0].need_grow { return HIO_OptStr.{}; }
+  probe: [1] u8;
+  need := cxhost_getenv_bytes(kb, probe[0..<0]);
+  if need < 0 { return HIO_OptStr.{}; }
+  if need == 0 { return HIO_OptStr.{ok = true, val = ""}; }
+  dst := HIO_bytes(mem, ar, cast(int)need);
+  if ar[0].need_grow { return HIO_OptStr.{}; }
+  got := cxhost_getenv_bytes(kb, dst);
+  if got < 0 { return HIO_OptStr.{}; }
+  return HIO_OptStr.{ok = true, val = cast(string)dst[0..<cast(int)got]};
+}
+
+HIO_getenv_or :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, name: string, fallback: string) -> string #effects(foreign, reads, writes, traps) {
+  r := HIO_getenv(mem, ar, name);
+  return ifx r.ok && r.val.count > 0 then r.val else fallback;
+}
+
+HIO_getcwd :: (mem: CDRV_HostMem, ar: [] HIO_Alloc) -> string #effects(foreign, io, reads, writes, traps) {
+  dst := HIO_bytes(mem, ar, 4096);
+  if ar[0].need_grow { return ""; }
+  n := cxhost_getcwd_bytes(dst);
+  if n <= 0 { ar[0].byte_pos -= 4096; return ""; }
+  ar[0].byte_pos -= (4096 - cast(int)n);
+  return cast(string)dst[0..<cast(int)n];
+}
+
+HIO_exe_path :: (mem: CDRV_HostMem, ar: [] HIO_Alloc) -> string #effects(foreign, io, reads, writes, traps) {
+  dst := HIO_bytes(mem, ar, 4096);
+  if ar[0].need_grow { return ""; }
+  n := cxhost_exe_path(dst);
+  if n <= 0 { ar[0].byte_pos -= 4096; return ""; }
+  ar[0].byte_pos -= (4096 - cast(int)n);
+  return cast(string)dst[0..<cast(int)n];
+}
+
+HIO_realpath :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, path: string, weak: bool) -> HIO_OptStr #effects(foreign, io, reads, writes, traps) {
+  if path.count == 0 { return HIO_OptStr.{}; }
+  pb := HIO_str_to_bytes(mem, ar, path);
+  dst := HIO_bytes(mem, ar, 4096);
+  if ar[0].need_grow { return HIO_OptStr.{}; }
+  n := cxhost_realpath_bytes(pb, ifx weak then 1 else 0, dst);
+  if n <= 0 { ar[0].byte_pos -= 4096; return HIO_OptStr.{}; }
+  ar[0].byte_pos -= (4096 - cast(int)n);
+  return HIO_OptStr.{ok = true, val = cast(string)dst[0..<cast(int)n]};
+}
+
+HIO_read_file :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, path: string) -> HIO_OptStr #effects(foreign, io, reads, writes, traps) {
+  if path.count == 0 { return HIO_OptStr.{}; }
+  pb := HIO_str_to_bytes(mem, ar, path);
+  if ar[0].need_grow { return HIO_OptStr.{}; }
+  rem := mem.bytes.count - ar[0].byte_pos;
+  got := cxhost_read_bytes(pb, mem.bytes[ar[0].byte_pos ..< mem.bytes.count]);
+  if got < 0 { return HIO_OptStr.{}; }
+  if got > rem {
+    HIO_ask_grow(ar, CDRV_F_BYTES, ar[0].byte_pos + cast(int)got + 4096);
+    return HIO_OptStr.{};
+  }
+  s := cast(string)mem.bytes[ar[0].byte_pos ..< ar[0].byte_pos + cast(int)got];
+  ar[0].byte_pos += cast(int)got;
+  return HIO_OptStr.{ok = true, val = s};
+}
+
+HIO_write_file :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, path: string, data: string, mode: s32) -> bool #effects(foreign, io, reads, writes, traps) {
+  saved := ar[0].byte_pos;
+  pb := HIO_str_to_bytes(mem, ar, path);
+  db := HIO_str_to_bytes(mem, ar, data);
+  if ar[0].need_grow { return false; }
+  ok := cxhost_write_bytes(pb, db, mode) == 0;
+  ar[0].byte_pos = saved;
+  return ok;
+}
+
+HIO_write_atomic :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, dest: string, tmp: string, data: string) -> bool #effects(foreign, io, reads, writes, traps) {
+  saved := ar[0].byte_pos;
+  db := HIO_str_to_bytes(mem, ar, dest);
+  tb := HIO_str_to_bytes(mem, ar, tmp);
+  vb := HIO_str_to_bytes(mem, ar, data);
+  if ar[0].need_grow { return false; }
+  ok := cxhost_write_atomic_bytes(db, tb, vb) == 0;
+  ar[0].byte_pos = saved;
+  return ok;
+}
+
+HIO_embedded :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, kind: s32) -> string #effects(foreign, reads, writes, traps) {
+  probe: [1] u8;
+  n := cxhost_embedded_blob(kind, probe[0..<0]);
+  if n <= 0 { return ""; }
+  dst := HIO_bytes(mem, ar, cast(int)n);
+  if ar[0].need_grow { return ""; }
+  _ = cxhost_embedded_blob(kind, dst);
+  return cast(string)dst;
+}
+
+HIO_sha256_hex :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, data: string) -> string #effects(reads, writes, traps) {
+  dst := HIO_bytes(mem, ar, 64);
+  if ar[0].need_grow { return ""; }
+  DRR_sha256_hex(data, dst);
+  return cast(string)dst;
+}
+
+HIO_file_sha256 :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, path: string) -> string #effects(foreign, io, reads, writes, traps) {
+  saved := ar[0].byte_pos;
+  rf := HIO_read_file(mem, ar, path);
+  if ar[0].need_grow { return ""; }
+  if !rf.ok { ar[0].byte_pos = saved; return ""; }
+  tmp64: [64] u8;
+  DRR_sha256_hex(rf.val, tmp64[..]);
+  ar[0].byte_pos = saved;
+  dst := HIO_bytes(mem, ar, 64);
+  if !ar[0].need_grow { for i: 0..<64 { dst[i] = tmp64[i]; } }
+  return cast(string)dst;
+}
+
+HIO_pack_nul :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, items: [] const string) -> [] u8 #effects(reads, writes, traps) {
+  tot := 0;
+  for s: items { tot += s.count + 1; }
+  dst := HIO_bytes(mem, ar, tot);
+  if ar[0].need_grow { return dst; }
+  p := 0;
+  for s: items {
+    for i: 0..<s.count { dst[p + i] = s[i]; }
+    dst[p + s.count] = 0;
+    p += s.count + 1;
+  }
+  return dst;
+}
+
+HIO_spawn :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, args: [] const string, cwd: string, flags: s32, timeout_ms: s32, out_cap: int, err_cap: int) -> HIO_SpawnRes #effects(clock, foreign, io, reads, writes, traps) {
+  ab := HIO_pack_nul(mem, ar, args);
+  cb := HIO_str_to_bytes(mem, ar, cwd);
+  ob := HIO_bytes(mem, ar, out_cap);
+  eb := HIO_bytes(mem, ar, err_cap);
+  if ar[0].need_grow { return HIO_SpawnRes.{rc = -1}; }
+  st: [5] s64;
+  rc := cxhost_spawn_sync(ab, cast(s32)args.count, cb, flags, timeout_ms, ob, eb, st[..]);
+  if (flags & 1) != 0 && (st[0] > out_cap || st[1] > err_cap) {
+    want := ar[0].byte_pos + cast(int)st[0] + cast(int)st[1] + 4096;
+    HIO_ask_grow(ar, CDRV_F_BYTES, want);
+    return HIO_SpawnRes.{rc = -1};
+  }
+  olen := ifx st[0] <= out_cap then cast(int)st[0] else out_cap;
+  elen := ifx st[1] <= err_cap then cast(int)st[1] else err_cap;
+  return HIO_SpawnRes.{
+    rc = rc,
+    timed_out = st[4] != 0,
+    exit_code = cast(int)st[2],
+    term_sig = cast(int)st[3],
+    stdout_s = cast(string)ob[0..<olen],
+    stderr_s = cast(string)eb[0..<elen]
+  };
+}
+
+HIO_argv_strings :: (mem: CDRV_HostMem, ar: [] HIO_Alloc) -> [] string #effects(foreign, reads, writes, traps) {
+  ac := cast(int)cxhost_argc();
+  if ac <= 0 { return mem.strs[0..<0]; }
+  out := HIO_strs(mem, ar, ac);
+  if ar[0].need_grow { return mem.strs[0..<0]; }
+  probe: [1] u8;
+  for i: 0..<ac {
+    n := cxhost_argv_at(cast(s32)i, probe[0..<0]);
+    if n <= 0 { out[i] = ""; continue; }
+    b := HIO_bytes(mem, ar, cast(int)n);
+    if ar[0].need_grow { return mem.strs[0..<0]; }
+    _ = cxhost_argv_at(cast(s32)i, b);
+    out[i] = cast(string)b;
+  }
+  return out;
+}
+
+cxhost_exec_lib_child :: (idx: s32, args: [] const s64, target_b: [] const u8, jdir_b: [] const u8) #foreign #effects(foreign, io, reads, traps);
+cxhost_zero_field :: (idx: s32, fld: s32) #foreign #effects(foreign, writes);

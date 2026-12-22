@@ -154,62 +154,71 @@ CATALOGUE :: [145]ReleaseFeature.[
 #test "the authored catalogue passes its validation model" {
   rows:=CATALOGUE;#assert RM_catalogue_valid(rows[..],IMPLEMENTATION_VERSION,STATUS_SCHEMA_VERSION);
 }
-emit_json_string :: (s:string) {
-  print("\"");
+put_text :: (s:string,c_lit:bool) {
+  if !c_lit {print("%",s);return;}
   for i:0..<s.count {
     if s[i]=='"' {print("\\\"");}
     else if s[i]=='\\' {print("\\\\");}
+    else if s[i]=='\n' {print("\\n\"\n\"");}
     else {print("%",s[i..<i+1]);}
   }
-  print("\"");
 }
-emit_md :: (s:string) {
-  for i:0..<s.count {if s[i]=='|' {print("\\|");} else {print("%",s[i..<i+1]);}}
-}
-emit_json :: (rows:[]ReleaseFeature) {
-  print("{\"schema_version\":%,\"implementation_version\":\"%\",\"compiler\":\"coax0\",\"features\":[",STATUS_SCHEMA_VERSION,IMPLEMENTATION_VERSION);
-  for r,i:rows {
-    if i>0 {print(",");}
-    print("{\"id\":");emit_json_string(r.id);print(",\"section\":");emit_json_string(r.section);
-    print(",\"name\":");emit_json_string(r.name);print(",\"meaning\":");emit_json_string(r.meaning);
-    print(",\"status\":");emit_json_string(r.status);print(",\"introduced\":");
-    if r.introduced=="" {print("null");} else {emit_json_string(r.introduced);}
-    print("}");
+emit_json_string :: (s:string,c_lit:bool) {
+  put_text("\"",c_lit);
+  for i:0..<s.count {
+    if s[i]=='"' {put_text("\\\"",c_lit);}
+    else if s[i]=='\\' {put_text("\\\\",c_lit);}
+    else {put_text(s[i..<i+1],c_lit);}
   }
-  print("]}\n");
+  put_text("\"",c_lit);
 }
-emit_tables :: (rows:[]ReleaseFeature) {
+emit_md :: (s:string,c_lit:bool) {
+  for i:0..<s.count {if s[i]=='|' {put_text("\\|",c_lit);} else {put_text(s[i..<i+1],c_lit);}}
+}
+emit_json :: (rows:[]ReleaseFeature,c_lit:bool) {
+  put_text("{\"schema_version\":",c_lit);print("%",STATUS_SCHEMA_VERSION);put_text(",\"implementation_version\":",c_lit);emit_json_string(IMPLEMENTATION_VERSION,c_lit);put_text(",\"compiler\":\"coax0\",\"features\":[",c_lit);
+  for r,i:rows {
+    if i>0 {put_text(",",c_lit);}
+    put_text("{\"id\":",c_lit);emit_json_string(r.id,c_lit);put_text(",\"section\":",c_lit);emit_json_string(r.section,c_lit);
+    put_text(",\"name\":",c_lit);emit_json_string(r.name,c_lit);put_text(",\"meaning\":",c_lit);emit_json_string(r.meaning,c_lit);
+    put_text(",\"status\":",c_lit);emit_json_string(r.status,c_lit);put_text(",\"introduced\":",c_lit);
+    if r.introduced=="" {put_text("null",c_lit);} else {emit_json_string(r.introduced,c_lit);}
+    put_text("}",c_lit);
+  }
+  put_text("]}\n",c_lit);
+}
+emit_tables :: (rows:[]ReleaseFeature,c_lit:bool) {
   sections:=[7]string.["Keywords","Directives","Intrinsics","Conversions","Literals","Types","Capabilities"];
   for section:sections {
-    print("\n## %\n\n| Name | Meaning | Status | Introduced |\n| --- | --- | --- | --- |\n",section);
+    put_text("\n## ",c_lit);put_text(section,c_lit);put_text("\n\n| Name | Meaning | Status | Introduced |\n| --- | --- | --- | --- |\n",c_lit);
     for r:rows {
       if r.section==section {
-        print("| ");emit_md(r.name);print(" | ");emit_md(r.meaning);print(" | % | ",r.status);
-        if r.introduced=="" {print("—");} else {print("%",r.introduced);}
-        print(" |\n");
+        put_text("| ",c_lit);emit_md(r.name,c_lit);put_text(" | ",c_lit);emit_md(r.meaning,c_lit);put_text(" | ",c_lit);put_text(r.status,c_lit);put_text(" | ",c_lit);
+        if r.introduced=="" {put_text("—",c_lit);} else {put_text(r.introduced,c_lit);}
+        put_text(" |\n",c_lit);
       }
     }
   }
 }
-emit_document :: (rows:[]ReleaseFeature,book:bool) {
-  if book {print("# Appendix A. Keywords, directives, types and current status\n\n");}
-  else {print("# Coax release and implementation status\n\n");}
-  print("<!-- Generated from coax/release.coax; do not edit this snapshot. -->\n");
-  print("Current compiler: **coax0 %**. Status inventory schema: **%**.\n\n",IMPLEMENTATION_VERSION,STATUS_SCHEMA_VERSION);
-  print("`works` means the bounded feature is implemented; `partial` records its limits.\n`reserved` is recognized and refused; `designed` is planned syntax. A status claim\nis reviewed metadata, not a proof, permission or complete target-support claim.\n\n");
-  print("Introduced is the historical implementation version when recorded; — means\nunrecorded or unimplemented. It is independent of this release and inventory\nschema. Keep signed protocol/schema identities in their own version domains.\n");
-  emit_tables(rows);
-  print("\nAnnotations such as `@range` and `@unit` are lexed but not accepted yet.\nThe accepted grammar and focused implementation tests remain separate evidence\nfor these reviewed status claims.\n");
+emit_document :: (rows:[]ReleaseFeature,book:bool,c_lit:bool) {
+  if book {put_text("# Appendix A. Keywords, directives, types and current status\n\n",c_lit);}
+  else {put_text("# Coax release and implementation status\n\n",c_lit);}
+  put_text("<!-- Generated from coax/release.coax; do not edit this snapshot. -->\n",c_lit);
+  put_text("Current compiler: **coax0 ",c_lit);put_text(IMPLEMENTATION_VERSION,c_lit);put_text("**. Status inventory schema: **",c_lit);print("%",STATUS_SCHEMA_VERSION);put_text("**.\n\n",c_lit);
+  put_text("`works` means the bounded feature is implemented; `partial` records its limits.\n`reserved` is recognized and refused; `designed` is planned syntax. A status claim\nis reviewed metadata, not a proof, permission or complete target-support claim.\n\n",c_lit);
+  put_text("Introduced is the historical implementation version when recorded; — means\nunrecorded or unimplemented. It is independent of this release and inventory\nschema. Keep signed protocol/schema identities in their own version domains.\n",c_lit);
+  emit_tables(rows,c_lit);
+  put_text("\nAnnotations such as `@range` and `@unit` are lexed but not accepted yet.\nThe accepted grammar and focused implementation tests remain separate evidence\nfor these reviewed status claims.\n",c_lit);
 }
 main :: () {
   rows:=CATALOGUE;#assert RM_catalogue_valid(rows[..],IMPLEMENTATION_VERSION,STATUS_SCHEMA_VERSION);
   print("@@coax-file coax/src/release.h\n#pragma once\n// Generated from coax/release.coax; do not edit.\n");
-  print("static constexpr char COAX_RELEASE_VERSION[] = \"coax0 %\";\n",IMPLEMENTATION_VERSION);
-  print("static constexpr char COAX_RELEASE_STATUS_JSON[] = R\"COAX_RELEASE(");emit_json(rows[..]);print(")COAX_RELEASE\";\n");
-  print("static constexpr char COAX_RELEASE_STATUS_MARKDOWN[] = R\"COAX_RELEASE(");emit_document(rows[..],false);print(")COAX_RELEASE\";\n@@coax-end\n");
-  print("@@coax-file coax/release-status.json\n");emit_json(rows[..]);print("@@coax-end\n");
-  print("@@coax-file coax/STATUS.md\n");emit_document(rows[..],false);print("@@coax-end\n");
-  print("@@coax-file books/coax/appendix-a-keywords.md\n");emit_document(rows[..],true);print("@@coax-end\n");
+  print("static const char COAX_RELEASE_VERSION[] = \"coax0 %\";\n",IMPLEMENTATION_VERSION);
+  print("static const char COAX_RELEASE_STATUS_JSON[] =\n\"");emit_json(rows[..],true);print("\";\n");
+  print("static const char COAX_RELEASE_STATUS_MARKDOWN[] =\n\"");emit_document(rows[..],false,true);print("\";\n@@coax-end\n");
+  print("@@coax-file coax/release-status.json\n");emit_json(rows[..],false);print("@@coax-end\n");
+  print("@@coax-file coax/STATUS.md\n");emit_document(rows[..],false,false);print("@@coax-end\n");
+  print("@@coax-file books/coax/appendix-a-keywords.md\n");emit_document(rows[..],true,false);print("@@coax-end\n");
   print("@@coax-file coax/generated/current.md\nCurrent compiler: **coax0 %**. Status inventory schema: **%**.\n@@coax-end\n",IMPLEMENTATION_VERSION,STATUS_SCHEMA_VERSION);
   print("@@coax-file coax/generated/version-example.md\n```bash\n$ coax/bin/coax version\ncoax0 %\n```\n@@coax-end\n",IMPLEMENTATION_VERSION);
 }

@@ -1,0 +1,12 @@
+// Pure-Coax CLI driver entrypoint (R25, #34).
+#load "compiler.coax";
+#load "host-shim.coax";
+#load "host/io-mem.coax";
+#load "host/jobs-cache.coax";
+#load "host/standalone-cmds.coax";
+#load "host/sources-load.coax";
+#load "host/frontend-passes.coax";
+#load "host/serve-daemon.coax";
+#load "host/eval-verify.coax";
+#load "host/emit-cmds.coax";
+#load "host/driver-entry.coax";

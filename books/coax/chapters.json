@@ -855,7 +855,8 @@
         "cpu"
       ],
       "adopted_by": [
-        "coax/src/main.cpp"
+        "coax/lib/compiler/coax-driver.coax",
+        "coax/lib/compiler/host/serve-daemon.coax"
       ]
     },
     {

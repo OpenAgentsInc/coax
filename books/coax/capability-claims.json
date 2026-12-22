@@ -39,7 +39,7 @@
     {
       "id": "coax.targets.current",
       "document": "books/coax/ch28-road-ahead.md",
-      "scope": "Existing applications and named native-lp64 layout facts; no general alternate-target runtime, ABI, numerical or debugging qualification. Reviewed for #13516: target.browser is renamed \"Coax Native Web browser path\" and its meaning names the browser's DOM for text surfaces; no compute, layout or target qualification changes.",
+      "scope": "Existing applications and named native-lp64 layout facts; no general alternate-target runtime, ABI, numerical or debugging qualification. Reviewed for #13516 and #34: target.browser is renamed \"Coax Native Web browser path\" and semantic_profiles.py falls back to in-repo descriptor fixtures in standalone coax checkouts; no compute, layout or target qualification changes.",
       "text_sha256": "b32066c09bc0d346741862cd2b11b31ed4caa51069f575428b0387e998c51404",
       "features": [
         {
@@ -66,7 +66,7 @@
       "evidence": [
         {
           "path": "coax/tests/semantic_profiles.py",
-          "sha256": "a0182be5aef7e22cbc1b9413aaf6b75adc34f5ec55779a7e0706842433ae9e2c"
+          "sha256": "dd988436644ae7e53752aadfe023313e3368b188e644ba94bf4e43dace798659"
         },
         {
           "path": "coax/tests/reflection.py",
