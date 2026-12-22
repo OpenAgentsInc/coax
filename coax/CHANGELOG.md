@@ -15,7 +15,7 @@ versions. [`STATUS.md`](STATUS.md) describes current support;
 
 ## 0.54.0 — Pure-C11 Authority Self-Hosting — 2026-12-22
 
-Commit: pending
+Commit: [`345e6899b2505b7beb2274564329fe5e2ca88c35`](https://github.com/OpenAgentsInc/coax/commit/345e6899b2505b7beb2274564329fe5e2ca88c35)
 
 - Complete `R25` full `#authority;` compiler self-hosting (`#34`): retire all 42
   C++20 compiler and bridge files (`60,696` LOC, `0` `.cpp` files remaining),
