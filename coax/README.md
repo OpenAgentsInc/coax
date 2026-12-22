@@ -1,7 +1,7 @@
 # Coax
 
 <!-- coax-release:current:start -->
-Current compiler: **coax0 0.53.0**. Status inventory schema: **1**.
+Current compiler: **coax0 0.54.0**. Status inventory schema: **1**.
 <!-- coax-release:current:end -->
 The `coax/` tree holds the self-hosted compiler (`coax0`), GPU/CPU compute intrinsics (`lib/compute/`), verified standard libraries (`lib/`), and browser/tool runners (`web/`). Coax powers **[Psionic](https://github.com/OpenAgentsInc/psionic)** (OpenAgents' custom ML inference, training, and quantized Metal 4 / CUDA tensor framework written directly in Coax without Python or PyTorch) alongside `#authority`-checked systems, protocol, and cryptography modules. New to working in Coax? Read [start-here.md](start-here.md) first.
 

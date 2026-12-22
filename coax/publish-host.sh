@@ -5,7 +5,7 @@
 #   coax/publish-host.sh            # once: build and publish main's compiler if it isn't yet
 #   coax/publish-host.sh --every 600   # forever, every 10 minutes (a systemd or launchd service)
 #
-# It works in its own clone (COAX_PUBLISH_CLONE, default ~/.cache/coax-publish/openagents),
+# It works in its own clone (COAX_PUBLISH_CLONE, default ~/.cache/coax-publish/coax),
 # never in a checkout people work in. When main's source fingerprint already
 # has a build for this platform it does nothing. Otherwise it bootstraps with
 # this platform's release toolchain and uploads the result:
@@ -21,8 +21,8 @@
 set -euo pipefail
 every=0
 [[ "${1:-}" == --every ]] && { every="${2:?--every SECONDS}"; }
-clone="${COAX_PUBLISH_CLONE:-$HOME/.cache/coax-publish/openagents}"
-remote="${COAX_PUBLISH_REMOTE:-https://github.com/OpenAgentsInc/openagents}"
+clone="${COAX_PUBLISH_CLONE:-$HOME/.cache/coax-publish/coax}"
+remote="${COAX_PUBLISH_REMOTE:-https://github.com/OpenAgentsInc/coax}"
 # The source fingerprint whose build failed here last (cleared when one succeeds).
 failed_here="$(dirname "$clone")/last-failed"
 log() { printf '%s coax publish-host: %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }

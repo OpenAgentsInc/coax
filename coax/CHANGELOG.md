@@ -13,6 +13,43 @@ These are compiler versions, separate from inventory, wire and protocol schema
 versions. [`STATUS.md`](STATUS.md) describes current support;
 [`RELEASE.md`](RELEASE.md) describes the release workflow.
 
+## 0.54.0 — Pure-C11 Authority Self-Hosting — 2026-12-22
+
+Commit: pending
+
+- Complete `R25` full `#authority;` compiler self-hosting (`#34`): retire all 42
+  C++20 compiler and bridge files (`60,696` LOC, `0` `.cpp` files remaining),
+  migrating the CLI driver, source loader, semantic passes, prover, bounded
+  evaluator, native check/mutant runners, C11/CUDA/Metal/Wasm emitters, and
+  resident `serve` daemon into `#authority;` Coax (`0` surviving mutants) over
+  `1,887` LOC of audited `-std=c11` OS host glue (`coax/src/host_shim.{h,c}`)
+  with `Stage 0 -> Stage 1 -> Stage 2 == Stage 3` binary fixed point and the
+  `S1`–`S15` soundness red-team gate.
+- Add Series I deductive verification foundations (`#18`–`#24`): `coax deps --trust`
+  (`coax.trust.v1`), declaration-level `interface_hash`/`body_hash` cutoff
+  caching, `#requires`/`#ensures` contracts with `old(...)` and `E0948` 2-bit
+  non-vacuity, `#ref_of` dual-body CPU/SIMD/GPU reference twins, `#stack_bound`
+  target-ABI call-DAG stack verification (`coax.stack.v1`), and `--notes`
+  optimization/fallback diagnostics.
+- Add Wave A zero-overhead safety, ownership, and data invariants (`#26`–`#28`):
+  relational range/bitvector proved trap elision with `#no_traps`/`#total`/`#decreases`
+  (`E0920`–`E0922`, `N0501`–`N0502`), `@linear` move-only resource tickets and
+  zero-OOM `#authority;` slab/arena pools (`E0925`–`E0928`), and zero-cost
+  `struct #invariant(...)` data contracts (`E0930`–`E0931`).
+- Add Wave B unbounded proofs, synthesis holes, and deterministic concurrency
+  (`#29`–`#31`): built-in `#prove` (`QF_BV` + `omega` + congruence closure,
+  `E0934`–`E0937`) with loop `#invariant` VCG, typed synthesis holes (`?_`,
+  `coax check --goals`, `E0952`) with deterministic counterexample shrinking,
+  and bit-deterministic `parallel_for` + call-DAG lock-level deadlock freedom
+  (`E0955`–`E0957`).
+- Add Wave C OS confinement and multi-target translation validation (`#32`–`#33`):
+  `coax.trust.v1` synthesis of `seccomp-bpf`, Linux Landlock, and macOS Seatbelt
+  confinement artifacts (`E0717`–`E0719`), `coax.toml` `#foreign` symbol
+  allowlists, zero-allocation `#authority;` Smith-Waterman fuzzy ranking and
+  fault-schedule simulation, and executable `CTIR` operational semantics with
+  `coax verify-codegen` (`coax.tv.v1`, `E0720`–`E0721`) across LLVM IR, ARM64,
+  x86-64, CUDA PTX, and SPIR-V.
+
 ## 0.53.0 — Standalone Coax Repository — 2026-12-02
 
 Commit: [`856a4f04131929dbcca3bbe73e2fc987db82f0cf`](https://github.com/OpenAgentsInc/coax/commit/856a4f04131929dbcca3bbe73e2fc987db82f0cf)

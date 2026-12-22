@@ -1,7 +1,7 @@
 # Coax release and implementation status
 
 <!-- Generated from coax/release.coax; do not edit this snapshot. -->
-Current compiler: **coax0 0.53.0**. Status inventory schema: **1**.
+Current compiler: **coax0 0.54.0**. Status inventory schema: **1**.
 
 `works` means the bounded feature is implemented; `partial` records its limits.
 `reserved` is recognized and refused; `designed` is planned syntax. A status claim
@@ -69,6 +69,12 @@ schema. Keep signed protocol/schema identities in their own version domains.
 | `#import_c` `#c_call` `#no_context` | C header import and calling conventions | reserved | — |
 | `#scope_file` `#scope_module` `#scope_export` | Visibility | reserved | — |
 | `#counter` on a struct field | Plain `+ - *` and their compound assignments on the field are refused (E0840); it changes through the named integer operations (#12927) | works | 0.50.0 |
+| `#requires expr` `#ensures expr` | Single-language procedure preconditions and postconditions with `old(expr)` entry snapshots and E0948 2-bit commit-path non-vacuity (#21) | works | 0.54.0 |
+| `#prove "name" (x: T, ...) { }` | Unbounded universal solver verification (`QF_BV` bitvectors, integer `omega` and congruence closure) with loop `#invariant` VCG and shrunk counterexample models (E0934-E0937, #29) | works | 0.54.0 |
+| `#no_traps` `#total` `#decreases expr` | Statically proved absence of runtime traps and termination measures; relational range/bitvector proved trap elision with zero unsafe modes (E0920-E0922, N0501-N0502, #26) | works | 0.54.0 |
+| `#ref_of(target_proc)` | Dual-body scalar-reference twin checked for boundary and mutation equivalence against optimized CPU, SIMD and GPU bodies (#22) | works | 0.54.0 |
+| `#stack_bound(bytes)` | Machine-checked target-ABI call-DAG stack ceiling via `coax deps --stack` (`coax.stack.v1`) and host `-fstack-usage` verification (#23) | works | 0.54.0 |
+| `struct #invariant(expr)` | Zero-cost nominal data invariants checked at construction and mutation boundaries with verified stateful endpoint patterns (E0930-E0931, #28) | works | 0.54.0 |
 
 ## Intrinsics
 
@@ -136,6 +142,7 @@ schema. Keep signed protocol/schema identities in their own version domains.
 | `*T`, `*T?`, lane types | Raw pointers and lane types remain planned; handles and tagged optionals are recorded separately | designed | — |
 | `T?` | Interned none/some values, nested optionals, explicit some construction and none default; no implicit payload conversion | works | 0.48.0 |
 | `Result(T,E)` | Compiler-owned ok/err values with checked direct-result handling and transfer; Result containment and general async ownership remain outside the initial profile | partial | 0.48.0 |
+| `@linear` resource tickets | Move-only linear capability tickets, view-holding struct region bounds and zero-OOM `#authority` slab/arena pools (E0925-E0928, #27) | works | 0.54.0 |
 
 ## Capabilities
 
@@ -190,6 +197,11 @@ schema. Keep signed protocol/schema identities in their own version domains.
 | Owned persisted records | #persisted recursively admits owned values and stable IDs, refusing borrowed descriptors and process-local handles; generic instances are checked | works | 0.52.0 |
 | Realm-script profile (`#script`) | A #script unit may only read, write and trap through its whole call graph, reaches native code only through a #script_api unit, has no recursion, one fixed-size #persisted state record and a fixed set of typed handlers; coax script prints its manifest or its module's C face; the compiler is still not a sandbox: a server checks the module it is handed | works | 0.52.0 |
 | Published surface compatibility | coax compat compares concrete native LP64 signatures, C ABI, effects, saved fields and defaults; production baselines suppress only pre-existing failures; serializers and generic facades have separate contracts | partial | 0.52.0 |
+| `coax deps --trust` and OS sandbox synthesis | Deterministic TCB/axiom manifest (`coax.trust.v1`), `coax.toml` `#foreign` symbol allowlists, and kernel-enforced `seccomp-bpf`, Landlock and macOS Seatbelt confinement artifacts (E0717-E0719, #19, #32) | works | 0.54.0 |
+| Declaration cutoff cache | Interface and body declaration hashing (`coax.unit-reads.v1`, `coax.unit-decls.v1`, `coax.check-verdict.v1`) skipping unchanged `#authority` call closures (#20) | works | 0.54.0 |
+| Typed synthesis holes (`?_` / `--goals`) and shrinking | Structured goal types and in-scope facts for agent synthesis (E0952) plus deterministic counterexample shrinking across `#forall`, `#prove` and `#ref_of` (#30) | works | 0.54.0 |
+| Deterministic `parallel_for` and lock-level DAG | Bit-deterministic parallel reductions and call-DAG lock-level deadlock-freedom verification (E0955-E0957, #31) | works | 0.54.0 |
+| Executable `CTIR`, `verify-codegen` and pure-C11 `#authority` self-hosting | Executable `CTIR` operational semantics and multi-target translation validation across LLVM IR, ARM64, x86-64, PTX and SPIR-V (`coax.tv.v1`, E0720-E0721, #33); 100% `#authority` Coax compiler over <2,000 LOC C11 host glue with `Stage 2 == Stage 3` fixed point and S1-S15 soundness gate (#34) | works | 0.54.0 |
 
 Annotations such as `@range` and `@unit` are lexed but not accepted yet.
 The accepted grammar and focused implementation tests remain separate evidence

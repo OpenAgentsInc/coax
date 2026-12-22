@@ -1,9 +1,9 @@
 // Canonical reviewed release/status catalogue. Generate with scripts/coax-release.sh --write.
 #import "Basic";
 #load "release-model.coax";
-IMPLEMENTATION_VERSION :: "0.53.0";
+IMPLEMENTATION_VERSION :: "0.54.0";
 STATUS_SCHEMA_VERSION :: 1;
-CATALOGUE :: [145]ReleaseFeature.[
+CATALOGUE :: [157]ReleaseFeature.[
   ReleaseFeature.{id="keywords.if",section="Keywords",name="`if` `else`",meaning="Conditional",status="works",introduced=""},
   ReleaseFeature.{id="keywords.while",section="Keywords",name="`while`",meaning="Loop",status="works",introduced=""},
   ReleaseFeature.{id="keywords.for",section="Keywords",name="`for` `break` `continue`",meaning="`for i: lo..<hi`, `for x, i: collection`; leave or skip an iteration",status="works",introduced=""},
@@ -53,6 +53,12 @@ CATALOGUE :: [145]ReleaseFeature.[
   ReleaseFeature.{id="directives.import-c",section="Directives",name="`#import_c` `#c_call` `#no_context`",meaning="C header import and calling conventions",status="reserved",introduced=""},
   ReleaseFeature.{id="directives.scope-file",section="Directives",name="`#scope_file` `#scope_module` `#scope_export`",meaning="Visibility",status="reserved",introduced=""},
   ReleaseFeature.{id="directives.counter",section="Directives",name="`#counter` on a struct field",meaning="Plain `+ - *` and their compound assignments on the field are refused (E0840); it changes through the named integer operations (#12927)",status="works",introduced="0.50.0"},
+  ReleaseFeature.{id="directives.contracts",section="Directives",name="`#requires expr` `#ensures expr`",meaning="Single-language procedure preconditions and postconditions with `old(expr)` entry snapshots and E0948 2-bit commit-path non-vacuity (#21)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="directives.prove",section="Directives",name="`#prove \"name\" (x: T, ...) { }`",meaning="Unbounded universal solver verification (`QF_BV` bitvectors, integer `omega` and congruence closure) with loop `#invariant` VCG and shrunk counterexample models (E0934-E0937, #29)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="directives.no-traps-total",section="Directives",name="`#no_traps` `#total` `#decreases expr`",meaning="Statically proved absence of runtime traps and termination measures; relational range/bitvector proved trap elision with zero unsafe modes (E0920-E0922, N0501-N0502, #26)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="directives.ref-of",section="Directives",name="`#ref_of(target_proc)`",meaning="Dual-body scalar-reference twin checked for boundary and mutation equivalence against optimized CPU, SIMD and GPU bodies (#22)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="directives.stack-bound",section="Directives",name="`#stack_bound(bytes)`",meaning="Machine-checked target-ABI call-DAG stack ceiling via `coax deps --stack` (`coax.stack.v1`) and host `-fstack-usage` verification (#23)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="directives.struct-invariant",section="Directives",name="`struct #invariant(expr)`",meaning="Zero-cost nominal data invariants checked at construction and mutation boundaries with verified stateful endpoint patterns (E0930-E0931, #28)",status="works",introduced="0.54.0"},
   ReleaseFeature.{id="intrinsics.print-format",section="Intrinsics",name="`print(format, ...)`",meaning="Print with `%` slots checked at compile time; from `Basic`, which is imported by default",status="works",introduced=""},
   ReleaseFeature.{id="intrinsics.type-name-expr",section="Intrinsics",name="`type_name(expr)`",meaning="The expression's type name as a string; the operand isn't evaluated",status="works",introduced=""},
   ReleaseFeature.{id="intrinsics.size-of-t",section="Intrinsics",name="`size_of(T)`",meaning="The type's size in bytes (bootstrap LP64 CPU layout)",status="works",introduced=""},
@@ -100,6 +106,7 @@ CATALOGUE :: [145]ReleaseFeature.[
   ReleaseFeature.{id="types.pointer-optional-handle",section="Types",name="`*T`, `*T?`, lane types",meaning="Raw pointers and lane types remain planned; handles and tagged optionals are recorded separately",status="designed",introduced=""},
   ReleaseFeature.{id="types.optional",section="Types",name="`T?`",meaning="Interned none/some values, nested optionals, explicit some construction and none default; no implicit payload conversion",status="works",introduced="0.48.0"},
   ReleaseFeature.{id="types.result",section="Types",name="`Result(T,E)`",meaning="Compiler-owned ok/err values with checked direct-result handling and transfer; Result containment and general async ownership remain outside the initial profile",status="partial",introduced="0.48.0"},
+  ReleaseFeature.{id="types.linear",section="Types",name="`@linear` resource tickets",meaning="Move-only linear capability tickets, view-holding struct region bounds and zero-OOM `#authority` slab/arena pools (E0925-E0928, #27)",status="works",introduced="0.54.0"},
   ReleaseFeature.{id="compiler.result-handling",section="Capabilities",name="Checked recoverable error handling",meaning="Pending/consumed direct Results checked on branches, normal exits and implicit try exits; conservative loop/defer restrictions, active-payload borrows; canonical asynchronous ownership is a separate library protocol, not deep ownership",status="partial",introduced="0.48.0"},
   ReleaseFeature.{id="target.c-sums",section="Capabilities",name="Tagged native C values",meaning="Explicit native LP64 tag/payload layout, active-payload execution, versioned composed headers and invalid-tag traps; numeric-view/scalar foreign boundary remains",status="partial",introduced="0.48.0"},
   ReleaseFeature.{id="source.units",section="Capabilities",name="`#load` / `coax deps`",meaning="Bounded source composition and input inventory",status="works",introduced="0.11.0"},
@@ -149,6 +156,11 @@ CATALOGUE :: [145]ReleaseFeature.[
   ReleaseFeature.{id="types.persisted",section="Capabilities",name="Owned persisted records",meaning="#persisted recursively admits owned values and stable IDs, refusing borrowed descriptors and process-local handles; generic instances are checked",status="works",introduced="0.52.0"},
   ReleaseFeature.{id="scripts.profile",section="Capabilities",name="Realm-script profile (`#script`)",meaning="A #script unit may only read, write and trap through its whole call graph, reaches native code only through a #script_api unit, has no recursion, one fixed-size #persisted state record and a fixed set of typed handlers; coax script prints its manifest or its module's C face; the compiler is still not a sandbox: a server checks the module it is handed",status="works",introduced="0.52.0"},
   ReleaseFeature.{id="source.compatibility",section="Capabilities",name="Published surface compatibility",meaning="coax compat compares concrete native LP64 signatures, C ABI, effects, saved fields and defaults; production baselines suppress only pre-existing failures; serializers and generic facades have separate contracts",status="partial",introduced="0.52.0"},
+  ReleaseFeature.{id="verify.trust-confinement",section="Capabilities",name="`coax deps --trust` and OS sandbox synthesis",meaning="Deterministic TCB/axiom manifest (`coax.trust.v1`), `coax.toml` `#foreign` symbol allowlists, and kernel-enforced `seccomp-bpf`, Landlock and macOS Seatbelt confinement artifacts (E0717-E0719, #19, #32)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="verify.cutoff-cache",section="Capabilities",name="Declaration cutoff cache",meaning="Interface and body declaration hashing (`coax.unit-reads.v1`, `coax.unit-decls.v1`, `coax.check-verdict.v1`) skipping unchanged `#authority` call closures (#20)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="verify.goals-shrinking",section="Capabilities",name="Typed synthesis holes (`?_` / `--goals`) and shrinking",meaning="Structured goal types and in-scope facts for agent synthesis (E0952) plus deterministic counterexample shrinking across `#forall`, `#prove` and `#ref_of` (#30)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="concurrency.deterministic",section="Capabilities",name="Deterministic `parallel_for` and lock-level DAG",meaning="Bit-deterministic parallel reductions and call-DAG lock-level deadlock-freedom verification (E0955-E0957, #31)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="verify.ctir-selfhost",section="Capabilities",name="Executable `CTIR`, `verify-codegen` and pure-C11 `#authority` self-hosting",meaning="Executable `CTIR` operational semantics and multi-target translation validation across LLVM IR, ARM64, x86-64, PTX and SPIR-V (`coax.tv.v1`, E0720-E0721, #33); 100% `#authority` Coax compiler over <2,000 LOC C11 host glue with `Stage 2 == Stage 3` fixed point and S1-S15 soundness gate (#34)",status="works",introduced="0.54.0"},
 ];
 
 #test "the authored catalogue passes its validation model" {

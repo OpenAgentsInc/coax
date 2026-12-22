@@ -35,7 +35,7 @@ emit_c_char_array() {
 }
 
 emit_c_string_inc() {
-  awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "\"%s\\n\"\n", $0 }' "$1"
+  sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/\\n"/' "$1"
 }
 
 compile_split_c() {

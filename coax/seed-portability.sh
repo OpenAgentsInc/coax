@@ -74,7 +74,7 @@ compare() {  # compare ROOT: build stage0 from ROOT's pure-C11 seed, emit, compa
     else echo "$s: DIFFERS from what stage0 emits"; diff "bootstrap/$s.c" "$w/$s.c" | head -20 || true; rc=1; fi
   done
   for s in strict-math transaction-runtime; do
-    awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "\"%s\\n\"\n", $0 }' "$w/$s.c" > "$w/$s.inc"
+    sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/\\n"/' "$w/$s.c" > "$w/$s.inc"
     if ! cmp -s "bootstrap/$s.inc" "$w/$s.inc"; then
       echo "$s.inc: DIFFERS from what stage0 emits"; diff "bootstrap/$s.inc" "$w/$s.inc" | head -20 || true; rc=1
     fi

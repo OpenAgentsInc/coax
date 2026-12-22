@@ -1610,8 +1610,14 @@ _Static_assert(sizeof(k_cdrv_esz) / sizeof(k_cdrv_esz[0]) == 205 && sizeof(coax_
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif
-#if defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
+#ifdef __SANITIZE_ADDRESS__
 #define CX_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CX_ASAN 1
+#else
+#define CX_ASAN 0
+#endif
 #else
 #define CX_ASAN 0
 #endif
@@ -1639,7 +1645,7 @@ void cxhost_zero_field(int32_t idx, int32_t fld) {
   if (!g_cxhost_dirty[m][fld]) { g_cxhost_dirty[m][fld] = 1; return; }
   size_t raw_len = (size_t)g_cxhost_raw[m][fld].count * k_cdrv_esz[fld];
   size_t len = (raw_len + 4095u) & ~(size_t)4095u;
-  (void)mmap(g_cxhost_raw[m][fld].data, len ? len : 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+  (void)mmap(g_cxhost_raw[m][fld].data, len ? len : 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0);
 }
 
 void cxhost_exec_lib_child(int32_t idx, coax_rv_s64 args, coax_rv_u8 target_b, coax_rv_u8 jdir_b) {

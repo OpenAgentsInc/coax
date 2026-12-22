@@ -19,8 +19,8 @@ if ! id "$user" > /dev/null 2>&1; then
   su - "$user" -c 'curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon'
   su - "$user" -c 'mkdir -p ~/.config/nix && echo "experimental-features = nix-command flakes" > ~/.config/nix/nix.conf'
 fi
-clone=/home/$user/.cache/coax-publish/openagents
-su - "$user" -c "[ -d $clone/.git ] || { mkdir -p \$(dirname $clone) && git clone -q https://github.com/OpenAgentsInc/openagents $clone; }; git -C $clone fetch -q origin main && git -C $clone checkout -q --detach origin/main"
+clone=/home/$user/.cache/coax-publish/coax
+su - "$user" -c "[ -d $clone/.git ] || { mkdir -p \$(dirname $clone) && git clone -q https://github.com/OpenAgentsInc/coax $clone; }; git -C $clone fetch -q origin main && git -C $clone checkout -q --detach origin/main"
 su - "$user" -c ". ~/.nix-profile/etc/profile.d/nix.sh; export PATH=\$PATH:/usr/bin:/usr/lib/google-cloud-sdk/bin; $clone/coax/publish-host.sh"
 echo "== $(date -u +%FT%TZ) done (exit $?), powering off"
 [[ -f /etc/coax-publish-stay-on ]] || poweroff
