@@ -15,7 +15,7 @@ versions. [`STATUS.md`](STATUS.md) describes current support;
 
 ## 0.54.1 — Linear Array-Literal Emission — 2026-12-22
 
-Commit: pending
+Commit: [`29eaa5244a717fd9a0e63bb803e9194f6a85f424`](https://github.com/OpenAgentsInc/coax/commit/29eaa5244a717fd9a0e63bb803e9194f6a85f424)
 
 - Replace `O(N^2)` scratch concatenation in `ETY_init_list` (`c11-types.coax`)
   and `ECB_raw_array_lit` (`c11-lower.coax`) with `O(N log N)` binary-carry
