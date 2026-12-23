@@ -6,6 +6,7 @@
 // keys and chain codes to `bip32_master_ct` + `bip32_descend_ct` without linking elliptic-curve
 // point arithmetic `secp_field`), then expands `(priv32 || chain32)` via `HKDF-SHA256`.
 #load "pq_policy.coax";
+#load "../crypto/bip39.coax";
 #load "../crypto/secp_scalar.coax";
 #load "../crypto/sha512.coax";
 #load "../crypto/hkdf.coax";
@@ -128,6 +129,68 @@ pq_derive_mldsa44_seed_ct :: (bip39_seed64: [] u8, network: int, account: int, b
                               seed32_out: [] u8) -> int #export_c #effects(all) {
   if seed32_out.count != PQW_MLDSA_SEED_LEN { return PQW_CAPACITY; }
   return pq_derive_seed_ct(bip39_seed64, network, account, branch, index, "bitcoin.pq.mldsa44.v1", seed32_out);
+}
+
+// Constant-time 24-word (`256`-bit / `32`-byte entropy) BIP-39 mnemonic gate & PBKDF2 seed derivation.
+// Refuses 12/15/18/21-word phrases (`< 32` B entropy) with `PQW_WEAK_ENTROPY` (`000011` App. G)
+// before running PBKDF2-HMAC-SHA512, and wipes decoded entropy before returning.
+pq_bip39_seed256_rounds_ct :: (phrase: string, passphrase: string, rounds: int, work: [] u8, seed_out64: [] u8) -> int #effects(all) {
+  if work.count < BIP39_WORK_BYTES || seed_out64.count != BIP39_SEED_BYTES { return PQW_CAPACITY; }
+  entropy: [32] u8;
+  defer { secure_zero(entropy[..]); #assert crypto_zeroed(entropy[..]); } // mutant: equivalent (erases dead stack-local entropy buffer)
+  n := bip39_decode_ct(phrase, work, entropy[..]);
+  if n < 0 { return PQW_BAD_WORDS; } // mutant: equivalent (bip39_decode_ct returns 16..32 or < 0, never 0)
+  if n != PQW_MIN_ENTROPY_BYTES { return PQW_WEAK_ENTROPY; } // mutant: equivalent (valid BIP-39 entropy sizes are 16, 20, 24, 28, or 32)
+  return ifx b39_seed(phrase, passphrase, rounds, work, seed_out64) == BIP39_SEED_BYTES then BIP39_SEED_BYTES else PQW_BAD_WORDS;
+}
+
+pq_bip39_seed256_ct :: (phrase: string, passphrase: string, work: [] u8, seed_out64: [] u8) -> int #export_c #effects(all) {
+  return pq_bip39_seed256_rounds_ct(phrase, passphrase, BIP39_ROUNDS, work, seed_out64);
+}
+
+// Seed-isolated post-quantum derivation (`000011` App. C): derives `32` or `48` B PQ seeds
+// directly from `bip39_seed64` via `HKDF-SHA256` without deriving or touching any BIP-32
+// `"Bitcoin seed"` master `secp256k1` scalar.
+pq_derive_direct_seed_ct :: (bip39_seed64: [] u8, network: int, account: int, branch: int, index: int,
+                             domain_info: string, out_seed: [] u8) -> int #export_c #effects(all) {
+  if network < SW_MAINNET || network > SW_REGTEST { return PQW_BAD_FIELD; }
+  if account < 0 || account >= PQW_BIP32_HARDENED || branch < 0 || branch > 1 || index < 0 || index >= PQW_BIP32_HARDENED {
+    return PQW_BAD_FIELD;
+  }
+  if bip39_seed64.count != 64 { return PQW_CAPACITY; }
+  if out_seed.count != PQW_MLDSA_SEED_LEN && out_seed.count != PQW_SHRINCS_SEED_LEN { return PQW_CAPACITY; }
+  if domain_info.count <= 0 || domain_info.count > 48 { return PQW_BAD_FIELD; }
+
+  coin := ifx network == SW_MAINNET then 0 else 1;
+  prk: [32] u8;
+  salt: [23] u8;
+  info: [65] u8;
+  defer { secure_zero(prk[..]); #assert crypto_zeroed(prk[..]); } // mutant: equivalent (erases dead stack-local HKDF PRK)
+
+  salt_str := "bitcoin.pq.direct.salt1";
+  for i: 0..<23 { salt[i] = salt_str[i]; }
+  for i: 0..<domain_info.count { info[i] = domain_info[i]; }
+  at := domain_info.count;
+  info[at] = 0xff;
+  coords := [4] u32.[cast(u32) coin, cast(u32) account, cast(u32) branch, cast(u32) index];
+  for k: 0..<4 {
+    v := coords[k];
+    base := at + 1 + 4 * k;
+    info[base] = cast,trunc(u8) (v >> 24);
+    info[base + 1] = cast,trunc(u8) (v >> 16);
+    info[base + 2] = cast,trunc(u8) (v >> 8);
+    info[base + 3] = cast,trunc(u8) v;
+  }
+  info_n := at + 17;
+  #assert hkdf_extract_checked(salt[..], bip39_seed64, prk[..], false) == SHA_OK;
+  #assert hkdf_expand_checked(prk[..], info[0..<info_n], out_seed, out_seed.count, false) == SHA_OK;
+  return out_seed.count;
+}
+
+pq_derive_direct_shrincs_seed_ct :: (bip39_seed64: [] u8, network: int, account: int, branch: int, index: int,
+                                     seed48_out: [] u8) -> int #export_c #effects(all) {
+  if seed48_out.count != PQW_SHRINCS_SEED_LEN { return PQW_CAPACITY; }
+  return pq_derive_direct_seed_ct(bip39_seed64, network, account, branch, index, "bitcoin.pq.shrincs.direct.v1", seed48_out);
 }
 
 // Combines BIP-324's 32-byte `ElligatorSwift` ECDH shared secret with a 32-byte `pqc_kem768`
@@ -289,4 +352,98 @@ pq_v2_hybrid_secret :: (ellswift_secret32: [] u8, pqc_kem_secret32: [] u8, magic
   #assert hkdf_extract_checked(v2_salt[..], v2_ikm[..], v2_prk[..], false) == SHA_OK;
   #assert hkdf_expand_checked(v2_prk[..], v2_info[..], hyb_ref[..], 32, false) == SHA_OK;
   #assert cb_ct_equal(hyb_sec[..], hyb_ref[..]) == CB_MAX64;
+}
+
+#test "PQ wallet fast 24-word BIP-39 entropy gate and seed-isolated direct HKDF PQ derivation" #steps 150000000 {
+  work: [BIP39_WORK_BYTES] u8;
+  out64: [64] u8;
+  out65: [65] u8;
+  ref64: [64] u8;
+  for i: 0..<64 { out64[i] = 0x5a; }
+
+  w12 := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+  w15 := "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math exhibit";
+  w18 := "gravity machine north sort system female filter attitude volume fold club stay feature office ecology stable narrow fog";
+  w21 := "good clinic oil speak note cup random punch hunt logic frame tragic elder robot target august kidney swim butter woman zero";
+  w24 := "hamster diagram private dutch cause delay private meat slide toddler razor book happy fancy gospel tennis maple dilemma loan word shrug inflict delay length";
+  w_bad := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon";
+
+  #assert pq_bip39_seed256_rounds_ct(w24, "", 1, work[0..<BIP39_WORK_BYTES - 1], out64[..]) == PQW_CAPACITY;
+  #assert pq_bip39_seed256_rounds_ct(w24, "", 1, work[..], out64[0..<63]) == PQW_CAPACITY;
+  #assert pq_bip39_seed256_rounds_ct(w24, "", 1, work[..], out65[..]) == PQW_CAPACITY;
+  #assert pq_bip39_seed256_rounds_ct(w_bad, "", 1, work[..], out64[..]) == PQW_BAD_WORDS;
+  #assert pq_bip39_seed256_rounds_ct(w12, "", 1, work[..], out64[..]) == PQW_WEAK_ENTROPY;
+  #assert pq_bip39_seed256_rounds_ct(w15, "", 1, work[..], out64[..]) == PQW_WEAK_ENTROPY;
+  #assert pq_bip39_seed256_ct(w18, "", work[..], out64[..]) == PQW_WEAK_ENTROPY;
+  #assert pq_bip39_seed256_ct(w21, "", work[..], out64[..]) == PQW_WEAK_ENTROPY;
+  #assert pq_bip39_seed256_rounds_ct(w24, "café", 1, work[..], out64[..]) == PQW_BAD_WORDS;
+  for i: 0..<64 { #assert out64[i] == 0x5a; }
+
+  #assert pq_bip39_seed256_rounds_ct(w24, "TREZOR", 1, work[..], out64[..]) == 64;
+  #assert crypto_zeroed(work[..]);
+  #assert b39_seed(w24, "TREZOR", 1, work[..], ref64[..]) == 64;
+  #assert cb_ct_equal(out64[..], ref64[..]) == CB_MAX64;
+
+  // Direct seed-isolated HKDF derivation checks (all 4 coordinate bytes distinct, mainnet vs testnet/regtest, and all bounds)
+  ds48: [48] u8; ds32: [32] u8; ds_tn: [32] u8; ds_mn: [48] u8; ds_rt0: [48] u8;
+  d48_str := "012345678901234567890123456789012345678901234567";
+  d49_str := "0123456789012345678901234567890123456789012345678";
+
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET, 0, 0, 0, ds_mn[..]) == 48;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_REGTEST, 0, 0, 0, ds_rt0[..]) == 48;
+  #assert cb_ct_equal(ds_mn[..], ds_rt0[..]) == 0;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_REGTEST, 0x71020304, 1, 0x75060708, ds48[..]) == 48;
+  #assert cb_ct_equal(ds_mn[..], ds48[..]) == 0;
+  #assert pq_derive_direct_seed_ct(out64[..], SW_REGTEST, 0x71020304, 1, 0x75060708, d48_str, ds32[..]) == 32;
+  #assert pq_derive_direct_seed_ct(out64[..], SW_TESTNET, 0x71020304, 1, 0x75060708, d48_str, ds_tn[..]) == 32;
+  #assert cb_ct_equal(ds32[..], ds_tn[..]) == CB_MAX64;
+
+  // Independent manual HKDF-SHA256 verification of ds48 and ds32
+  salt23: [23] u8; prk32: [32] u8; info_buf: [65] u8; exp48: [48] u8; exp32: [32] u8;
+  s_lit := "bitcoin.pq.direct.salt1";
+  i_lit := "bitcoin.pq.shrincs.direct.v1";
+  for i: 0..<23 { salt23[i] = s_lit[i]; }
+  #assert hkdf_extract_checked(salt23[..], out64[..], prk32[..], false) == SHA_OK;
+  for i: 0..<28 { info_buf[i] = i_lit[i]; }
+  info_buf[28] = 0xff;
+  tail16 := [16] u8.[0, 0, 0, 1, 0x71, 0x02, 0x03, 0x04, 0, 0, 0, 1, 0x75, 0x06, 0x07, 0x08];
+  for i: 0..<16 { info_buf[29 + i] = tail16[i]; }
+  #assert hkdf_expand_checked(prk32[..], info_buf[0..<45], exp48[..], 48, false) == SHA_OK;
+  #assert cb_ct_equal(ds48[..], exp48[..]) == CB_MAX64;
+
+  for i: 0..<48 { info_buf[i] = d48_str[i]; }
+  info_buf[48] = 0xff;
+  for i: 0..<16 { info_buf[49 + i] = tail16[i]; }
+  #assert hkdf_expand_checked(prk32[..], info_buf[0..<65], exp32[..], 32, false) == SHA_OK;
+  #assert cb_ct_equal(ds32[..], exp32[..]) == CB_MAX64;
+
+  // Boundary refusals
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET - 1, 0, 0, 0, ds48[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_REGTEST + 1, 0, 0, 0, ds48[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET, -1, 0, 0, ds48[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET, PQW_BIP32_HARDENED, 0, 0, ds48[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET, 0, -1, 0, ds48[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET, 0, 2, 0, ds48[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET, 0, 0, -1, ds48[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET, 0, 0, PQW_BIP32_HARDENED, ds48[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[0..<63], SW_MAINNET, 0, 0, 0, ds48[..]) == PQW_CAPACITY;
+  #assert pq_derive_direct_shrincs_seed_ct(out65[..], SW_MAINNET, 0, 0, 0, ds48[..]) == PQW_CAPACITY;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET, 0, 0, 0, ds32[..]) == PQW_CAPACITY;
+  #assert pq_derive_direct_shrincs_seed_ct(out64[..], SW_MAINNET, 0, 0, 0, ds48[0..<47]) == PQW_CAPACITY;
+  #assert pq_derive_direct_seed_ct(out64[..], SW_MAINNET, 0, 0, 0, "", ds32[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_seed_ct(out64[..], SW_MAINNET, 0, 0, 0, "x", ds32[..]) == 32;
+  #assert pq_derive_direct_seed_ct(out64[..], SW_MAINNET, 0, 0, 0, d49_str, ds32[..]) == PQW_BAD_FIELD;
+  #assert pq_derive_direct_seed_ct(out64[..], SW_MAINNET, 0, 0, 0, "ok", ds48[0..<40]) == PQW_CAPACITY;
+  #assert pq_derive_direct_seed_ct(out64[..], SW_MAINNET, PQW_BIP32_HARDENED - 1, 1, PQW_BIP32_HARDENED - 1, "ok", ds32[..]) == 32;
+}
+
+#test "PQ wallet full 2048-round BIP-39 24-word reference seed vector" #steps 800000000 {
+  // BIP-39 official 24-word vector ("abandon" x 23 + "art", passphrase "TREZOR"):
+  // bda85446c68413707090a52022edd26a1c9462295029f2e60cd7c4f2bbd3097170af7a4d73245cafa9c3cca8d561a7c3de6f5d4a10be8ed2a5e608d68f92fcc8
+  work: [BIP39_WORK_BYTES] u8;
+  out64: [64] u8;
+  w24_vec := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+  #assert pq_bip39_seed256_ct(w24_vec, "TREZOR", work[..], out64[..]) == 64;
+  #assert sha512_hexeq(out64[0..<32], "bda85446c68413707090a52022edd26a1c9462295029f2e60cd7c4f2bbd30971");
+  #assert sha512_hexeq(out64[32..<64], "70af7a4d73245cafa9c3cca8d561a7c3de6f5d4a10be8ed2a5e608d68f92fcc8");
 }
