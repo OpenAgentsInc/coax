@@ -32,6 +32,7 @@ PQ_SHRINCS_SL_SIG_RAW :: 4321;
 PQ_SLH128S_SIG_RAW :: 7856;
 PQ_MLDSA44_SIG_RAW :: 2420;
 
+PQ_MAX_STANDARD_STACK_ITEM :: 520; // >520 B items restricted to push, OP_DROP, OP_SIZE, skipped branches, and OP_CHECKSIGPQ*
 PQ_MAX_SCRIPT_ELEMENT :: 1313;    // fits ML-DSA-44 tagged public key push in leaf scripts
 PQ_MAX_WITNESS_ELEMENT :: 17089;  // fits SHRINCS (660/4322 B), ML-DSA-44 (2421 B), SLH-128s (7857 B), SLH-128f (17089 B)
 PQ_WEIGHT_PER_SIGOP :: 300;       // validation weight deducted per non-empty PQ signature check

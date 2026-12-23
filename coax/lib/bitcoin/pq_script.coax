@@ -127,14 +127,14 @@ pqs_checksig_op :: (ps_slh: SlhParams, sc: PqSpendCtx, script: [] u8, annex: [] 
 
   w[0].depth -= args;
   if op == OP_CHECKSIGPQADD {
-    w[0].stack[w[0].depth] = pqs_push_int(w, count + (ifx success then 1 else 0));
+    w[0].stack[w[0].depth] = pqs_push_int(w, w[0].depth, count + (ifx success then 1 else 0));
     w[0].depth += 1;
     return PQS_ERR_OK;
   }
   if op == OP_CHECKSIGPQVERIFY {
     return ifx success then PQS_ERR_OK else PQS_ERR_CHECKSIGVERIFY;
   }
-  w[0].stack[w[0].depth] = pqs_push_int(w, ifx success then 1 else 0);
+  w[0].stack[w[0].depth] = pqs_push_int(w, w[0].depth, ifx success then 1 else 0);
   w[0].depth += 1;
   return PQS_ERR_OK;
 }
@@ -320,9 +320,9 @@ pq_verify_p2mr_spend_vartime :: (sc: PqSpendCtx, flags: int, w: [] PqScriptWork,
 
   // Non-minimal `count` in `OP_CHECKSIGPQADD`: `[0x00]` fails with MINIMALDATA ON, passes with MINIMALDATA OFF!
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
-  pw[0].stack[1] = pqs_push_arena(pw[..], h33[0..<1]); // [0x00] non-minimal 0
-  pw[0].stack[2] = pqs_push_arena(pw[..], k_sh[0..<33]);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, h33[0..<1]); // [0x00] non-minimal 0
+  pw[0].stack[2] = pqs_push_arena(pw[..], 2, k_sh[0..<33]);
   pw[0].depth = 3;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQADD, flags, ws[..], mws[..]) == PQS_ERR_SCRIPTNUM;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQADD, flags ^ PQS_VERIFY_MINIMALDATA, ws[..], mws[..]) == PQS_ERR_OK;
@@ -331,50 +331,50 @@ pq_verify_p2mr_spend_vartime :: (sc: PqSpendCtx, flags: int, w: [] PqScriptWork,
   // 5-byte `count` in `OP_CHECKSIGPQADD` fails `max_len == 4`!
   b5 := [5] u8.[1, 0, 0, 0, 1];
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
-  pw[0].stack[1] = pqs_push_arena(pw[..], b5[..]);
-  pw[0].stack[2] = pqs_push_arena(pw[..], k_sh[0..<33]);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, b5[..]);
+  pw[0].stack[2] = pqs_push_arena(pw[..], 2, k_sh[0..<33]);
   pw[0].depth = 3;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQADD, flags, ws[..], mws[..]) == PQS_ERR_SCRIPTNUM;
 
   // Empty pubkey -> `PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY`
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
-  pw[0].stack[1] = pqs_push_arena(pw[..], empty);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, empty);
   pw[0].depth = 2;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY;
 
   // Empty sig + invalid pubkey len -> `SCRIPT_ERR_PQ_PUBKEY`
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
-  pw[0].stack[1] = pqs_push_arena(pw[..], k_sh[0..<32]);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_sh[0..<32]);
   pw[0].depth = 2;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == SCRIPT_ERR_PQ_PUBKEY;
 
   // Empty sig + valid pubkey in `OP_CHECKSIGPQ` -> pushes `0` (`depth == 1`, `n == 0`), and `OP_CHECKSIGPQVERIFY` -> `PQS_ERR_CHECKSIGVERIFY`!
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
-  pw[0].stack[1] = pqs_push_arena(pw[..], k_sh[0..<33]);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_sh[0..<33]);
   pw[0].depth = 2;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_OK;
   #assert pw[0].depth == 1 && pw[0].stack[0].n == 0;
 
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], empty);
-  pw[0].stack[1] = pqs_push_arena(pw[..], k_sh[0..<33]);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_sh[0..<33]);
   pw[0].depth = 2;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQVERIFY, flags, ws[..], mws[..]) == PQS_ERR_CHECKSIGVERIFY;
 
   // Exact validation weight boundary: `weight = 299` -> `TAPSCRIPT_VALIDATION_WEIGHT`, `weight = 300` -> `PQS_ERR_OK` (pushes `1`)!
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], bad_sig1[..]);
-  pw[0].stack[1] = pqs_push_arena(pw[..], k_up[..]);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_up[..]);
   pw[0].depth = 2; pw[0].weight = 299;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_TAPSCRIPT_VALIDATION_WEIGHT;
 
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], bad_sig1[..]);
-  pw[0].stack[1] = pqs_push_arena(pw[..], k_up[..]);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_up[..]);
   pw[0].depth = 2; pw[0].weight = 300;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_OK;
   #assert pw[0].depth == 1 && pw[0].weight == 0 && pqs_num(pqs_item_bytes(sc0, leaf_true[..], pw[..], pw[0].stack[0]), true, 4).value == 1;
@@ -382,13 +382,13 @@ pq_verify_p2mr_spend_vartime :: (sc: PqSpendCtx, flags: int, w: [] PqScriptWork,
   // 1-byte upgradeable key (`key.count == 1`, tag `0x04`) must succeed (not EMPTY_PUBKEY)!
   k_up1 := [1] u8.[0x04];
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], bad_sig1[..]);
-  pw[0].stack[1] = pqs_push_arena(pw[..], k_up1[..]);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_up1[..]);
   pw[0].depth = 2; pw[0].weight = 300;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_OK;
   pw[0] = PqScriptWork.{};
-  pw[0].stack[0] = pqs_push_arena(pw[..], bad_sig1[..]);
-  pw[0].stack[1] = pqs_push_arena(pw[..], k_up[..]);
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_up[..]);
   pw[0].depth = 2; pw[0].weight = 300;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQVERIFY, flags, ws[..], mws[..]) == PQS_ERR_OK;
   #assert pw[0].depth == 0;
