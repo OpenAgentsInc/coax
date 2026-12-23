@@ -183,14 +183,16 @@ pqs_check_empty_sig_key :: (key: [] u8, flags: int) -> int #effects(all) {
   if alg == PQ_KEY_MLDSA_44 {
     return ifx key.count == PQ_MLDSA44_PK_LEN then PQS_ERR_OK else SCRIPT_ERR_PQ_PUBKEY;
   }
+  if !pq_upgradable_pubkey_ok(key) { return SCRIPT_ERR_PQ_PUBKEY; }
   if (flags & PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) != 0 {
     return PQS_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
   }
   return PQS_ERR_OK;
 }
 
-// Pre-scans `script` for malformed ops / `OP_SUCCESSx`, checks stack/element limits, and loads witness items.
-// Returns `1` when an `OP_SUCCESSx` makes the script immediately valid, `0` to proceed to execution, or `< 0` (`-err`) on error.
+// Pre-scans `script` for malformed ops / `OP_SUCCESSx` (valid strictly at `pc == 0` in `0xc2`),
+// checks stack/element limits, and loads witness items.
+// Returns `1` when an `OP_SUCCESSx` at `pc == 0` makes the script immediately valid, `0` to proceed to execution, or `< 0` (`-err`) on error.
 pqs_init_tapscript :: (sc: PqSpendCtx, wit_count: int, script: [] u8, flags: int, w: [] PqScriptWork) -> int #effects(all) {
   if w.count != 1 { return -PQS_ERR_INVALID_STACK_OPERATION; }
   pc := 0;
@@ -198,6 +200,7 @@ pqs_init_tapscript :: (sc: PqSpendCtx, wit_count: int, script: [] u8, flags: int
     o := pqs_op_read(script, pc);
     if !o.ok { return -PQS_ERR_BAD_OPCODE; }
     if pqs_op_success_vartime(o.op) {
+      if pc != 0 { return -PQS_ERR_BAD_OPCODE; }
       return ifx (flags & PQS_VERIFY_DISCOURAGE_OP_SUCCESS) != 0 then -PQS_ERR_DISCOURAGE_OP_SUCCESS else 1;
     }
     pc = o.next;
@@ -466,8 +469,11 @@ pqs_parse_p2mr_spend :: (sc: PqSpendCtx, flags: int) -> PqP2mrParsed #effects(al
   #assert pqs_check_empty_sig_key(k_mldsa[..], 0) == PQS_ERR_OK;
   #assert pqs_check_empty_sig_key(k_mldsa[0..<1312], 0) == SCRIPT_ERR_PQ_PUBKEY;
   k_mldsa[0] = 0x04;
-  #assert pqs_check_empty_sig_key(k_mldsa[0..<2], 1) == PQS_ERR_OK;
-  #assert pqs_check_empty_sig_key(k_mldsa[0..<2], PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) == PQS_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<65], PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) == SCRIPT_ERR_PQ_PUBKEY;
+  k_mldsa[0] = PQ_KEY_SHRINCS_PLUS;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<32], 1) == SCRIPT_ERR_PQ_PUBKEY;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<33], 1) == PQS_ERR_OK;
+  #assert pqs_check_empty_sig_key(k_mldsa[0..<33], PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) == PQS_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
 
   // 3. P2MR parse & tapscript execution helper
   leaf_true := [1] u8.[0x51];
@@ -560,6 +566,11 @@ pqs_parse_p2mr_spend :: (sc: PqSpendCtx, flags: int) -> PqP2mrParsed #effects(al
   op_succ := [1] u8.[0xbe];
   #assert pqs_init_tapscript(sc0, 0, op_succ[..], flags, pw[..]) == 1;
   #assert pqs_init_tapscript(sc0, 0, op_succ[..], flags | PQS_VERIFY_DISCOURAGE_OP_SUCCESS, pw[..]) == -PQS_ERR_DISCOURAGE_OP_SUCCESS;
+  // OP_SUCCESSx after pc == 0 MUST fail with -PQS_ERR_BAD_OPCODE even inside unexecuted IF branches!
+  op_succ_pc1 := [2] u8.[0x51, 0xbe];
+  op_succ_if := [5] u8.[0x00, 0x63, 0xbe, 0x68, 0x51];
+  #assert pqs_init_tapscript(sc0, 0, op_succ_pc1[..], flags, pw[..]) == -PQS_ERR_BAD_OPCODE;
+  #assert pqs_init_tapscript(sc0, 0, op_succ_if[..], flags, pw[..]) == -PQS_ERR_BAD_OPCODE;
 
   // Exact witness weight, state reset (`codesep`, `cond_size`), `wit_count == 1000`, and multi-input `first_wit > 0`!
   pw[0].codesep = 9; pw[0].cond_size = 5;

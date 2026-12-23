@@ -22,6 +22,9 @@ OP_CHECKSIGPQADD :: 0xbd;
 PQ_KEY_SHRINCS :: cast(u8) 0x01;
 PQ_KEY_SLH_128S :: cast(u8) 0x02;
 PQ_KEY_MLDSA_44 :: cast(u8) 0x03;
+PQ_KEY_SHRINCS_PLUS :: cast(u8) 0xf0;
+PQ_KEY_UPGRADE_MIN :: cast(u8) 0xf0;
+PQ_KEY_UPGRADE_MAX :: cast(u8) 0xfe;
 
 PQ_SHRINCS_PK_LEN :: 33;          // 0x01 || pk32
 PQ_SLH128S_PK_LEN :: 33;          // 0x02 || pk32
@@ -94,6 +97,16 @@ pq_split_shrincs_sig :: (sig: [] u8) -> PqSigSplit #effects(all) {
 
 pq_valid_hashtype :: (hashtype: int) -> bool #effects(all) {
   return (hashtype >= 0 && hashtype <= 3) || (hashtype >= 0x81 && hashtype <= 0x83);
+}
+
+// `000011` Ch. 7 §5 bare-key footgun guard: in `0xc2` consensus, unknown pubkeys are
+// upgrade-valid ONLY when explicitly prefixed with a reserved upgrade tag `0xf0..0xfe`
+// (`>= 33` B) and never matching bare classical/upstream key lengths (`32, 34, 48, 64, 65, 66, 1312`).
+pq_upgradable_pubkey_ok :: (key: [] u8) -> bool #export_c #effects(all) {
+  n := key.count;
+  if n < 33 || n == 34 || n == 48 || n == 64 || n == 65 || n == 66 || n == 1312 { return false; }
+  tag := key[0];
+  return tag >= PQ_KEY_UPGRADE_MIN && tag <= PQ_KEY_UPGRADE_MAX;
 }
 
 // Encodes a positive minimal CScriptNum `1..65535` push at `out[at]` (for BIP-68 CSV delays).
@@ -291,6 +304,21 @@ pq_block_mtps_vartime :: (tx_weight: int) -> int #export_c #effects(all) {
 
   #assert !pq_valid_hashtype(-1) && pq_valid_hashtype(0) && pq_valid_hashtype(3) && !pq_valid_hashtype(4);
   #assert !pq_valid_hashtype(0x80) && pq_valid_hashtype(0x81) && pq_valid_hashtype(0x83) && !pq_valid_hashtype(0x84);
+
+  // Reserved upgrade pubkey gate (`0xf0..0xfe`, `>= 33` B, excluding bare classical/upstream sizes)
+  upk: [1314] u8;
+  upk[0] = PQ_KEY_SHRINCS_PLUS;
+  #assert !pq_upgradable_pubkey_ok(upk[0..<0]) && !pq_upgradable_pubkey_ok(upk[0..<32]);
+  #assert pq_upgradable_pubkey_ok(upk[0..<33]) && !pq_upgradable_pubkey_ok(upk[0..<34]) && pq_upgradable_pubkey_ok(upk[0..<35]);
+  #assert pq_upgradable_pubkey_ok(upk[0..<47]) && !pq_upgradable_pubkey_ok(upk[0..<48]) && pq_upgradable_pubkey_ok(upk[0..<49]);
+  #assert pq_upgradable_pubkey_ok(upk[0..<63]) && !pq_upgradable_pubkey_ok(upk[0..<64]);
+  #assert !pq_upgradable_pubkey_ok(upk[0..<65]) && !pq_upgradable_pubkey_ok(upk[0..<66]) && pq_upgradable_pubkey_ok(upk[0..<67]);
+  #assert pq_upgradable_pubkey_ok(upk[0..<1311]) && !pq_upgradable_pubkey_ok(upk[0..<1312]) && pq_upgradable_pubkey_ok(upk[0..<1313]);
+  upk[0] = 0x00; #assert !pq_upgradable_pubkey_ok(upk[0..<33]);
+  upk[0] = 0x04; #assert !pq_upgradable_pubkey_ok(upk[0..<33]) && !pq_upgradable_pubkey_ok(upk[0..<65]);
+  upk[0] = 0xef; #assert !pq_upgradable_pubkey_ok(upk[0..<33]);
+  upk[0] = PQ_KEY_UPGRADE_MAX; #assert pq_upgradable_pubkey_ok(upk[0..<33]);
+  upk[0] = 0xff; #assert !pq_upgradable_pubkey_ok(upk[0..<33]);
 
   // 2. Delay push encodings across all 4 CScriptNum width boundaries (1..16, 17..127, 128..32767, 32768..65535)
   dbuf: [8] u8;
