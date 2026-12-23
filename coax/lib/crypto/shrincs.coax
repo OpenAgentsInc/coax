@@ -31,11 +31,15 @@ SHRINCS_STATEFUL_SIG_BYTES :: 659;
 SHRINCS_SLH_CORE_BYTES :: 4288;
 // Stateless fallback signature: mode(1) || root_xmss(16) || root_slh(16) || slh_core(4288) = 4321 B.
 SHRINCS_STATELESS_SIG_BYTES :: 4321;
+// Per-key stateless fallback ceiling (`h = 18, k = 16, a = 8`): at `q_s <= 256` (`mu = 2^-10`),
+// FORS multi-hit occupancy preserves `>= 127` classical bits (`000011` Ch. 11 / Finding P1-A).
+SHRINCS_MAX_STATELESS_SIGS :: 256;
 
 ShrincsState :: struct {
   initialized: bool;
   tainted: bool;
   next_leaf: u32;
+  stateless_used: u32;
 }
 
 shrincs_stateless_params :: () -> SlhParams #effects(all) {
@@ -58,7 +62,7 @@ shrincs_xmss_params :: () -> SlhParams #effects(all) {
 
 shrincs_state_init_fresh :: (st: [] ShrincsState) -> bool #export_c #effects(all) {
   if st.count != 1 { return false; }
-  st[0] = ShrincsState.{ initialized = true, tainted = false, next_leaf = 0 };
+  st[0] = ShrincsState.{ initialized = true, tainted = false, next_leaf = 0, stateless_used = 0 };
   return true;
 }
 
@@ -66,7 +70,7 @@ shrincs_state_init_fresh :: (st: [] ShrincsState) -> bool #export_c #effects(all
 // so one-time WOTS+ leaves can never be reused across devices or backups.
 shrincs_state_mark_restored :: (st: [] ShrincsState) -> bool #export_c #effects(all) {
   if st.count != 1 { return false; }
-  st[0] = ShrincsState.{ initialized = true, tainted = true, next_leaf = SHRINCS_XMSS_LEAVES };
+  st[0] = ShrincsState.{ initialized = true, tainted = true, next_leaf = SHRINCS_XMSS_LEAVES, stateless_used = 0 };
   return true;
 }
 
@@ -232,25 +236,41 @@ shrincs_sign_stateless_p :: (ps: SlhParams, ws: [] SlhDsaWork, sk80: [] u8, msg:
   return true;
 }
 
-// Signs `msg` via the 4,321-byte stateless SLH-DSA fallback path (safe without state).
+// Low-level stateless SLH-DSA fallback signer (`4,321 B`). Callers without `ShrincsState`
+// MUST enforce `<= SHRINCS_MAX_STATELESS_SIGS` (`256`) stateless signatures per key;
+// stateful/wallet callers should prefer `shrincs_sign_stateless_bounded` or `shrincs_sign_auto`.
 shrincs_sign_stateless :: (ws: [] SlhDsaWork, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> bool #export_c #effects(all) {
   return shrincs_sign_stateless_p(shrincs_stateless_params(), ws, sk80, msg, ctx, sig_out);
 }
 
+// `#authority`-bounded stateless fallback signer: requires an initialized `ShrincsState`
+// and monotonically enforces `stateless_used < SHRINCS_MAX_STATELESS_SIGS` (`256`).
+shrincs_sign_stateless_bounded_p :: (ps: SlhParams, ws: [] SlhDsaWork, st: [] ShrincsState, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> bool #effects(all) {
+  if st.count != 1 || !st[0].initialized || st[0].stateless_used >= SHRINCS_MAX_STATELESS_SIGS {
+    return false;
+  }
+  st[0].stateless_used += 1;
+  return shrincs_sign_stateless_p(ps, ws, sk80, msg, ctx, sig_out);
+}
+
+shrincs_sign_stateless_bounded :: (ws: [] SlhDsaWork, st: [] ShrincsState, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> bool #export_c #effects(all) {
+  return shrincs_sign_stateless_bounded_p(shrincs_stateless_params(), ws, st, sk80, msg, ctx, sig_out);
+}
+
 shrincs_sign_auto_p :: (ps: SlhParams, ws: [] SlhDsaWork, st: [] ShrincsState, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> int #effects(all) {
-  if st.count != 1 { return 0; }
-  if st[0].initialized && !st[0].tainted && st[0].next_leaf < SHRINCS_XMSS_LEAVES {
+  if st.count != 1 || !st[0].initialized { return 0; } // mutant: equivalent (shrincs_sign_stateful and shrincs_sign_stateless_bounded_p also enforce st.count == 1 && st[0].initialized)
+  if !st[0].tainted && st[0].next_leaf < SHRINCS_XMSS_LEAVES {
     if sig_out.count < SHRINCS_STATEFUL_SIG_BYTES { return 0; }
     return ifx shrincs_sign_stateful(ws, st, sk80, msg, ctx, sig_out[0..<SHRINCS_STATEFUL_SIG_BYTES]) then SHRINCS_STATEFUL_SIG_BYTES else 0;
   }
   need := 33 + ps.sig_bytes;
   if sig_out.count < need { return 0; }
-  return ifx shrincs_sign_stateless_p(ps, ws, sk80, msg, ctx, sig_out[0..<need]) then need else 0;
+  return ifx shrincs_sign_stateless_bounded_p(ps, ws, st, sk80, msg, ctx, sig_out[0..<need]) then need else 0;
 }
 
-// Automatic SHRINCS wallet dispatcher: uses compact 659 B stateful signing when `st` is
-// untainted and has leaves remaining, otherwise falls back to 4,321 B stateless SLH-DSA.
-// Returns bytes written (`659` or `4321`), or `0` on refusal.
+// Automatic SHRINCS wallet dispatcher: requires `st[0].initialized`, uses compact 659 B stateful
+// signing when `st` is untainted and has leaves remaining, otherwise falls back to bounded 4,321 B
+// stateless SLH-DSA up to `SHRINCS_MAX_STATELESS_SIGS` (`256`). Returns `659`, `4321`, or `0`.
 shrincs_sign_auto :: (ws: [] SlhDsaWork, st: [] ShrincsState, sk80: [] u8, msg: [] u8, ctx: [] u8, sig_out: [] u8) -> int #export_c #effects(all) {
   return shrincs_sign_auto_p(shrincs_stateless_params(), ws, st, sk80, msg, ctx, sig_out);
 }
@@ -318,8 +338,10 @@ shrincs_verify :: (ws: [] SlhDsaWork, pk32: [] u8, msg: [] u8, ctx: [] u8, sig: 
 
   #assert !shrincs_state_init_fresh(st[0..<0]) && !shrincs_state_init_fresh(two_st[..]);
   #assert !shrincs_state_mark_restored(st[0..<0]) && !shrincs_state_mark_restored(two_st[..]);
-  #assert shrincs_state_init_fresh(st[..]) && st[0].initialized && !st[0].tainted && st[0].next_leaf == 0;
-  #assert shrincs_state_mark_restored(st[..]) && st[0].initialized && st[0].tainted && st[0].next_leaf == SHRINCS_XMSS_LEAVES;
+  st[0].stateless_used = 99;
+  #assert shrincs_state_init_fresh(st[..]) && st[0].initialized && !st[0].tainted && st[0].next_leaf == 0 && st[0].stateless_used == 0;
+  st[0].stateless_used = 77;
+  #assert shrincs_state_mark_restored(st[..]) && st[0].initialized && st[0].tainted && st[0].next_leaf == SHRINCS_XMSS_LEAVES && st[0].stateless_used == 0;
 
   // Dual root & stateful_msg16 sensitivity to first/last bytes, ADRS, domain tag, and prefix
   pks: [16] u8; rx: [16] u8; rs: [16] u8; d1: [16] u8; d2: [16] u8;
@@ -367,6 +389,18 @@ shrincs_verify :: (ws: [] SlhDsaWork, pk32: [] u8, msg: [] u8, ctx: [] u8, sig: 
 
   st[0] = ShrincsState.{};
   #assert !shrincs_sign_stateful(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sf[..]);
+  #assert !shrincs_sign_stateless_bounded(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sl[..]);
+  #assert !shrincs_sign_stateless_bounded(ws[..], st[0..<0], sk80[..], pks[..], rs[..], sig_sl[..]);
+  #assert !shrincs_sign_stateless_bounded(ws[..], two_st[..], sk80[..], pks[..], rs[..], sig_sl[..]);
+  #assert shrincs_sign_auto(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sl[..]) == 0;
+  st[0] = ShrincsState.{ initialized = false, tainted = true, next_leaf = SHRINCS_XMSS_LEAVES };
+  #assert shrincs_sign_auto(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sl[..]) == 0;
+  #assert shrincs_state_init_fresh(st[..]);
+  #assert !shrincs_sign_stateless_bounded(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sl[0..<4320]);
+  #assert st[0].stateless_used == 1;
+  st[0].stateless_used = SHRINCS_MAX_STATELESS_SIGS;
+  #assert !shrincs_sign_stateless_bounded(ws[..], st[..], sk80[..], pks[..], rs[..], sig_sl[..]);
+  #assert st[0].stateless_used == SHRINCS_MAX_STATELESS_SIGS;
   #assert shrincs_state_init_fresh(st[..]);
   #assert !shrincs_sign_stateful(empty_ws, st[..], sk80[..], pks[..], rs[..], sig_sf[..]);
   #assert !shrincs_sign_stateful(ws[..], two_st[..], sk80[..], pks[..], rs[..], sig_sf[..]);
@@ -532,9 +566,19 @@ shrincs_verify :: (ws: [] SlhDsaWork, pk32: [] u8, msg: [] u8, ctx: [] u8, sig: 
   sig_sl: [1297] u8;
 
   // Exhausted untainted state (`tainted == false, next_leaf == 16`) ALSO dispatches to stateless SLH-DSA!
-  st[0] = ShrincsState.{ initialized = true, tainted = false, next_leaf = SHRINCS_XMSS_LEAVES };
+  st[0] = ShrincsState.{ initialized = true, tainted = false, next_leaf = SHRINCS_XMSS_LEAVES, stateless_used = 0 };
   #assert shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], big_ctx[..], sig_sl[..]) == 0;
+  #assert st[0].stateless_used == 1;
   #assert shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sl[..]) == 1297;
+  #assert st[0].stateless_used == 2;
+
+  // Exact SHRINCS_MAX_STATELESS_SIGS (256) boundary: 255 -> 256 succeeds; 256 -> refused!
+  st[0].stateless_used = SHRINCS_MAX_STATELESS_SIGS - 1;
+  #assert shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sl[..]) == 1297;
+  #assert st[0].stateless_used == SHRINCS_MAX_STATELESS_SIGS;
+  #assert shrincs_sign_auto_p(ps_mini, ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sl[..]) == 0;
+  #assert !shrincs_sign_stateless_bounded_p(ps_mini, ws[..], st[..], sk80[..], msg[..], ctx[..], sig_sl[..]);
+  #assert st[0].stateless_used == SHRINCS_MAX_STATELESS_SIGS;
 
   // Mark wallet restored -> tainted! Auto dispatcher falls back to stateless SLH-DSA!
   #assert shrincs_state_mark_restored(st[..]);
