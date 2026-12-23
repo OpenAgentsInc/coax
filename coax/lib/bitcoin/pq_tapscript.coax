@@ -36,6 +36,7 @@ PQS_ERR_TAPSCRIPT_VALIDATION_WEIGHT :: 49;
 PQS_ERR_TAPSCRIPT_CHECKMULTISIG :: 50;
 PQS_ERR_TAPSCRIPT_MINIMALIF :: 51;
 PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY :: 52;
+PQS_ERR_TAPSCRIPT_SIGOPS :: SCRIPT_ERR_PQ_SIGOPS;
 
 PQS_VERIFY_MINIMALDATA :: 1 << 6;
 PQS_VERIFY_DISCOURAGE_UPGRADABLE_NOPS :: 1 << 7;
@@ -46,6 +47,7 @@ PQS_VERIFY_DISCOURAGE_OP_SUCCESS :: 1 << 19;
 PQS_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE :: 1 << 20;
 
 PQS_MAX_STACK :: 1000;
+PQS_MAX_SIGOPS_PER_INPUT :: 1000;
 PQS_WEIGHT_OFFSET :: 50;
 PQS_LOCKTIME_THRESHOLD :: 500000000;
 PQS_SEQ_FINAL :: 0xffffffff;
@@ -66,6 +68,7 @@ PqScriptWork :: struct {
   slots: [1004][PQS_SLOT_CAP] u8;
   codesep: int;
   weight: int;
+  sigops: int;
   cond_size: int;
   first_false: int;
 }
@@ -213,6 +216,7 @@ pqs_init_tapscript :: (sc: PqSpendCtx, wit_count: int, script: [] u8, flags: int
   w[0].depth = wit_count;
   w[0].codesep = PQS_NO_CODESEP;
   w[0].weight = pqs_witness_total_size(sc) + PQS_WEIGHT_OFFSET;
+  w[0].sigops = 0;
   w[0].cond_size = 0;
   w[0].first_false = -1;
   for k: 0..<wit_count {
@@ -278,6 +282,11 @@ pqs_step_op :: (sc: PqSpendCtx, script: [] u8, o: PqOp, position: int, flags: in
       top_d := w[0].stack[w[0].depth - 1];
       if top_d.n > PQ_MAX_STANDARD_STACK_ITEM { return PQS_ERR_PUSH_SIZE; }
       w[0].stack[w[0].depth] = top_d;
+      w[0].depth += 1;
+    } else if op == PQS_OP_SIZE {
+      if w[0].depth < 1 { return PQS_ERR_INVALID_STACK_OPERATION; }
+      top_sz := w[0].stack[w[0].depth - 1].n;
+      w[0].stack[w[0].depth] = pqs_push_int(w, w[0].depth, top_sz);
       w[0].depth += 1;
     } else if op == 0x87 || op == 0x88 {
       if w[0].depth < 2 { return PQS_ERR_INVALID_STACK_OPERATION; }
@@ -572,10 +581,10 @@ pqs_parse_p2mr_spend :: (sc: PqSpendCtx, flags: int) -> PqP2mrParsed #effects(al
   #assert pqs_init_tapscript(sc0, 0, op_succ_pc1[..], flags, pw[..]) == -PQS_ERR_BAD_OPCODE;
   #assert pqs_init_tapscript(sc0, 0, op_succ_if[..], flags, pw[..]) == -PQS_ERR_BAD_OPCODE;
 
-  // Exact witness weight, state reset (`codesep`, `cond_size`), `wit_count == 1000`, and multi-input `first_wit > 0`!
-  pw[0].codesep = 9; pw[0].cond_size = 5;
+  // Exact witness weight, state reset (`codesep`, `sigops`, `cond_size`), `wit_count == 1000`, and multi-input `first_wit > 0`!
+  pw[0].codesep = 9; pw[0].sigops = 42; pw[0].cond_size = 5;
   #assert pqs_init_tapscript(sc0, 0, leaf_true[..], flags, pw[..]) == 0;
-  #assert pw[0].codesep == PQS_NO_CODESEP && pw[0].cond_size == 0 && pw[0].weight == wn0 + PQS_WEIGHT_OFFSET;
+  #assert pw[0].codesep == PQS_NO_CODESEP && pw[0].sigops == 0 && pw[0].cond_size == 0 && pw[0].weight == wn0 + PQS_WEIGHT_OFFSET;
   sc_1000 := sc0; sc_1000.items = items[..];
   for k: 0..<1000 { items[k] = TxItem.{ at = 0, n = 0 }; }
   #assert pqs_init_tapscript(sc_1000, 1000, leaf_true[..], flags, pw[..]) == 0;
@@ -846,4 +855,16 @@ pqs_parse_p2mr_spend :: (sc: PqSpendCtx, flags: int) -> PqP2mrParsed #effects(al
   #assert pqs_step_op(sc0, empty, op_1, 0, flags, pw[..]) == PQS_ERR_OK;
   #assert cb_ct_equal(pqs_item_bytes(sc0, empty, pw[..], pw[0].stack[1]), ref_chain[..]) == CB_MAX64;
   #assert pqs_num(pqs_item_bytes(sc0, empty, pw[..], pw[0].stack[0]), true, 4).value == 77;
+
+  // OP_SIZE (0x82): empty stack fails; permits >520 B items up to 17,089 B without copying; enforces PQS_MAX_STACK
+  op_sz := PqOp.{ ok = true, op = PQS_OP_SIZE };
+  pw[0] = PqScriptWork.{ first_false = -1 };
+  #assert pqs_step_op(sc0, empty, op_sz, 0, flags, pw[..]) == PQS_ERR_INVALID_STACK_OPERATION;
+  pw[0].stack[0] = PqStackItem.{ src = PQS_SRC_TX, at = 0, n = PQ_MAX_WITNESS_ELEMENT };
+  pw[0].depth = 1;
+  #assert pqs_step_op(sc_wex, empty, op_sz, 0, flags, pw[..]) == PQS_ERR_OK;
+  #assert pw[0].depth == 2 && pw[0].stack[0].n == PQ_MAX_WITNESS_ELEMENT && pw[0].stack[1].at == 1;
+  #assert pqs_num(pqs_item_bytes(sc_wex, empty, pw[..], pw[0].stack[1]), true, 4).value == PQ_MAX_WITNESS_ELEMENT;
+  pw[0].depth = PQS_MAX_STACK;
+  #assert pqs_step_op(sc_wex, empty, op_sz, 0, flags, pw[..]) == PQS_ERR_STACK_SIZE;
 }

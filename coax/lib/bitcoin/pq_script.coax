@@ -117,6 +117,8 @@ pqs_checksig_op :: (ps_slh: SlhParams, sc: PqSpendCtx, script: [] u8, annex: [] 
   if key.count == 0 { return PQS_ERR_TAPSCRIPT_EMPTY_PUBKEY; }
   success := sig.count > 0;
   if success {
+    w[0].sigops += 1;
+    if w[0].sigops > PQS_MAX_SIGOPS_PER_INPUT { return PQS_ERR_TAPSCRIPT_SIGOPS; }
     w[0].weight -= PQ_WEIGHT_PER_SIGOP;
     if w[0].weight < 0 { return PQS_ERR_TAPSCRIPT_VALIDATION_WEIGHT; }
     err := pqs_verify_one_sig_p(ps_slh, sc, script, annex, w[0].codesep, sig, key, flags, slh_ws, mldsa_ws);
@@ -399,7 +401,30 @@ pq_verify_p2mr_spend_vartime :: (sc: PqSpendCtx, flags: int, w: [] PqScriptWork,
   pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_up[..]);
   pw[0].depth = 2; pw[0].weight = 300;
   #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQVERIFY, flags, ws[..], mws[..]) == PQS_ERR_OK;
-  #assert pw[0].depth == 0;
+  #assert pw[0].depth == 0 && pw[0].sigops == 1;
+
+  // Per-input sigop cap (`PQS_MAX_SIGOPS_PER_INPUT == 1000`): empty sig does not count; 999 -> 1000 OK; 1000 -> 1001 fails!
+  pw[0] = PqScriptWork.{};
+  pw[0].sigops = PQS_MAX_SIGOPS_PER_INPUT;
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, empty);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_sh[0..<33]);
+  pw[0].depth = 2;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQ, flags, ws[..], mws[..]) == PQS_ERR_OK;
+  #assert pw[0].sigops == PQS_MAX_SIGOPS_PER_INPUT;
+
+  pw[0] = PqScriptWork.{};
+  pw[0].sigops = PQS_MAX_SIGOPS_PER_INPUT - 1;
+  pw[0].weight = 600;
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_up[..]);
+  pw[0].depth = 2;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQVERIFY, flags, ws[..], mws[..]) == PQS_ERR_OK;
+  #assert pw[0].sigops == PQS_MAX_SIGOPS_PER_INPUT;
+
+  pw[0].stack[0] = pqs_push_arena(pw[..], 0, bad_sig1[..]);
+  pw[0].stack[1] = pqs_push_arena(pw[..], 1, k_up[..]);
+  pw[0].depth = 2;
+  #assert pqs_checksig_op(ps_mini, sc0, leaf_true[..], empty, pw[..], OP_CHECKSIGPQVERIFY, flags, ws[..], mws[..]) == PQS_ERR_TAPSCRIPT_SIGOPS;
 }
 
 #test "End-to-end BIP-360 P2MR spends: SHRINCS + SLH-DSA 2-of-3 multisig, CODESEPARATOR binding, CSV recovery, and ML-DSA-44 spend" #steps 1800000000 {
@@ -531,4 +556,43 @@ pq_verify_p2mr_spend_vartime :: (sc: PqSpendCtx, flags: int, w: [] PqScriptWork,
   tx0[items0[0].at + 50] ^= 0x01;
   scm_bad := scm; scm_bad.tx_bytes = tx0[0..<tnm];
   #assert pq_verify_p2mr_spend_vartime(scm_bad, flags, pw[..], slh_ws[..], mldsa_ws[..]) == SCRIPT_ERR_PQ_SIG;
+
+  // OP_SIZE witness pinning (`OP_SIZE <659> OP_NUMEQUALVERIFY <33B pk_a> OP_CHECKSIGPQ`):
+  // accepts 659 B stateful SHRINCS and rejects 1297 B stateless SHRINCS cosigner fee-griefing!
+  leaf_pin: [40] u8;
+  leaf_pin[0] = PQS_OP_SIZE;
+  leaf_pin[1] = 2; leaf_pin[2] = 0x93; leaf_pin[3] = 0x02; // minimal CScriptNum 659 (0x0293)
+  leaf_pin[4] = 0x9d; // OP_NUMEQUALVERIFY
+  leaf_pin[5] = 33;
+  for i: 0..<33 { leaf_pin[6 + i] = pk_a[i]; }
+  leaf_pin[39] = OP_CHECKSIGPQ;
+
+  lhp: [1][32] u8; treep: [1] P2mrTree; spk_p: [34] u8; cbp := [1] u8.[PQ_LEAF_TAPSCRIPT];
+  #assert p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, leaf_pin[..], lhp[0][..]) == P2MR_OK;
+  #assert p2mr_tree_vartime(d0[..], lhp[..], treep[..]) == P2MR_OK;
+  #assert p2mr_script_vartime(treep[0].root[..], spk_p[..]) == 34;
+
+  un_p := pq_test_build_tx(dummy_wit[..], spk_p[..], 0xffffffff, unsigned_tx[..]);
+  utp := tx_read_vartime(unsigned_tx[0..<un_p], true, uins[..], uouts[..], uitems[..]);
+  spp := [1] PqSpentCoin.[PqSpentCoin.{ amount = 100000, spk = spk_p[..] }];
+  uscp := PqSpendCtx.{ tx_bytes = unsigned_tx[0..<un_p], t = utp, ins = uins[..], outs = uouts[..], items = uitems[..], index = 0, spent = spp[..] };
+  sh_pin: [32] u8; sig_pin_sf: [659] u8; sig_pin_sl: [1297] u8;
+  #assert pq_tapscript_sighash_vartime(uscp, PQ_LEAF_TAPSCRIPT, leaf_pin[..], empty_wit[0..<0], PQS_NO_CODESEP, PQS_HT_DEFAULT, sh_pin[..]);
+  #assert pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh_pin[..], PQS_HT_DEFAULT, sig_pin_sf[..]) == 659;
+  #assert shrincs_state_mark_restored(st_a[..]);
+  #assert shrincs_sign_auto_p(ps_mini, slh_ws[..], st_a[..], sk_a[..], sh_pin[..], pq_ctx_bytes(tx0[0..<22]), sig_pin_sl[..]) == 1297;
+
+  stk_ok := [1] [] u8.[sig_pin_sf[..]];
+  wn_pok := p2mr_witness_vartime(stk_ok[..], leaf_pin[..], cbp[..], empty_wit[0..<0], wit0[..]);
+  tn_pok := pq_test_build_tx(wit0[0..<wn_pok], spk_p[..], 0xffffffff, tx0[..]);
+  tp_ok := tx_read_vartime(tx0[0..<tn_pok], true, ins0[..], outs0[..], items0[..]);
+  scp_ok := PqSpendCtx.{ tx_bytes = tx0[0..<tn_pok], t = tp_ok, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, spent = spp[..] };
+  #assert pq_verify_p2mr_spend_p(ps_mini, scp_ok, flags, pw[..], slh_ws[..], mldsa_ws[..]) == PQS_ERR_OK;
+
+  stk_grf := [1] [] u8.[sig_pin_sl[..]];
+  wn_pgr := p2mr_witness_vartime(stk_grf[..], leaf_pin[..], cbp[..], empty_wit[0..<0], wit0[..]);
+  tn_pgr := pq_test_build_tx(wit0[0..<wn_pgr], spk_p[..], 0xffffffff, tx0[..]);
+  tp_gr := tx_read_vartime(tx0[0..<tn_pgr], true, ins0[..], outs0[..], items0[..]);
+  scp_gr := PqSpendCtx.{ tx_bytes = tx0[0..<tn_pgr], t = tp_gr, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, spent = spp[..] };
+  #assert pq_verify_p2mr_spend_p(ps_mini, scp_gr, flags, pw[..], slh_ws[..], mldsa_ws[..]) == PQS_ERR_NUMEQUALVERIFY;
 }

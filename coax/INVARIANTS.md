@@ -3636,8 +3636,11 @@ pure post-quantum verification and wallet binaries carry zero elliptic-curve cod
   stateless `SLH-DSA` fallback (`0x02`, `h = 18, d = 3, hp = 6, a = 8, k = 16`)
   under `pk32 = PK.seed || T_dual(root_xmss || root_slh)`. `shrincs_sign_stateful`
   atomically increments `next_leaf` before deriving secret chains, runs an internal
-  root fault check, and refuses tainted or exhausted state; `shrincs_state_mark_restored`
-  forces stateless mode after seed-phrase recovery.
+  root fault check, and refuses tainted, exhausted, or stateless-only
+  (`SHRINCS_CLOSED_XMSS_ROOT = SHA256("SHRINCS.closed.xmss.v1")[0..<16]`) keys;
+  `shrincs_state_mark_restored` forces stateless mode after seed-phrase recovery,
+  `shrincs_sign_stateless_bounded` / `shrincs_sign_auto` enforce `SHRINCS_MAX_STATELESS_SIGS`
+  (`256`) per static key, and `shrincs_pk_is_stateless_only` audits off-device HSM keys.
 - **BIP-360 `P2MR` (`bc1z`) and `0xc2` PQ Tapscript (`p2mr.coax`, `pq_sighash.coax`,
   `pq_tapscript.coax`, `pq_script.coax`).** `P2MR` (`OP_2 <32B merkle_root>`) removes
   Taproot's `secp256k1` key path (`1 + 32*m` control blocks, even leaf version bit).
@@ -3645,20 +3648,29 @@ pure post-quantum verification and wallet binaries carry zero elliptic-curve cod
   witnesses without `BT_TX`/`BT_IO` limits and matches `sighash.coax` bit-for-bit on
   bounded transactions. `PQ_LEAF_TAPSCRIPT` (`0xc2`) activates strictly under
   `SCRIPT_VERIFY_P2MR` (`1 << 21`) and `SCRIPT_VERIFY_PQ_TAPSCRIPT` (`1 << 22`) with
-  zero behavior change under the 21 standard Bitcoin Core flags (`bits 0..20`).
-- **ECC-free `m/360'` wallet, treasuries, migration, and v2 seed-backup HNDL closure
-  (`pq_policy.coax`, `pq_wallet.coax`, `vault-wallet-pq.coax`).** `pq_derive_seed_ct`
-  derives hardened `m/360'/<coin>'/<account>'/<branch>'/<index>'` using `HMAC-SHA512`
-  and `secp_scalar` mod-`n` arithmetic (matching `path.coax` bit-for-bit) plus
-  domain-separated `HKDF-SHA256` with verified stack zeroization. `vault-wallet-pq.coax`
-  unconditionally refuses `secp256k1` NIP-44 `nostr` seed-backup slots
-  (`WB_PQ_FORBIDDEN_NOSTR`) and wraps 32-byte VMKs in `X25519 + ML-KEM-768`.
-- **Zero-survivor `coax mutate` across all 8 `#authority` modules (`2,788` mutants,
+  zero behavior change under the 21 standard Bitcoin Core flags (`bits 0..20`),
+  restricts `> 520 B` stack elements (`PQ_MAX_STANDARD_STACK_ITEM`) to pushes,
+  `OP_DROP`, `OP_SIZE` (`0x82`), skipped conditional branches, and `OP_CHECKSIGPQ*`
+  over per-slot stack storage (`[1004][36] u8`), caps non-empty PQ checks at
+  `PQS_MAX_SIGOPS_PER_INPUT` (`1,000`), restricts `OP_SUCCESSx` to `pc == 0`, and
+  rejects bare/unreserved public-key tags and classical key lengths (`pq_upgradable_pubkey_ok`).
+- **ECC-free `m/360'` wallet, 24-word gate, seed-isolated HKDF, treasuries, migration,
+  and v2 seed-backup HNDL closure (`pq_policy.coax`, `pq_wallet.coax`,
+  `vault-wallet-pq.coax`).** `pq_bip39_seed256_ct` refuses `< 256`-bit (`< 24`-word)
+  BIP-39 mnemonics (`PQW_WEAK_ENTROPY`) before PBKDF2 seed derivation;
+  `pq_derive_direct_seed_ct` derives PQ seeds directly from `bip39_seed64` via
+  domain-separated `HKDF-SHA256` without touching any BIP-32 `secp256k1` scalar, while
+  `pq_derive_seed_ct` derives hardened `m/360'/<coin>'/<account>'/<branch>'/<index>'`
+  matching `path.coax` bit-for-bit; `pq_truc_child_admit_vartime` enforces BIP-431's
+  `4,000 WU` TRUC child ceiling. `vault-wallet-pq.coax` unconditionally refuses
+  `secp256k1` NIP-44 `nostr` seed-backup slots (`WB_PQ_FORBIDDEN_NOSTR`) and wraps
+  32-byte VMKs in `X25519 + ML-KEM-768`.
+- **Zero-survivor `coax mutate` across all 8 `#authority` modules (`3,110` mutants,
   `0` survivors).** `vault-wallet-pq.coax` (`65`: `61` killed, `4` eq), `shrincs.coax`
-  (`429`: `417` killed, `12` eq), `p2mr.coax` (`362`: `351` killed, `11` eq),
-  `pq_policy.coax` (`394`: `392` killed, `2` eq), `pq_wallet.coax` (`211`: `206`
-  killed, `5` eq), `pq_sighash.coax` (`217`: `215` killed, `2` eq), `pq_tapscript.coax`
-  (`846`: `842` killed, `4` eq), and `pq_script.coax` (`264`: `261` killed, `3` eq)
+  (`544`: `529` killed, `15` eq), `p2mr.coax` (`362`: `351` killed, `11` eq),
+  `pq_policy.coax` (`426`: `422` killed, `4` eq), `pq_wallet.coax` (`322`: `315`
+  killed, `7` eq), `pq_sighash.coax` (`217`: `215` killed, `2` eq), `pq_tapscript.coax`
+  (`897`: `893` killed, `4` eq), and `pq_script.coax` (`277`: `274` killed, `3` eq)
   each report `0` surviving mutants under `coax mutate --root-only --native --library`.
 
 Checks: `coax/tests/bitcoin/pq_bitcoin.sh` (native C11 ASan/UBSan differential parity

@@ -15,6 +15,7 @@ SCRIPT_VERIFY_PQ_TAPSCRIPT :: 1 << 22;
 
 PQ_LEAF_TAPSCRIPT :: 0xc2;
 
+PQS_OP_SIZE :: 0x82;
 OP_CHECKSIGPQ :: 0xbb;
 OP_CHECKSIGPQVERIFY :: 0xbc;
 OP_CHECKSIGPQADD :: 0xbd;
@@ -39,11 +40,13 @@ PQ_MAX_STANDARD_STACK_ITEM :: 520; // >520 B items restricted to push, OP_DROP, 
 PQ_MAX_SCRIPT_ELEMENT :: 1313;    // fits ML-DSA-44 tagged public key push in leaf scripts
 PQ_MAX_WITNESS_ELEMENT :: 17089;  // fits SHRINCS (660/4322 B), ML-DSA-44 (2421 B), SLH-128s (7857 B), SLH-128f (17089 B)
 PQ_WEIGHT_PER_SIGOP :: 300;       // validation weight deducted per non-empty PQ signature check
+PQ_BIP431_MAX_CHILD_WEIGHT :: 4000; // BIP-431 TRUC v3 fee-paying child ceiling (1,000 vB = 4,000 WU)
 
 SCRIPT_ERR_PQ_SIG_SIZE :: 56;
 SCRIPT_ERR_PQ_SIG_HASHTYPE :: 57;
 SCRIPT_ERR_PQ_SIG :: 58;
 SCRIPT_ERR_PQ_PUBKEY :: 59;
+SCRIPT_ERR_PQ_SIGOPS :: 60;
 
 PQW_OK :: 0;
 PQW_BAD_FIELD :: -1;
@@ -277,6 +280,14 @@ pq_block_mtps_vartime :: (tx_weight: int) -> int #export_c #effects(all) {
   return (txs_per_block * 1000) / 600;
 }
 
+// BIP-431 TRUC (v3) fee-paying child admission (`<= 4,000 WU` = `1,000 vB` at `4x` witness scale).
+// Admits compact `< 3,370 B` stateless `ShrincsGolf`-class witnesses (`~2,888 B`) while refusing
+// oversized `4,321 B` / `7,856 B` fallback witnesses (`000011` Ch. 9 / Finding P2-B).
+pq_truc_child_admit_vartime :: (non_witness_bytes: int, witness_bytes: int) -> bool #export_c #effects(all) {
+  w := pq_spend_weight_vartime(non_witness_bytes, witness_bytes, 4);
+  return w > 0 && w <= PQ_BIP431_MAX_CHILD_WEIGHT; // mutant: equivalent (pq_spend_weight_vartime returns -1 on error or >= 240 on valid inputs, never 0)
+}
+
 #test "PQ policy unit checks: sig split, hashtypes, delay pushes, P2MR treasuries, refill admission, commit-reveal, and TPS" {
   // 1. Context & signature splitters
   c22: [22] u8;
@@ -469,4 +480,9 @@ pq_block_mtps_vartime :: (tx_weight: int) -> int #export_c #effects(all) {
   #assert pq_spend_weight_vartime(135, 100, 5) == -1;
   #assert pq_block_mtps_vartime(0) == -1 && pq_block_mtps_vartime(1) == 6666666;
   #assert pq_block_mtps_vartime(FEE_MAX_BLOCK_WEIGHT) == 1 && pq_block_mtps_vartime(FEE_MAX_BLOCK_WEIGHT + 1) == -1;
+
+  // BIP-431 TRUC child weight boundary (4,000 WU exact vs 4,001 WU refused, plus ShrincsGolf vs 4,321 B fallback)
+  #assert !pq_truc_child_admit_vartime(59, 0);
+  #assert pq_truc_child_admit_vartime(100, 3600) && !pq_truc_child_admit_vartime(100, 3601);
+  #assert pq_truc_child_admit_vartime(157, 2960) && !pq_truc_child_admit_vartime(157, 4393);
 }

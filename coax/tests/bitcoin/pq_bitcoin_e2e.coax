@@ -243,5 +243,58 @@ pq_e2e_selftest :: () -> int #export_c #effects(all) {
   if v2_cipher_init(c_resp[..], hyb_resp[..], magic, false) != V2_OK { return 38; }
   if cb_ct_equal(c_init[0].session_id[..], c_resp[0].session_id[..]) != CB_MAX64 { return 39; }
 
+  // 7. 000011 Hardening E2E: 24-word entropy gate, seed-isolated HKDF, stateless-only HSM audit,
+  //    OP_SIZE stateful witness pinning, and BIP-431 TRUC child weight gate!
+  seed256: [64] u8;
+  phrase24 := "hamster diagram private dutch cause delay private meat slide toddler razor book happy fancy gospel tennis maple dilemma loan word shrug inflict delay length";
+  if pq_bip39_seed256_ct(phrase, "TREZOR", work[..], seed256[..]) != PQW_WEAK_ENTROPY { return 50; }
+  if pq_bip39_seed256_ct(phrase24, "TREZOR", work[..], seed256[..]) != 64 { return 51; }
+  s_direct: [48] u8;
+  if pq_derive_direct_shrincs_seed_ct(seed256[..], SW_REGTEST, 0, 0, 0, s_direct[..]) != 48 { return 52; }
+
+  pk_so: [33] u8; sk_so: [80] u8; st_so: [1] ShrincsState;
+  pk_so[0] = PQ_KEY_SHRINCS;
+  if !shrincs_keygen_stateless_only(slh_ws[..], s_direct[..], pk_so[1..<33], sk_so[..]) { return 53; }
+  if !shrincs_pk_is_stateless_only(slh_ws[..], pk_so[1..<33], sk_so[64..<80]) { return 54; }
+  if shrincs_pk_is_stateless_only(slh_ws[..], pk_a[1..<33], sk_a[64..<80]) { return 55; }
+  if !shrincs_state_init_fresh(st_so[..]) { return 56; }
+
+  // OP_SIZE <659> OP_NUMEQUALVERIFY <pk_a> OP_CHECKSIGPQ: accepts 659 B stateful sig, rejects 4,321 B stateless sig!
+  leaf_pin: [40] u8;
+  leaf_pin[0] = PQS_OP_SIZE; leaf_pin[1] = 2; leaf_pin[2] = 0x93; leaf_pin[3] = 0x02; leaf_pin[4] = 0x9d;
+  leaf_pin[5] = 33;
+  for i: 0..<33 { leaf_pin[6 + i] = pk_a[i]; }
+  leaf_pin[39] = OP_CHECKSIGPQ;
+  lhp: [1][32] u8; treep: [1] P2mrTree; spk_pin: [34] u8; cbp: [1] u8;
+  if p2mr_leaf_hash_vartime(PQ_LEAF_TAPSCRIPT, leaf_pin[..], lhp[0][..]) != P2MR_OK { return 57; }
+  if p2mr_tree_vartime(d0[..], lhp[..], treep[..]) != P2MR_OK { return 58; }
+  if p2mr_script_vartime(treep[0].root[..], spk_pin[..]) != 34 { return 59; }
+  if p2mr_control_block_vartime(treep[..], 0, PQ_LEAF_TAPSCRIPT, cbp[..]) != 1 { return 60; }
+
+  un_p := pq_test_build_tx(dummy_wit[..], hot_spk[..], 0xffffffff, unsigned_tx[..]);
+  ut_p := tx_read_vartime(unsigned_tx[0..<un_p], true, uins[..], uouts[..], uitems[..]);
+  usp_p := ScriptSpend.{ b = unsigned_tx[0..<un_p], t = ut_p, ins = uins[..], outs = uouts[..], items = uitems[..], index = 0, amount = 92000, spk = spk_pin[..] };
+  sh_p: [32] u8; sig_psf: [660] u8; sig_psl: [4322] u8;
+  if !pq_sighash_tapscript_vartime(usp_p, PQ_LEAF_TAPSCRIPT, leaf_pin[..], dummy_wit[0..<0], BT_NO_CODESEP, BT_DEFAULT, sh_p[..]) { return 61; }
+  if pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh_p[..], BT_DEFAULT, sig_psf[..]) != 659 { return 62; }
+  if !shrincs_state_mark_restored(st_a[..]) { return 63; }
+  if pq_sign_shrincs(slh_ws[..], st_a[..], sk_a[..], sh_p[..], BT_DEFAULT, sig_psl[..]) != 4321 { return 64; }
+
+  stk_p: [1] [] u8; stk_p[0] = sig_psf[0..<659];
+  wn_p := p2mr_witness_vartime(stk_p[..], leaf_pin[..], cbp[..], dummy_wit[0..<0], wit0[..]);
+  tn_p := pq_test_build_tx(wit0[0..<wn_p], hot_spk[..], 0xffffffff, tx0[..]);
+  t_p := tx_read_vartime(tx0[0..<tn_p], true, ins0[..], outs0[..], items0[..]);
+  sp_p := ScriptSpend.{ b = tx0[0..<tn_p], t = t_p, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, amount = 92000, spk = spk_pin[..] };
+  if pq_verify_spend_vartime(sp_p, flags, sw[..], slh_ws[..], ml_ws[..]) != SCRIPT_ERR_OK { return 65; }
+
+  stk_p[0] = sig_psl[0..<4321];
+  wn_pg := p2mr_witness_vartime(stk_p[..], leaf_pin[..], cbp[..], dummy_wit[0..<0], wit0[..]);
+  tn_pg := pq_test_build_tx(wit0[0..<wn_pg], hot_spk[..], 0xffffffff, tx0[..]);
+  t_pg := tx_read_vartime(tx0[0..<tn_pg], true, ins0[..], outs0[..], items0[..]);
+  sp_pg := ScriptSpend.{ b = tx0[0..<tn_pg], t = t_pg, ins = ins0[..], outs = outs0[..], items = items0[..], index = 0, amount = 92000, spk = spk_pin[..] };
+  if pq_verify_spend_vartime(sp_pg, flags, sw[..], slh_ws[..], ml_ws[..]) != SCRIPT_ERR_NUMEQUALVERIFY { return 66; }
+
+  if !pq_truc_child_admit_vartime(157, 2960) || pq_truc_child_admit_vartime(157, 4393) { return 67; }
+
   return 0;
 }
