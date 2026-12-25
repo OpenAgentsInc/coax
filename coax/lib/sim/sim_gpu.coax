@@ -1,0 +1,276 @@
+// Headless GPU draw-list & resource-ledger ticket verifier interoperable with
+// @coax/gpu/registry.coax (RenderRegistry, RfHandle, rf_pass, rr_lose) (#15078).
+#module "coax.sim.gpu";
+#authority;
+#load "@coax/gpu/registry.coax";
+
+SIM_GPU_MAX_IN_FLIGHT :: 16;
+SIM_SLAB_MAGIC        :: cast(u32) 0x42414C53; // "SLAB"
+SIM_SLAB_VERSION      :: cast(u32) 1;
+SIM_SLAB_HEADER_BYTES :: 64;
+SIM_SLAB_MAX_ITEMS    :: 256;
+SIM_UI3D_INSTANCE_B   :: 96;
+SIM_GLYPH_INSTANCE_B  :: 64;
+
+SimGpuStatus :: enum u8 {
+  ok = 0;
+  bad_state = 1;
+  queue_full = 2;
+  bad_slab = 3;
+  pass_rejected = 4;
+  stale_ticket = 5;
+}
+
+SimGpuTicketSlot :: struct {
+  pending: bool;
+  ticket_id: u64;
+  epoch: int;
+  draws: int;
+  words: int;
+}
+
+SimGpu :: struct {
+  initialized: bool;
+  next_ticket_id: u64;
+  in_flight: int;
+  completed_frames: u64;
+  rejected_frames: u64;
+  slots: [SIM_GPU_MAX_IN_FLIGHT] SimGpuTicketSlot;
+}
+
+SimGpuSubmit :: struct {
+  status: SimGpuStatus;
+  ticket_id: u64;
+  epoch: int;
+}
+
+sim_gpu_u32_le :: (b: [] const u8, off: int) -> u32 #effects(reads, traps) {
+  return cast(u32) b[off]
+       | (cast(u32) b[off + 1] << 8)
+       | (cast(u32) b[off + 2] << 16)
+       | (cast(u32) b[off + 3] << 24);
+}
+
+sim_gpu_valid :: (gpu: [] const SimGpu, reg: [] const RenderRegistry) -> bool #effects(reads, traps) {
+  return gpu.count == 1 && gpu[0].initialized && reg.count == 1 && reg[0].epoch >= 1;
+}
+
+sim_gpu_init :: (gpu: [] SimGpu) -> SimGpuStatus #effects(writes, traps) {
+  if gpu.count != 1 { return SimGpuStatus.bad_state; }
+  gpu[0] = SimGpu.{initialized = true, next_ticket_id = 1};
+  return SimGpuStatus.ok;
+}
+
+// Validates a 64-byte GpuDrawSlabHeader + packed Ui3dInstance (96B) + GlyphQuadInstance (64B) payload.
+sim_gpu_slab_ok :: (slab: [] const u8) -> bool #effects(reads, traps) {
+  if slab.count < SIM_SLAB_HEADER_BYTES { return false; }
+  magic := sim_gpu_u32_le(slab, 0);
+  ver := sim_gpu_u32_le(slab, 4);
+  inst_n := cast(u64) sim_gpu_u32_le(slab, 8);
+  glyph_n := cast(u64) sim_gpu_u32_le(slab, 12);
+  if magic != SIM_SLAB_MAGIC || ver != SIM_SLAB_VERSION || inst_n > SIM_SLAB_MAX_ITEMS || glyph_n > SIM_SLAB_MAX_ITEMS {
+    return false;
+  }
+  need := cast(u64) SIM_SLAB_HEADER_BYTES + inst_n * cast(u64) SIM_UI3D_INSTANCE_B + glyph_n * cast(u64) SIM_GLYPH_INSTANCE_B;
+  return cast(u64) slab.count >= need;
+}
+
+sim_gpu_alloc_ticket :: (gpu: [] SimGpu, epoch: int, draws: int, req_words: int) -> SimGpuSubmit #effects(reads, writes, traps) {
+  for s: 0..<SIM_GPU_MAX_IN_FLIGHT {
+    if !gpu[0].slots[s].pending {
+      tid := gpu[0].next_ticket_id;
+      gpu[0].next_ticket_id = add_sat(tid, cast(u64) 1);
+      gpu[0].slots[s] = SimGpuTicketSlot.{
+        pending = true,
+        ticket_id = tid,
+        epoch = epoch,
+        draws = draws,
+        words = req_words,
+      };
+      gpu[0].in_flight += 1;
+      return SimGpuSubmit.{status = SimGpuStatus.ok, ticket_id = tid, epoch = epoch};
+    }
+  }
+  gpu[0].rejected_frames = add_sat(gpu[0].rejected_frames, cast(u64) 1);
+  return SimGpuSubmit.{status = SimGpuStatus.queue_full};
+}
+
+// Verifies an rf_pass draw/binding submission against RenderRegistry and issues an in-flight ticket.
+sim_gpu_submit_pass :: (
+  gpu: [] SimGpu,
+  reg: [] RenderRegistry,
+  limits: RfLimits,
+  target: RfHandle,
+  bindings: [] RfBinding,
+  draws: [] RfDraw,
+  geom: RfGeometry
+) -> SimGpuSubmit #effects(reads, writes, traps) {
+  if !sim_gpu_valid(gpu, reg) { return SimGpuSubmit.{status = SimGpuStatus.bad_state}; }
+  res := rf_pass(rf_begin(reg[0].epoch, limits), reg[0].table[..], target, bindings, draws, geom);
+  if !res.accepted {
+    gpu[0].rejected_frames = add_sat(gpu[0].rejected_frames, cast(u64) 1);
+    return SimGpuSubmit.{status = SimGpuStatus.pass_rejected};
+  }
+  return sim_gpu_alloc_ticket(gpu, reg[0].epoch, res.frame.draws, res.frame.words);
+}
+
+// Verifies a binary GpuDrawSlabHeader buffer + live RF_COLOR target in RenderRegistry.
+sim_gpu_submit_slab :: (gpu: [] SimGpu, reg: [] RenderRegistry, target: RfHandle, slab: [] const u8) -> SimGpuSubmit #effects(reads, writes, traps) {
+  if !sim_gpu_valid(gpu, reg) { return SimGpuSubmit.{status = SimGpuStatus.bad_state}; }
+  if !sim_gpu_slab_ok(slab) {
+    gpu[0].rejected_frames = add_sat(gpu[0].rejected_frames, cast(u64) 1);
+    return SimGpuSubmit.{status = SimGpuStatus.bad_slab};
+  }
+  if !rr_live(reg, target) || reg[0].table[target.slot].kind != RF_COLOR {
+    gpu[0].rejected_frames = add_sat(gpu[0].rejected_frames, cast(u64) 1);
+    return SimGpuSubmit.{status = SimGpuStatus.pass_rejected};
+  }
+  draws := cast(int) (sim_gpu_u32_le(slab, 8) + sim_gpu_u32_le(slab, 12));
+  return sim_gpu_alloc_ticket(gpu, reg[0].epoch, draws, (slab.count + 3) / 4);
+}
+
+// Retires an in-flight ticket iff its epoch still matches RenderRegistry's live epoch.
+sim_gpu_wait_ticket :: (gpu: [] SimGpu, reg: [] const RenderRegistry, ticket_id: u64) -> SimGpuStatus #effects(reads, writes, traps) {
+  if !sim_gpu_valid(gpu, reg) { return SimGpuStatus.bad_state; }
+  if ticket_id == 0 { return SimGpuStatus.stale_ticket; }
+  for s: 0..<SIM_GPU_MAX_IN_FLIGHT {
+    slot := gpu[0].slots[s];
+    if slot.pending && slot.ticket_id == ticket_id {
+      gpu[0].slots[s] = SimGpuTicketSlot.{};
+      gpu[0].in_flight -= 1;
+      if slot.epoch != reg[0].epoch {
+        return SimGpuStatus.stale_ticket;
+      }
+      gpu[0].completed_frames = add_sat(gpu[0].completed_frames, cast(u64) 1);
+      return SimGpuStatus.ok;
+    }
+  }
+  return SimGpuStatus.stale_ticket;
+}
+
+// Simulates GPU device loss: advances RenderRegistry via rr_lose and invalidates all pending tickets.
+sim_gpu_device_lost :: (gpu: [] SimGpu, reg: [] RenderRegistry) -> SimGpuStatus #effects(reads, writes, traps) {
+  if !sim_gpu_valid(gpu, reg) { return SimGpuStatus.bad_state; }
+  rr_lose(reg);
+  for s: 0..<SIM_GPU_MAX_IN_FLIGHT {
+    gpu[0].slots[s] = SimGpuTicketSlot.{};
+  }
+  gpu[0].in_flight = 0;
+  return SimGpuStatus.ok;
+}
+
+// ---- checks
+
+sim_gpu_write_u32_le :: (dst: [] u8, off: int, v: u32) #effects(writes, traps) {
+  dst[off]     = cast,trunc(u8) v;
+  dst[off + 1] = cast,trunc(u8) (v >> 8);
+  dst[off + 2] = cast,trunc(u8) (v >> 16);
+  dst[off + 3] = cast,trunc(u8) (v >> 24);
+}
+
+#forall "slab verifier accepts exact instance + glyph extents and rejects truncated slabs" inst_n: 0..<3, glyph_n: 0..<3, short_by: 0..<2 {
+  buf: [512] u8;
+  sim_gpu_write_u32_le(buf[..], 0, SIM_SLAB_MAGIC);
+  sim_gpu_write_u32_le(buf[..], 4, SIM_SLAB_VERSION);
+  sim_gpu_write_u32_le(buf[..], 8, cast(u32) inst_n);
+  sim_gpu_write_u32_le(buf[..], 12, cast(u32) glyph_n);
+  exact := SIM_SLAB_HEADER_BYTES + inst_n * SIM_UI3D_INSTANCE_B + glyph_n * SIM_GLYPH_INSTANCE_B;
+  used := exact - short_by;
+  if short_by == 0 {
+    #assert sim_gpu_slab_ok(buf[0..<used]);
+  } else {
+    #assert !sim_gpu_slab_ok(buf[0..<used]);
+  }
+}
+
+#test "sim_gpu validates rf_pass, slab headers, queue capacity, ticket retirement, and device loss" {
+  empty_g_b: [1] SimGpu;
+  empty_g := empty_g_b[0..<0];
+  two_g: [2] SimGpu;
+  reg: [1] RenderRegistry;
+  #assert sim_gpu_init(empty_g) == SimGpuStatus.bad_state && sim_gpu_init(two_g[..]) == SimGpuStatus.bad_state;
+
+  gpu: [1] SimGpu;
+  // Uninitialized gpu or unopened registry -> bad_state
+  dummy_h := RfHandle.{slot = 0, generation = 1};
+  slab: [64] u8;
+  sim_gpu_write_u32_le(slab[..], 0, SIM_SLAB_MAGIC);
+  sim_gpu_write_u32_le(slab[..], 4, SIM_SLAB_VERSION);
+  #assert sim_gpu_submit_slab(gpu[..], reg[..], dummy_h, slab[..]).status == SimGpuStatus.bad_state;
+  #assert sim_gpu_init(gpu[..]) == SimGpuStatus.ok;
+  #assert sim_gpu_submit_slab(gpu[..], reg[..], dummy_h, slab[..]).status == SimGpuStatus.bad_state;
+  #assert sim_gpu_wait_ticket(gpu[..], reg[..], 1) == SimGpuStatus.bad_state;
+  #assert sim_gpu_device_lost(gpu[..], reg[..]) == SimGpuStatus.bad_state;
+
+  #assert rr_open(reg[..], RrLimits.{slots = 4, words = 64}) == RrStatus.ok;
+  two_reg: [2] RenderRegistry;
+  #assert sim_gpu_submit_slab(gpu[..], two_reg[..], dummy_h, slab[..]).status == SimGpuStatus.bad_state;
+  uninit_gpu: [1] SimGpu;
+  #assert sim_gpu_submit_slab(uninit_gpu[..], reg[..], dummy_h, slab[..]).status == SimGpuStatus.bad_state;
+  #assert sim_gpu_submit_slab(empty_g, reg[..], dummy_h, slab[..]).status == SimGpuStatus.bad_state;
+  color_h := rr_acquire(reg[..], RF_COLOR, 4).handle;
+  unif_h  := rr_acquire(reg[..], RF_UNIFORM, 16).handle;
+
+  // Slab header edge rejections: < 64B, wrong magic, wrong version, exact 256 vs 257 item caps, non-color target
+  #assert !sim_gpu_slab_ok(slab[0..<63]);
+  bad_slab := slab;
+  bad_slab[0] ^= 1;
+  #assert sim_gpu_submit_slab(gpu[..], reg[..], color_h, bad_slab[..]).status == SimGpuStatus.bad_slab && gpu[0].rejected_frames == 1;
+  bad_ver := slab;
+  sim_gpu_write_u32_le(bad_ver[..], 4, 2);
+  #assert !sim_gpu_slab_ok(bad_ver[..]);
+  max_slab: [24800] u8; // >= 64 + 257 * 96 (24736) so count cap is tested independently of byte length
+  sim_gpu_write_u32_le(max_slab[..], 0, SIM_SLAB_MAGIC);
+  sim_gpu_write_u32_le(max_slab[..], 4, SIM_SLAB_VERSION);
+  sim_gpu_write_u32_le(max_slab[..], 8, 256);
+  #assert sim_gpu_slab_ok(max_slab[0..<24640]);
+  sim_gpu_write_u32_le(max_slab[..], 8, 257);
+  #assert !sim_gpu_slab_ok(max_slab[..]);
+  sim_gpu_write_u32_le(max_slab[..], 8, 0);
+  sim_gpu_write_u32_le(max_slab[..], 12, 256);
+  #assert sim_gpu_slab_ok(max_slab[0..<16448]);
+  sim_gpu_write_u32_le(max_slab[..], 12, 257);
+  #assert !sim_gpu_slab_ok(max_slab[..]);
+  #assert sim_gpu_submit_slab(gpu[..], reg[..], unif_h, slab[..]).status == SimGpuStatus.pass_rejected && gpu[0].rejected_frames == 2;
+  #assert sim_gpu_submit_slab(gpu[..], reg[..], RfHandle.{slot = 3, generation = 1}, slab[..]).status == SimGpuStatus.pass_rejected && gpu[0].rejected_frames == 3;
+
+  // Valid rf_pass & rejected rf_pass
+  binds := [1] RfBinding.[RfBinding.{resource = unif_h, words = 16}];
+  draws := [1] RfDraw.[RfDraw.{count = 3, base = 0x80000000, instances = 1}];
+  geom  := RfGeometry.{vertices = 3, instances = 1};
+  lims  := RfLimits.{passes = 1, bindings = 1, draws = 1, words = 16};
+  bad_pass := sim_gpu_submit_pass(gpu[..], reg[..], lims, unif_h, binds[..], draws[..], geom);
+  #assert bad_pass.status == SimGpuStatus.pass_rejected && gpu[0].rejected_frames == 4;
+  ok_pass := sim_gpu_submit_pass(gpu[..], reg[..], lims, color_h, binds[..], draws[..], geom);
+  #assert ok_pass.status == SimGpuStatus.ok && ok_pass.ticket_id == 1 && ok_pass.epoch == 1 && gpu[0].in_flight == 1;
+  #assert sim_gpu_wait_ticket(gpu[..], reg[..], 0) == SimGpuStatus.stale_ticket;
+  #assert sim_gpu_wait_ticket(gpu[..], reg[..], 999) == SimGpuStatus.stale_ticket;
+  #assert sim_gpu_wait_ticket(gpu[..], reg[..], ok_pass.ticket_id) == SimGpuStatus.ok && gpu[0].completed_frames == 1 && gpu[0].in_flight == 0;
+  #assert sim_gpu_wait_ticket(gpu[..], reg[..], ok_pass.ticket_id) == SimGpuStatus.stale_ticket;
+
+  // Verify slab draws (inst + glyph) and rounded word count ((bytes + 3) / 4) + monotonic ticket_id
+  rich_slab: [449] u8; // 64 + 2*96 + 3*64 = 448 (+1 trailing byte -> 449 bytes = 113 words)
+  sim_gpu_write_u32_le(rich_slab[..], 0, SIM_SLAB_MAGIC);
+  sim_gpu_write_u32_le(rich_slab[..], 4, SIM_SLAB_VERSION);
+  sim_gpu_write_u32_le(rich_slab[..], 8, 2);
+  sim_gpu_write_u32_le(rich_slab[..], 12, 3);
+  t_rich := sim_gpu_submit_slab(gpu[..], reg[..], color_h, rich_slab[..]);
+  #assert t_rich.status == SimGpuStatus.ok && t_rich.ticket_id == 2 && gpu[0].slots[0].draws == 5 && gpu[0].slots[0].words == 113;
+  t_exact := sim_gpu_submit_slab(gpu[..], reg[..], color_h, rich_slab[0..<448]);
+  #assert t_exact.status == SimGpuStatus.ok && t_exact.ticket_id == 3 && gpu[0].slots[1].words == 112;
+  #assert rr_advance(reg[..]);
+  #assert sim_gpu_wait_ticket(gpu[..], reg[..], t_rich.ticket_id) == SimGpuStatus.stale_ticket;
+  #assert sim_gpu_wait_ticket(gpu[..], reg[..], t_exact.ticket_id) == SimGpuStatus.stale_ticket && gpu[0].in_flight == 0;
+
+  tids: [SIM_GPU_MAX_IN_FLIGHT] u64;
+  for i: 0..<SIM_GPU_MAX_IN_FLIGHT {
+    s := sim_gpu_submit_slab(gpu[..], reg[..], color_h, slab[..]);
+    #assert s.status == SimGpuStatus.ok;
+    tids[i] = s.ticket_id;
+  }
+  rej_before_full := gpu[0].rejected_frames;
+  #assert sim_gpu_submit_slab(gpu[..], reg[..], color_h, slab[..]).status == SimGpuStatus.queue_full && gpu[0].rejected_frames == rej_before_full + 1;
+  #assert sim_gpu_device_lost(gpu[..], reg[..]) == SimGpuStatus.ok && gpu[0].in_flight == 0;
+  #assert !rr_live(reg[..], color_h) && !gpu[0].slots[0].pending && !gpu[0].slots[SIM_GPU_MAX_IN_FLIGHT - 1].pending;
+  #assert sim_gpu_wait_ticket(gpu[..], reg[..], tids[0]) == SimGpuStatus.stale_ticket;
+}

@@ -1,0 +1,331 @@
+// Virtualized O(log N) s64 Fenwick Binary-Indexed Tree & #authority Scroll-Follow Policy
+// (#15080, SPEC.md §2.4.B.4).
+//
+// Strictly separates user scroll-follow intent (`is_following_tail`) from transient viewport
+// geometry (`at_bottom`) so software-keyboard springs and rapid tool/token bursts never
+// detach tail follow or yank manual scrollback up to 16,384 turns.
+
+#authority;
+
+FENWICK_MAX_TURNS :: 16384;
+
+SCROLL_EVT_STREAM_DELTA          :: 0;
+SCROLL_EVT_KEYBOARD_SPRING       :: 1;
+SCROLL_EVT_USER_SCROLL_UP        :: 2;
+SCROLL_EVT_USER_SCROLL_TO_BOTTOM :: 3;
+SCROLL_EVT_USER_DRAG_SETTLE      :: 4;
+
+fenwick_clear :: (tree: [] s64, size: int) #effects(writes, traps) {
+  if size < 0 {
+    return;
+  }
+  limit := ifx size + 1 < tree.count then size + 1 else tree.count; // mutant: equivalent // min(size + 1, tree.count) is identical at equality
+  for i: 0..<limit {
+    tree[i] = 0;
+  }
+}
+
+fenwick_update :: (tree: [] s64, size: int, idx_1based: int, delta: s64) #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if tree.count <= size || idx_1based < 1 || idx_1based > size {
+    return;
+  }
+  i := idx_1based;
+  while i <= size {
+    tree[i] = tree[i] + delta;
+    i = i + (i & -i);
+  }
+}
+
+fenwick_prefix :: (tree: [] const s64, size: int, idx_1based: int) -> s64 #effects(reads, traps) #budget(heap_allocs = 0) {
+  if size < 1 || tree.count <= size || idx_1based < 1 {
+    return 0;
+  }
+  clamped := ifx idx_1based > size then size else idx_1based; // mutant: equivalent // min(idx_1based, size) is identical at equality
+  sum: s64 = 0;
+  i := clamped;
+  while i > 0 {
+    sum = sum + tree[i];
+    i = i - (i & -i);
+  }
+  return sum;
+}
+
+fenwick_total_height :: (tree: [] const s64, size: int) -> s64 #effects(reads, traps) {
+  return fenwick_prefix(tree, size, size);
+}
+
+fenwick_set_height :: (
+  tree: [] s64,
+  heights: [] s64,
+  size: int,
+  idx_1based: int,
+  new_height_px: s64
+) #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if tree.count <= size || heights.count <= size || idx_1based < 1 || idx_1based > size {
+    return;
+  }
+  safe_h: s64 = ifx new_height_px < 1 then 1 else new_height_px; // mutant: equivalent // max(new_height_px, 1) is identical at new_height_px == 1
+  delta := safe_h - heights[idx_1based];
+  heights[idx_1based] = safe_h;
+  fenwick_update(tree, size, idx_1based, delta);
+}
+
+// Binary-lifting search in O(log N) (<= 14 probes for 16,384 turns) returning the
+// 1-based turn index whose [top, bottom) span contains `scroll_top_px` (or `size`
+// when `scroll_top_px >= total_height`).
+fenwick_first_visible :: (tree: [] const s64, size: int, scroll_top_px: s64) -> int #effects(reads, traps) #budget(heap_allocs = 0) {
+  if size < 1 || tree.count <= size {
+    return 0;
+  }
+  remaining: s64 = ifx scroll_top_px < 0 then 0 else scroll_top_px; // mutant: equivalent // max(scroll_top_px, 0) is identical at scroll_top_px == 0
+  bit := 1; // mutant: equivalent // for size <= 2, bit == 2 fails next < size and shifts to 1; for size >= 3, 1 * 2 < size reaches 2
+  while bit * 2 < size { // mutant: equivalent // when bit * 2 == size, the top probe next == size fails next < size and shifts to size / 2
+    bit = bit * 2;
+  }
+  pos := 0;
+  while bit > 0 {
+    next := pos + bit;
+    if next < size && tree[next] <= remaining {
+      pos = next;
+      remaining = remaining - tree[next];
+    }
+    bit = bit >> 1;
+  }
+  return pos + 1;
+}
+
+scroll_is_at_bottom :: (
+  scroll_top_px: s64,
+  viewport_h_px: s64,
+  total_h_px: s64,
+  threshold_px: s64
+) -> bool #effects(traps) {
+  safe_vp: s64 = ifx viewport_h_px < 1 then 1 else viewport_h_px; // mutant: equivalent // max(viewport_h_px, 1) is identical at viewport_h_px == 1
+  safe_thresh: s64 = ifx threshold_px < 0 then 0 else threshold_px; // mutant: equivalent // max(threshold_px, 0) is identical at threshold_px == 0
+  max_scroll: s64 = ifx total_h_px > safe_vp then total_h_px - safe_vp else 0; // mutant: equivalent // max(total_h_px - safe_vp, 0) is identical at equality
+  return scroll_top_px + safe_thresh >= max_scroll;
+}
+
+// #authority scroll-follow transition:
+// `STREAM_DELTA` and `KEYBOARD_SPRING` NEVER clear `is_following_tail` even when `at_bottom`
+// is transiently false mid-spring, and NEVER force `is_following_tail = true` when the user
+// intentionally scrolled up to inspect history.
+scroll_follow_next :: (
+  is_following_tail: bool,
+  at_bottom: bool,
+  event_code: u32
+) -> bool #pure #budget(heap_allocs = 0) {
+  if event_code == SCROLL_EVT_USER_SCROLL_UP {
+    return false;
+  }
+  if event_code == SCROLL_EVT_USER_SCROLL_TO_BOTTOM {
+    return true;
+  }
+  if event_code == SCROLL_EVT_USER_DRAG_SETTLE {
+    return ifx at_bottom then true else is_following_tail;
+  }
+  return is_following_tail;
+}
+
+scroll_compute_target_top :: (
+  is_following_tail: bool,
+  current_scroll_top_px: s64,
+  viewport_h_px: s64,
+  keyboard_inset_px: s64,
+  total_h_px: s64
+) -> s64 #effects(traps) #budget(heap_allocs = 0) {
+  safe_kb: s64 = ifx keyboard_inset_px > 0 then keyboard_inset_px else 0; // mutant: equivalent // max(keyboard_inset_px, 0) is identical at keyboard_inset_px == 0
+  vis_h: s64 = ifx viewport_h_px - safe_kb > 1 then viewport_h_px - safe_kb else 1; // mutant: equivalent // max(viewport_h_px - safe_kb, 1) is identical at difference == 1
+  max_scroll: s64 = ifx total_h_px > vis_h then total_h_px - vis_h else 0; // mutant: equivalent // max(total_h_px - vis_h, 0) is identical at equality
+  if is_following_tail {
+    return max_scroll;
+  }
+  if current_scroll_top_px < 0 { // mutant: equivalent // returning 0 at current_scroll_top_px == 0 equals returning current_scroll_top_px
+    return 0;
+  }
+  if current_scroll_top_px > max_scroll { // mutant: equivalent // returning max_scroll at equality equals returning current_scroll_top_px
+    return max_scroll;
+  }
+  return current_scroll_top_px;
+}
+
+#test "Fenwick BIT O(log N) prefix, first_visible, dynamic updates, and 16384-turn scale" {
+  #assert FENWICK_MAX_TURNS == 16384;
+
+  tree8: [9]s64;
+  heights8: [9]s64;
+  for k: 0..<9 {
+    tree8[k] = 99;
+    heights8[k] = 0;
+  }
+  fenwick_clear(tree8[..], -1);
+  #assert tree8[0] == 99;
+  fenwick_clear(tree8[..], 0);
+  #assert tree8[0] == 0 && tree8[1] == 99;
+  fenwick_clear(tree8[0..<4], 8);
+  #assert tree8[3] == 0 && tree8[4] == 99;
+  fenwick_clear(tree8[..], 8);
+  #assert tree8[8] == 0;
+
+  fenwick_update(tree8[0..<8], 8, 1, 10);
+  fenwick_update(tree8[..], 8, 0, 10);
+  fenwick_update(tree8[..], 8, 9, 10);
+  #assert fenwick_total_height(tree8[..], 8) == 0;
+
+  fenwick_set_height(tree8[..], heights8[0..<8], 8, 1, 50);
+  fenwick_set_height(tree8[0..<8], heights8[..], 8, 1, 50);
+  fenwick_set_height(tree8[..], heights8[..], 8, 0, 50);
+  fenwick_set_height(tree8[..], heights8[..], 8, 9, 50);
+  #assert fenwick_total_height(tree8[..], 8) == 0;
+
+  sample := [8]s64.[48, 132, 64, 240, 36, 96, 180, 52];
+  for i: 0..<8 {
+    fenwick_set_height(tree8[..], heights8[..], 8, i + 1, sample[i]);
+  }
+
+  // Guard rails tested on a non-zero populated tree so every OR clause is independently exercised
+  #assert fenwick_prefix(tree8[..], 0, 1) == 0;
+  #assert fenwick_prefix(tree8[..], 1, 1) == 48;
+  #assert fenwick_prefix(tree8[0..<2], 2, 1) == 0;
+  #assert fenwick_prefix(tree8[..], 8, 0) == 0;
+  #assert fenwick_prefix(tree8[..], 8, -3) == 0;
+  #assert fenwick_first_visible(tree8[..], 0, 0) == 0;
+  #assert fenwick_first_visible(tree8[0..<8], 8, 0) == 0;
+
+  running: s64 = 0;
+  for i: 0..<8 {
+    h := sample[i];
+    #assert fenwick_first_visible(tree8[..], 8, running) == i + 1;
+    #assert fenwick_first_visible(tree8[..], 8, running + h - 1) == i + 1;
+    running = running + h;
+    #assert fenwick_prefix(tree8[..], 8, i + 1) == running;
+  }
+  #assert running == 848;
+  #assert fenwick_total_height(tree8[..], 8) == 848;
+  #assert fenwick_prefix(tree8[..], 8, 99) == 848;
+  #assert fenwick_first_visible(tree8[..], 8, -50) == 1;
+  #assert fenwick_first_visible(tree8[..], 8, 848) == 8;
+  #assert fenwick_first_visible(tree8[..], 8, 5000) == 8;
+
+  // Dynamic shrink & clamp-to-1 / height==2 boundaries on collapsible tool burst
+  fenwick_set_height(tree8[..], heights8[..], 8, 4, 44);
+  #assert fenwick_total_height(tree8[..], 8) == 652;
+  fenwick_set_height(tree8[..], heights8[..], 8, 5, 0);
+  #assert heights8[5] == 1 && fenwick_total_height(tree8[..], 8) == 617;
+  fenwick_set_height(tree8[..], heights8[..], 8, 5, 2);
+  #assert heights8[5] == 2 && fenwick_total_height(tree8[..], 8) == 618;
+
+  // Small sizes (1, 2, 6, 7) and 1-px height boundary for scroll_top_px == -1 vs 0
+  tree2: [3]s64;
+  heights2: [3]s64;
+  fenwick_clear(tree2[..], 2);
+  fenwick_clear(heights2[..], 2);
+  fenwick_set_height(tree2[..], heights2[..], 2, 1, 1);
+  fenwick_set_height(tree2[..], heights2[..], 2, 2, 5);
+  #assert fenwick_first_visible(tree2[..], 1, 0) == 1;
+  #assert fenwick_first_visible(tree2[..], 2, -1) == 1;
+  #assert fenwick_first_visible(tree2[..], 2, 0) == 1;
+  #assert fenwick_first_visible(tree2[..], 2, 1) == 2;
+
+  tree6: [7]s64;
+  heights6: [7]s64;
+  fenwick_clear(tree6[..], 6);
+  fenwick_clear(heights6[..], 6);
+  for i: 0..<6 {
+    fenwick_set_height(tree6[..], heights6[..], 6, i + 1, 10);
+  }
+  #assert fenwick_first_visible(tree6[..], 6, 45) == 5;
+  #assert fenwick_first_visible(tree6[..], 6, 55) == 6;
+
+  // size == 3 (overshoot clamp) and size == 9 (non-power-of-two Fenwick bucket [7] != prefix(7))
+  tree9: [10]s64;
+  heights9: [10]s64;
+  fenwick_clear(tree9[..], 9);
+  fenwick_clear(heights9[..], 9);
+  for i: 0..<9 {
+    fenwick_set_height(tree9[..], heights9[..], 9, i + 1, 10);
+  }
+  #assert fenwick_first_visible(tree9[..], 3, 35) == 3;
+  #assert fenwick_first_visible(tree9[..], 9, 25) == 3;
+
+  // Full 16,384-turn virtualized capacity check
+  big_tree: [16385]s64;
+  fenwick_clear(big_tree[..], FENWICK_MAX_TURNS);
+  for t: 1..<(FENWICK_MAX_TURNS + 1) {
+    h: s64 = ifx (t & 1) == 0 then 60 else 40;
+    fenwick_update(big_tree[..], FENWICK_MAX_TURNS, t, h);
+  }
+  #assert fenwick_total_height(big_tree[..], FENWICK_MAX_TURNS) == 819200;
+  #assert fenwick_first_visible(big_tree[..], FENWICK_MAX_TURNS, 0) == 1;
+  #assert fenwick_first_visible(big_tree[..], FENWICK_MAX_TURNS, 40) == 2;
+  #assert fenwick_first_visible(big_tree[..], FENWICK_MAX_TURNS, 819159) == 16384;
+  #assert fenwick_first_visible(big_tree[..], FENWICK_MAX_TURNS, 819200) == 16384;
+}
+
+#test "scroll_follow_next separates user intent from viewport geometry across keyboard springs" {
+  #assert scroll_follow_next(true, false, SCROLL_EVT_KEYBOARD_SPRING);
+  #assert scroll_follow_next(true, false, SCROLL_EVT_STREAM_DELTA);
+  #assert !scroll_follow_next(false, true, SCROLL_EVT_KEYBOARD_SPRING);
+  #assert !scroll_follow_next(false, true, SCROLL_EVT_STREAM_DELTA);
+  #assert !scroll_follow_next(true, true, SCROLL_EVT_USER_SCROLL_UP);
+  #assert scroll_follow_next(false, false, SCROLL_EVT_USER_SCROLL_TO_BOTTOM);
+  #assert scroll_follow_next(false, true, SCROLL_EVT_USER_DRAG_SETTLE);
+  #assert !scroll_follow_next(false, false, SCROLL_EVT_USER_DRAG_SETTLE);
+  #assert scroll_follow_next(true, false, SCROLL_EVT_USER_DRAG_SETTLE);
+
+  // `scroll_is_at_bottom` exact unit boundaries (`viewport == 1`, `viewport == 2`, `threshold == -1/0/1`)
+  #assert scroll_is_at_bottom(200, 800, 1000, 0);
+  #assert !scroll_is_at_bottom(199, 800, 1000, 0);
+  #assert !scroll_is_at_bottom(199, 800, 1000, -1);
+  #assert scroll_is_at_bottom(199, 800, 1000, 1);
+  #assert scroll_is_at_bottom(9, 1, 10, 0);
+  #assert scroll_is_at_bottom(8, 2, 10, 0);
+  #assert !scroll_is_at_bottom(8, 1, 10, 0);
+  #assert scroll_is_at_bottom(9, 0, 10, 0);
+  #assert !scroll_is_at_bottom(8, 0, 10, 0);
+
+  // `scroll_compute_target_top` exact unit boundaries (`kb == -1/0/1`, `vis_h == 1/2`, `scroll == -1/0/1`)
+  #assert scroll_compute_target_top(true, 200, 800, 0, 1000) == 200;
+  #assert scroll_compute_target_top(true, 200, 800, 1, 1000) == 201;
+  #assert scroll_compute_target_top(true, 200, 800, 336, 1000) == 536;
+  #assert scroll_compute_target_top(true, 0, 800, -20, 1000) == 200;
+  #assert scroll_compute_target_top(true, 0, 10, 8, 10) == 8;
+  #assert scroll_compute_target_top(true, 0, 10, 9, 10) == 9;
+  #assert scroll_compute_target_top(true, 0, 10, 20, 10) == 9;
+  #assert scroll_compute_target_top(true, 0, 800, 0, 500) == 0;
+  #assert scroll_compute_target_top(false, 140, 800, 336, 1000) == 140;
+  #assert scroll_compute_target_top(false, -1, 800, 0, 1000) == 0;
+  #assert scroll_compute_target_top(false, 0, 800, 0, 1000) == 0;
+  #assert scroll_compute_target_top(false, 1, 800, 0, 1000) == 1;
+  #assert scroll_compute_target_top(false, 900, 800, 0, 1000) == 200;
+}
+
+#forall "Fenwick prefix & first_visible match linear scan and scroll_follow_next preserves intent" h0: 1..<5, h1: 1..<5, h2: 1..<5, h3: 1..<5, probe_i: 0..<18 {
+  tree: [5]s64;
+  fenwick_clear(tree[..], 4);
+  hs := [4]s64.[cast(s64)(h0 * 10), cast(s64)(h1 * 10), cast(s64)(h2 * 10), cast(s64)(h3 * 10)];
+  lin_sum: s64 = 0;
+  for k: 0..<4 {
+    fenwick_update(tree[..], 4, k + 1, hs[k]);
+    lin_sum = lin_sum + hs[k];
+    #assert fenwick_prefix(tree[..], 4, k + 1) == lin_sum;
+  }
+
+  probe_px: s64 = cast(s64)(probe_i * 11);
+  expected_idx := 4;
+  acc: s64 = 0;
+  found := false;
+  for k: 0..<4 {
+    acc = acc + hs[k];
+    if !found && probe_px < acc {
+      expected_idx = k + 1;
+      found = true;
+    }
+  }
+  #assert fenwick_first_visible(tree[..], 4, probe_px) == expected_idx;
+
+  #assert scroll_follow_next(true, false, SCROLL_EVT_STREAM_DELTA) == true;
+  #assert scroll_follow_next(false, true, SCROLL_EVT_STREAM_DELTA) == false;
+  #assert scroll_follow_next(true, false, SCROLL_EVT_KEYBOARD_SPRING) == true;
+  #assert scroll_follow_next(false, true, SCROLL_EVT_KEYBOARD_SPRING) == false;
+}

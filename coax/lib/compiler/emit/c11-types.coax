@@ -1869,7 +1869,13 @@ ETY_layout_report :: (
   for sd: structs {
     d := nodes[sd];
     t := types[d.type];
-    ERT_puts(out, ifx d.origin != 0 then t.name else d.name);
+    raw_nm := ifx d.origin != 0 then t.name else d.name;
+    if raw_nm.count > 6 && raw_nm[0..<6] == "__Opt_" {
+      ERT_puts(out, raw_nm[6..<raw_nm.count]);
+      ERT_put_byte(out, 63);
+    } else {
+      ERT_puts(out, raw_nm);
+    }
     ERT_puts(out, "  size ");
     ERT_put_s64(out, cast(s64)t.size);
     ERT_puts(out, "  align ");
@@ -2715,6 +2721,16 @@ ETY_emit_debug_map :: (
   out[0] = ERT_Buf.{bytes = out_raw[..]}; sc[0] = ERT_Buf.{bytes = sc_raw[..]};
   #assert ETY_layout_report(out[..], sc[..], ts[..], ns[..], l_structs[..], e2[0..<0], l_all[..]);
   #assert cast(string)out[0].bytes[0..<out[0].len] == "ValS(u8)  size 3  align 1\n       0     2  (padding)\n       2     1  v: u8\n";
+  saved_t18_nm := ts[18].name;
+  ts[18].name = "__Opt_B";
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; sc[0] = ERT_Buf.{bytes = sc_raw[..]};
+  #assert ETY_layout_report(out[..], sc[..], ts[..], ns[..], l_structs[..], e2[0..<0], l_all[..]);
+  #assert out[0].bytes[0] == 'B' && out[0].bytes[1] == '?';
+  ts[18].name = "__Opt_";
+  out[0] = ERT_Buf.{bytes = out_raw[..]}; sc[0] = ERT_Buf.{bytes = sc_raw[..]};
+  #assert ETY_layout_report(out[..], sc[..], ts[..], ns[..], l_structs[..], e2[0..<0], l_all[..]);
+  #assert cast(string)out[0].bytes[0..<6] == "__Opt_";
+  ts[18].name = saved_t18_nm;
   tiny[0] = ERT_Buf.{bytes = tiny_raw[0..<1]};
   #assert !ETY_layout_report(tiny[..], sc[..], ts[..], ns[..], l_structs[..], e2[0..<0], l_all[..]);
   out[0] = ERT_Buf.{bytes = out_raw[..]}; tiny[0] = ERT_Buf.{bytes = tiny_raw[0..<1]};

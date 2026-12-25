@@ -1,0 +1,214 @@
+// Bounded zero-allocation ring-buffer Channel(T) with explicit backpressure
+// and graceful close/drain semantics for Effect-in-Coax (#15078).
+#module "coax.effect.channel";
+#authority;
+
+ChanStatus :: enum u8 {
+  ok = 0;
+  bad_state = 1;
+  empty = 2;
+  full = 3;
+  closed = 4;
+}
+
+ChannelState :: struct {
+  initialized: bool;
+  closed: bool;
+  head: int;
+  tail: int;
+  count: int;
+  enqueued: u64;
+  dequeued: u64;
+  backpressure_hits: u64;
+}
+
+Channel :: struct($T: copyable) {
+  buf: [] $T;
+  state: [] ChannelState;
+}
+
+ChanRecv :: struct($T: copyable) {
+  status: ChanStatus;
+  value: $T;
+}
+
+chan_valid :: (ch: Channel($T: copyable)) -> bool #effects(reads, traps) {
+  if ch.state.count != 1 || !ch.state[0].initialized || ch.buf.count < 1 {
+    return false;
+  }
+  st := ch.state[0];
+  return st.count >= 0 && st.count <= ch.buf.count
+      && st.head >= 0 && st.head < ch.buf.count
+      && st.tail >= 0 && st.tail < ch.buf.count;
+}
+
+chan_init :: (buf: [] $T: copyable, state: [] ChannelState) -> Channel($T) #effects(writes, traps) {
+  if state.count == 1 && buf.count >= 1 {
+    state[0] = ChannelState.{initialized = true};
+  } else if state.count == 1 {
+    state[0] = ChannelState.{initialized = false};
+  }
+  return Channel.{buf = buf, state = state};
+}
+
+chan_cap :: (ch: Channel($T: copyable)) -> int #effects(reads, traps) {
+  if !chan_valid(ch) { return 0; }
+  return ch.buf.count;
+}
+
+chan_len :: (ch: Channel($T: copyable)) -> int #effects(reads, traps) {
+  if !chan_valid(ch) { return -1; }
+  return ch.state[0].count;
+}
+
+chan_is_empty :: (ch: Channel($T: copyable)) -> bool #effects(reads, traps) {
+  if !chan_valid(ch) { return true; }
+  return ch.state[0].count == 0;
+}
+
+chan_is_full :: (ch: Channel($T: copyable)) -> bool #effects(reads, traps) {
+  if !chan_valid(ch) { return false; }
+  return ch.state[0].count == ch.buf.count;
+}
+
+chan_is_closed :: (ch: Channel($T: copyable)) -> bool #effects(reads, traps) {
+  if !chan_valid(ch) { return true; }
+  return ch.state[0].closed;
+}
+
+chan_close :: (ch: Channel($T: copyable)) -> ChanStatus #effects(reads, writes, traps) {
+  if !chan_valid(ch) { return ChanStatus.bad_state; }
+  ch.state[0].closed = true;
+  return ChanStatus.ok;
+}
+
+// Non-blocking bounded send: refuses closed channels with `closed`, refuses full
+// channels with `full` (recording `backpressure_hits`), and never overwrites unread items.
+chan_try_send :: (ch: Channel($T: copyable), item: $T) -> ChanStatus #effects(reads, writes, traps) {
+  if !chan_valid(ch) { return ChanStatus.bad_state; }
+  if ch.state[0].closed { return ChanStatus.closed; }
+  cap := ch.buf.count;
+  if ch.state[0].count >= cap { // mutant: equivalent (chan_valid bounds count <= cap so count == cap and count >= cap coincide)
+    ch.state[0].backpressure_hits = add_sat(ch.state[0].backpressure_hits, cast(u64) 1);
+    return ChanStatus.full;
+  }
+  t := ch.state[0].tail;
+  ch.buf[t] = item;
+  ch.state[0].tail = ifx t + 1 == cap then 0 else t + 1;
+  ch.state[0].count += 1;
+  ch.state[0].enqueued = add_sat(ch.state[0].enqueued, cast(u64) 1);
+  return ChanStatus.ok;
+}
+
+// Non-blocking receive: drains buffered FIFO items even after `chan_close`,
+// returning `closed` once the closed channel is completely drained.
+chan_try_recv :: (ch: Channel($T: copyable), fallback: $T) -> ChanRecv($T) #effects(reads, writes, traps) {
+  if !chan_valid(ch) {
+    return ChanRecv.{status = ChanStatus.bad_state, value = fallback};
+  }
+  if ch.state[0].count == 0 {
+    st := ifx ch.state[0].closed then ChanStatus.closed else ChanStatus.empty;
+    return ChanRecv.{status = st, value = fallback};
+  }
+  cap := ch.buf.count;
+  h := ch.state[0].head;
+  val := ch.buf[h];
+  ch.state[0].head = ifx h + 1 == cap then 0 else h + 1;
+  ch.state[0].count -= 1;
+  ch.state[0].dequeued = add_sat(ch.state[0].dequeued, cast(u64) 1);
+  return ChanRecv.{status = ChanStatus.ok, value = val};
+}
+
+// ---- checks
+
+#forall "Channel preserves strict FIFO order across wrap-around, backpressure, and close-drain" rounds: 1..<6, push_per_round: 1..<5 {
+  buf: [3] s64;
+  st: [1] ChannelState;
+  ch := chan_init(buf[..], st[..]);
+  #assert chan_cap(ch) == 3 && chan_is_empty(ch) && !chan_is_full(ch) && !chan_is_closed(ch);
+
+  next_in: s64 = 1;
+  next_out: s64 = 1;
+  expected_bp: u64 = 0;
+
+  for r: 0..<rounds {
+    for p: 0..<push_per_round {
+      rc := chan_try_send(ch, next_in);
+      if rc == ChanStatus.ok {
+        next_in += 1;
+      } else {
+        #assert rc == ChanStatus.full && chan_is_full(ch) && chan_len(ch) == 3;
+        expected_bp += 1;
+      }
+    }
+    // Pop up to 2 items per round to force ring wrap-around
+    for d: 0..<2 {
+      rv := chan_try_recv(ch, -1);
+      if rv.status == ChanStatus.ok {
+        #assert rv.value == next_out;
+        next_out += 1;
+      } else {
+        #assert rv.status == ChanStatus.empty && rv.value == -1;
+      }
+    }
+  }
+
+  #assert st[0].backpressure_hits == expected_bp;
+  #assert chan_close(ch) == ChanStatus.ok && chan_is_closed(ch);
+  #assert chan_try_send(ch, 999) == ChanStatus.closed;
+
+  // Drain any remaining buffered items in exact FIFO order, then observe closed
+  while next_out < next_in {
+    rv := chan_try_recv(ch, -1);
+    #assert rv.status == ChanStatus.ok && rv.value == next_out;
+    next_out += 1;
+  }
+  #assert st[0].enqueued == st[0].dequeued && chan_len(ch) == 0;
+  done_rv := chan_try_recv(ch, -99);
+  #assert done_rv.status == ChanStatus.closed && done_rv.value == -99;
+}
+
+#test "Channel rejects malformed backing slices and corrupted ring indices" {
+  buf: [2] s64;
+  st: [1] ChannelState;
+  two_st: [2] ChannelState;
+
+  // Pre-dirty st[0].initialized = true so chan_init's false branch is verified
+  st[0].initialized = true;
+  bad1 := chan_init(buf[0..<0], st[..]);
+  #assert !st[0].initialized && !chan_valid(bad1) && chan_cap(bad1) == 0 && chan_len(bad1) == -1;
+  #assert chan_is_empty(bad1) && !chan_is_full(bad1) && chan_is_closed(bad1);
+  #assert chan_close(bad1) == ChanStatus.bad_state && chan_try_send(bad1, 1) == ChanStatus.bad_state;
+  #assert chan_try_recv(bad1, -7).status == ChanStatus.bad_state && chan_try_recv(bad1, -7).value == -7;
+
+  bad2 := chan_init(buf[..], two_st[..]);
+  #assert !chan_valid(bad2) && chan_cap(bad2) == 0;
+  empty_st_b: [1] ChannelState;
+  bad3 := chan_init(buf[..], empty_st_b[0..<0]);
+  #assert !chan_valid(bad3);
+
+  // Verify chan_valid rejects out-of-range count, head, and tail
+  ch := chan_init(buf[..], st[..]);
+  #assert chan_valid(ch);
+  st[0].count = -1; #assert !chan_valid(ch);
+  st[0].count = 3;  #assert !chan_valid(ch);
+  st[0].count = 0;
+  st[0].head = -1;  #assert !chan_valid(ch);
+  st[0].head = 2;   #assert !chan_valid(ch);
+  st[0].head = 0;
+  st[0].tail = -1;  #assert !chan_valid(ch);
+  st[0].tail = 2;   #assert !chan_valid(ch);
+  st[0].tail = 0;
+  #assert chan_valid(ch);
+
+  // Capacity-1 channel wrap-around (0 -> 0 on every push/pop)
+  b1: [1] s64;
+  st1: [1] ChannelState;
+  ch1 := chan_init(b1[..], st1[..]);
+  #assert chan_try_send(ch1, 11) == ChanStatus.ok && !chan_is_empty(ch1) && chan_is_full(ch1) && st1[0].tail == 0;
+  #assert chan_try_send(ch1, 22) == ChanStatus.full && st1[0].backpressure_hits == 1;
+  r1 := chan_try_recv(ch1, -1);
+  #assert r1.status == ChanStatus.ok && r1.value == 11 && st1[0].head == 0 && chan_is_empty(ch1);
+  st1[0].count = 2; // invalid count != 0 still treated as empty/closed on invalid handle
+  #assert chan_is_empty(ch1);
+}

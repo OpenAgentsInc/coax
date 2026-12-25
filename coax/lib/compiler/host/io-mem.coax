@@ -251,6 +251,8 @@ HSL_Unit :: struct {
   export_cnt:    int;
   pkg_off:       int;
   pkg_cnt:       int;
+  hop_off:       int;
+  hop_cnt:       int;
   blank_off:     int;
   blank_cnt:     int;
   begin_off:     int;
@@ -520,7 +522,8 @@ HIO_require :: (ar: [] HIO_Alloc, fld: int, have: int, want: int) -> bool #effec
 HIO_bytes :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, n: int) -> [] u8 #effects(reads, writes, traps) {
   if n <= 0 { return mem.bytes[0..<0]; }
   end := ar[0].byte_pos + n;
-  if end > mem.bytes.count { HIO_ask_grow(ar, CDRV_F_BYTES, end); return mem.bytes[0..<0]; }
+  if end + 8 > mem.bytes.count { HIO_ask_grow(ar, CDRV_F_BYTES, end + 8); return mem.bytes[0..<0]; }
+  for g: 0..<8 { mem.bytes[end + g] = 0; }
   s := mem.bytes[ar[0].byte_pos ..< end];
   ar[0].byte_pos = end;
   return s;
@@ -714,15 +717,21 @@ HIO_read_file :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, path: string) -> HIO_OptS
   if path.count == 0 { return HIO_OptStr.{}; }
   pb := HIO_str_to_bytes(mem, ar, path);
   if ar[0].need_grow { return HIO_OptStr.{}; }
-  rem := mem.bytes.count - ar[0].byte_pos;
+  rem := mem.bytes.count - ar[0].byte_pos - 8;
+  if rem < 0 {
+    HIO_ask_grow(ar, CDRV_F_BYTES, ar[0].byte_pos + 4096);
+    return HIO_OptStr.{};
+  }
   got := cxhost_read_bytes(pb, mem.bytes[ar[0].byte_pos ..< mem.bytes.count]);
   if got < 0 { return HIO_OptStr.{}; }
   if got > rem {
     HIO_ask_grow(ar, CDRV_F_BYTES, ar[0].byte_pos + cast(int)got + 4096);
     return HIO_OptStr.{};
   }
-  s := cast(string)mem.bytes[ar[0].byte_pos ..< ar[0].byte_pos + cast(int)got];
-  ar[0].byte_pos += cast(int)got;
+  end_pos := ar[0].byte_pos + cast(int)got;
+  for g: 0..<8 { mem.bytes[end_pos + g] = 0; }
+  s := cast(string)mem.bytes[ar[0].byte_pos ..< end_pos];
+  ar[0].byte_pos = end_pos + 8;
   return HIO_OptStr.{ok = true, val = s};
 }
 

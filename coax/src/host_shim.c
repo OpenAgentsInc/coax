@@ -1122,6 +1122,17 @@ int64_t cxhost_list_dir_bytes(coax_rv_u8 dir, int32_t recursive, coax_v_u8 names
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
       if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+      if (recursive && (strcmp(de->d_name, ".git") == 0 || strcmp(de->d_name, ".coax-store") == 0 ||
+                        strcmp(de->d_name, "node_modules") == 0 || strcmp(de->d_name, "target") == 0)) continue;
+      if (recursive == 2 && (de->d_name[0] == '.' || strcmp(de->d_name, "tests") == 0 ||
+                             strcmp(de->d_name, "bootstrap") == 0 || strcmp(de->d_name, "books") == 0 ||
+                             strcmp(de->d_name, "bin") == 0 || strcmp(de->d_name, "dist") == 0)) continue;
+#ifdef DT_REG
+      if (recursive == 2 && de->d_type == DT_REG) {
+        size_t dl = strlen(de->d_name);
+        if (dl < 6 || memcmp(de->d_name + dl - 5, ".coax", 5) != 0) continue;
+      }
+#endif
       char full[CXHOST_PATH_MAX];
       int fl = snprintf(full, sizeof(full), "%s/%s", q[qi], de->d_name);
       if (fl <= 0 || fl >= (int)sizeof(full)) continue;
@@ -1439,6 +1450,7 @@ int32_t cxhost_run_batch_procs(coax_rv_u8 exe, coax_rv_u8 args_blob, coax_rv_s64
       (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
       slots[si].pid = cpid; slots[si].fd = pfd[0]; slots[si].item = idx;
       slots[si].start_ns = cxhost_clock_monotonic(); slots[si].len = 0;
+      if (slots[si].buf) memset(slots[si].buf, 0, 8u);
       live++;
     }
     if (live == 0) break;
@@ -1455,10 +1467,10 @@ int32_t cxhost_run_batch_procs(coax_rv_u8 exe, coax_rv_u8 args_blob, coax_rv_s64
           if (s->len + (size_t)n > s->cap) {
             size_t nc = s->cap ? s->cap * 2 : 256;
             while (nc < s->len + (size_t)n) nc *= 2;
-            uint8_t *nb = (uint8_t *)realloc(s->buf, nc);
-            if (nb) { s->buf = nb; s->cap = nc; }
+            uint8_t *nb = (uint8_t *)realloc(s->buf, nc + 8u);
+            if (nb) { memset(nb + s->len, 0, (nc - s->len) + 8u); s->buf = nb; s->cap = nc; }
           }
-          if (s->buf && s->len + (size_t)n <= s->cap) { memcpy(s->buf + s->len, tmp, (size_t)n); s->len += (size_t)n; }
+          if (s->buf && s->len + (size_t)n <= s->cap) { memcpy(s->buf + s->len, tmp, (size_t)n); s->len += (size_t)n; memset(s->buf + s->len, 0, 8u); }
         } else if (n == 0) { close(s->fd); s->fd = -1; break; }
         else if (errno == EINTR) continue;
         else break;
@@ -1477,7 +1489,7 @@ int32_t cxhost_run_batch_procs(coax_rv_u8 exe, coax_rv_u8 args_blob, coax_rv_s64
         if (w == s->pid) {
           while (s->fd >= 0) {
             ssize_t n = read(s->fd, tmp, sizeof(tmp));
-            if (n > 0 && s->buf && s->len + (size_t)n <= s->cap) { memcpy(s->buf + s->len, tmp, (size_t)n); s->len += (size_t)n; }
+            if (n > 0 && s->buf && s->len + (size_t)n <= s->cap) { memcpy(s->buf + s->len, tmp, (size_t)n); s->len += (size_t)n; memset(s->buf + s->len, 0, 8u); }
             else { close(s->fd); s->fd = -1; break; }
           }
           int64_t *r = results_out.data + s->item * 5;
@@ -1628,14 +1640,15 @@ static coax_t_CDRV_HostMem g_cxhost_active_mem[2];
 #ifndef MAP_NORESERVE
 #define MAP_NORESERVE 0
 #endif
+#define CXHOST_BUF_GUARD_BYTES 8u
 static void *cx_valloc(size_t n, size_t esz) {
-  size_t len = ((n * esz) + 4095u) & ~(size_t)4095u;
+  size_t len = ((n * esz) + CXHOST_BUF_GUARD_BYTES + 4095u) & ~(size_t)4095u;
   void *p = mmap(NULL, len ? len : 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   return p == MAP_FAILED ? NULL : p;
 }
 static void cx_vfree(void *p, size_t n, size_t esz) {
   if (!p) return;
-  size_t len = ((n * esz) + 4095u) & ~(size_t)4095u;
+  size_t len = ((n * esz) + CXHOST_BUF_GUARD_BYTES + 4095u) & ~(size_t)4095u;
   (void)munmap(p, len ? len : 4096u);
 }
 
@@ -1643,7 +1656,7 @@ void cxhost_zero_field(int32_t idx, int32_t fld) {
   int m = (idx == 0) ? 0 : 1;
   if (fld < 0 || fld >= 205 || !g_cxhost_raw[m][fld].data) return;
   if (!g_cxhost_dirty[m][fld]) { g_cxhost_dirty[m][fld] = 1; return; }
-  size_t raw_len = (size_t)g_cxhost_raw[m][fld].count * k_cdrv_esz[fld];
+  size_t raw_len = (size_t)g_cxhost_raw[m][fld].count * k_cdrv_esz[fld] + CXHOST_BUF_GUARD_BYTES;
   size_t len = (raw_len + 4095u) & ~(size_t)4095u;
   (void)mmap(g_cxhost_raw[m][fld].data, len ? len : 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0);
 }
@@ -1689,6 +1702,7 @@ int main(int argc, char **argv) {
     else if (rc == -103) rc = CDRV_run_frontend(mem0, mem1, (coax_v_s64){grow, 3});
     else if (rc == -104) rc = CDRV_run_check_test(mem0, mem1, (coax_v_s64){grow, 3});
     else if (rc == -105) rc = CDRV_run_build(mem0, mem1, (coax_v_s64){grow, 3});
+    else if (rc == -106) rc = CDRV_run_inspect(mem0, mem1, (coax_v_s64){grow, 3});
     if (rc != -99) return (int)rc;
     int m = (grow[0] == 0) ? 0 : 1, f = (int)grow[1];
     if (f < 0 || f >= 205) return 1;

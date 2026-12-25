@@ -1,0 +1,87 @@
+// Focused suite 6/7 (freestanding WASM + C11 + AST parity): unboxed #fails(ErrA | ErrB) +
+// zero-alloc #transaction state restoration on early `?`, `try`, and `err(...)` (#15078, §2.1.C).
+
+ErrInsufficient :: struct { requested: s64; balance: s64; }
+ErrEpochStale :: struct { got_epoch: u32; expected_epoch: u32; }
+
+debit_pool :: (pool: [] s64, amount: s64) -> s64 #fails(ErrInsufficient) #effects(reads, writes, traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  if amount > pool[0] {
+    return err(ErrInsufficient.{requested = amount, balance = pool[0]});
+  }
+  pool[0] -= amount;
+  return ok(pool[0]);
+}
+
+check_epoch_gate :: (got: u32, want: u32) -> u32 #fails(ErrEpochStale) #effects(traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  if got != want {
+    return err(ErrEpochStale.{got_epoch = got, expected_epoch = want});
+  }
+  return ok(got);
+}
+
+settle_ledger_tx :: (
+  pool: [] s64,
+  audit: [] s64,
+  amount: s64,
+  got_ep: u32,
+  want_ep: u32
+) -> s64 #fails(ErrInsufficient | ErrEpochStale) #effects(reads, writes, traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  left: s64;
+  ep: u32;
+  #transaction {
+    audit[0] += 1;
+    audit[1] += amount;
+    left = debit_pool(pool, amount)?;
+    ep = try check_epoch_gate(got_ep, want_ep);
+    audit[0] += cast(s64)ep;
+  }
+  return ok(left + audit[0] + audit[1]);
+}
+
+wasm_suite_verify :: () -> s32 #export_c #effects(reads, writes, traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  pool := [1]s64.[200];
+  audit := [2]s64.[10, 5];
+
+  // Insufficient funds rolls back audit[0], audit[1], and pool[0]
+  r1 := settle_ledger_tx(pool[..], audit[..], 250, 4, 4);
+  ok1 := false;
+  switch r1 {
+    case ok(v) { _ = v; return 1; }
+    case err(e) {
+      switch e {
+        case ErrInsufficient(ins) { ok1 = (ins.requested == 250 && ins.balance == 200); }
+        case ErrEpochStale(st) { _ = st; return 2; }
+      }
+    }
+  }
+  if !ok1 || pool[0] != 200 || audit[0] != 10 || audit[1] != 5 { return 3; }
+
+  // Stale epoch after debit_pool rolls back pool[0] AND audit[0..2]
+  r2 := settle_ledger_tx(pool[..], audit[..], 60, 3, 4);
+  ok2 := false;
+  switch r2 {
+    case ok(v) { _ = v; return 4; }
+    case err(e) {
+      switch e {
+        case ErrInsufficient(ins) { _ = ins; return 5; }
+        case ErrEpochStale(st) { ok2 = (st.got_epoch == 3 && st.expected_epoch == 4); }
+      }
+    }
+  }
+  if !ok2 || pool[0] != 200 || audit[0] != 10 || audit[1] != 5 { return 6; }
+
+  // Commit path succeeds with 0 heap allocations
+  c1 := try! settle_ledger_tx(pool[..], audit[..], 60, 4, 4);
+  // left = 140, audit[0] = 10 + 1 + 4 = 15, audit[1] = 65 -> c1 = 220
+  if c1 != 220 || pool[0] != 140 || audit[0] != 15 || audit[1] != 65 { return 7; }
+
+  // Exact boundary amount == pool[0] (140 == 140)
+  c2 := try! settle_ledger_tx(pool[..], audit[..], 140, 4, 4);
+  // left = 0, audit[0] = 20, audit[1] = 205 -> c2 = 225
+  if c2 != 225 || pool[0] != 0 || audit[0] != 20 || audit[1] != 205 { return 8; }
+  return 0;
+}
+
+#test "unboxed #fails union + zero-alloc #transaction restores mutated slices on both error arms" #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  #assert wasm_suite_verify() == 0;
+}

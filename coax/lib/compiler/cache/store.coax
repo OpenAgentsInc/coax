@@ -1,0 +1,845 @@
+// Sealed "CXST01" .coax-store append-only framed packfile & untrusted .idx hint (#15078).
+// Every lookup verifies the pack SHA-256 seal footer and per-frame SHA-256 digest;
+// torn or truncated writes on pack.cxst or pack.idx recover cleanly to the last intact frame.
+#load "../../crypto/sha256-kernel.coax";
+#authority;
+
+CXST_HEADER_LEN :: 8;
+CXST_FRAME_HDR  :: 12;
+CXST_HASH_LEN   :: 32;
+CXST_FOOTER_LEN :: 56;
+CXST_IDX_HDR    :: 56;
+CXST_IDX_ROW    :: 24;
+CXST_MIN_FRAME  :: 45;
+CXST_MAX_KEY    :: 512;
+CXST_MAX_VAL    :: 8192;
+CXST_MAX_FRAMES :: 1048576;
+
+CXST_MAGIC        :: "CXST01\x00\x01";
+CXST_FRAME_MAGIC  :: "FM01";
+CXST_FOOTER_MAGIC :: "CXFT01\x00\x01";
+CXST_IDX_MAGIC    :: "CXIX01\x00\x01";
+
+CXST_OpenResult :: struct {
+  ok:          bool;
+  seal_valid:  bool;
+  repaired:    bool;
+  valid_end:   int;
+  total_len:   int;
+  frame_count: int;
+}
+
+CXST_FrameView :: struct {
+  ok:        bool;
+  key_off:   int;
+  key_len:   int;
+  val_off:   int;
+  val_len:   int;
+  next_off:  int;
+}
+
+CXST_LookupResult :: struct {
+  found:     bool;
+  seal_ok:   bool;
+  used_idx:  bool;
+  idx_stale: bool;
+  val_off:   int;
+  val_len:   int;
+}
+
+CXST_put_u32_le :: (buf: [] u8, off: int, v: u32) #effects(writes, traps) {
+  buf[off]     = cast,trunc(u8)v;
+  buf[off + 1] = cast,trunc(u8)(v >> 8);
+  buf[off + 2] = cast,trunc(u8)(v >> 16);
+  buf[off + 3] = cast,trunc(u8)(v >> 24);
+}
+
+CXST_get_u32_le :: (s: string, off: int) -> u32 #effects(reads, traps) {
+  b0 := cast(u32)s[off];
+  b1 := cast(u32)s[off + 1] << 8;
+  b2 := cast(u32)s[off + 2] << 16;
+  b3 := cast(u32)s[off + 3] << 24;
+  return b0 | b1 | b2 | b3;
+}
+
+CXST_put_u64_le :: (buf: [] u8, off: int, v: u64) #effects(writes, traps) {
+  CXST_put_u32_le(buf, off, cast,trunc(u32)v);
+  CXST_put_u32_le(buf, off + 4, cast,trunc(u32)(v >> 32));
+}
+
+CXST_get_u64_le :: (s: string, off: int) -> u64 #effects(reads, traps) {
+  lo := cast(u64)CXST_get_u32_le(s, off);
+  hi := cast(u64)CXST_get_u32_le(s, off + 4);
+  return lo | (hi << 32);
+}
+
+CXST_put_digest :: (buf: [] u8, off: int, d: S_Digest) #effects(reads, writes, traps) {
+  for i: 0..<8 {
+    w := d.words[i];
+    at := off + i * 4;
+    buf[at]     = cast,trunc(u8)(w >> 24);
+    buf[at + 1] = cast,trunc(u8)(w >> 16);
+    buf[at + 2] = cast,trunc(u8)(w >> 8);
+    buf[at + 3] = cast,trunc(u8)w;
+  }
+}
+
+CXST_match_digest :: (s: string, off: int, d: S_Digest) -> bool #effects(reads, traps) {
+  if d.error != 0 { return false; } // mutant: equivalent (S_hash over bounded in-memory slices has length <= 2^31 < 2^61)
+  diff: u32 = 0;
+  for i: 0..<8 {
+    w := d.words[i];
+    at := off + i * 4;
+    got := (cast(u32)s[at] << 24) | (cast(u32)s[at + 1] << 16) | (cast(u32)s[at + 2] << 8) | cast(u32)s[at + 3];
+    diff = diff | (got ^ w);
+  }
+  return diff == 0;
+}
+
+CXST_fnv64 :: (key: string) -> u64 #effects(reads, writes, traps) {
+  h: u64 = 14695981039346656037;
+  for i: 0..<key.count {
+    h = mul_wrap(h ^ cast(u64)key[i], 1099511628211);
+  }
+  return h;
+}
+
+CXST_write_footer :: (buf: [] u8, valid_end: int, frame_count: int) -> int #export_c #effects(reads, writes, traps) {
+  if valid_end < CXST_HEADER_LEN || frame_count < 0 || buf.count - valid_end < CXST_FOOTER_LEN {
+    return 0;
+  }
+  for i: 0..<CXST_HEADER_LEN {
+    buf[valid_end + i] = CXST_FOOTER_MAGIC[i];
+  }
+  CXST_put_u64_le(buf, valid_end + 8, cast(u64)valid_end);
+  CXST_put_u64_le(buf, valid_end + 16, cast(u64)frame_count);
+  seal := S_hash(cast(string)buf[0 ..< valid_end + 24]);
+  CXST_put_digest(buf, valid_end + 24, seal);
+  return valid_end + CXST_FOOTER_LEN;
+}
+
+CXST_init_empty :: (buf: [] u8) -> int #export_c #effects(reads, writes, traps) {
+  if buf.count < CXST_HEADER_LEN + CXST_FOOTER_LEN { return 0; }
+  for i: 0..<CXST_HEADER_LEN { buf[i] = CXST_MAGIC[i]; }
+  return CXST_write_footer(buf, CXST_HEADER_LEN, 0);
+}
+
+CXST_verify_seal :: (raw: string, out_valid_end: [] int, out_frames: [] int) -> bool #export_c #effects(reads, writes, traps) {
+  if out_valid_end.count < 1 || out_frames.count < 1 { return false; }
+  if raw.count < CXST_HEADER_LEN + CXST_FOOTER_LEN { return false; }
+  if raw[0..<CXST_HEADER_LEN] != CXST_MAGIC { return false; }
+  fpos := raw.count - CXST_FOOTER_LEN;
+  if raw[fpos ..< fpos + 8] != CXST_FOOTER_MAGIC { return false; }
+  vend_u := CXST_get_u64_le(raw, fpos + 8);
+  fcnt_u := CXST_get_u64_le(raw, fpos + 16);
+  if vend_u != cast(u64)fpos || fcnt_u > cast(u64)CXST_MAX_FRAMES { return false; }
+  seal := S_hash(raw[0 ..< fpos + 24]);
+  if !CXST_match_digest(raw, fpos + 24, seal) { return false; }
+  out_valid_end[0] = fpos;
+  out_frames[0] = cast(int)fcnt_u;
+  return true;
+}
+
+CXST_verify_frame_at :: (raw: string, limit: int, off: int) -> CXST_FrameView #export_c #effects(reads, writes, traps) {
+  if off < CXST_HEADER_LEN || limit > raw.count || limit - off < CXST_MIN_FRAME {
+    return CXST_FrameView.{};
+  }
+  if raw[off ..< off + 4] != CXST_FRAME_MAGIC { return CXST_FrameView.{}; }
+  klen_u := CXST_get_u32_le(raw, off + 4);
+  vlen_u := CXST_get_u32_le(raw, off + 8);
+  if klen_u == 0 || klen_u > cast(u32)CXST_MAX_KEY || vlen_u > cast(u32)CXST_MAX_VAL {
+    return CXST_FrameView.{};
+  }
+  klen := cast(int)klen_u;
+  vlen := cast(int)vlen_u;
+  body_len := CXST_FRAME_HDR + klen + vlen;
+  if limit - off - CXST_HASH_LEN < body_len { return CXST_FrameView.{}; }
+  hash_off := off + body_len;
+  d := S_hash(raw[off ..< hash_off]);
+  if !CXST_match_digest(raw, hash_off, d) { return CXST_FrameView.{}; }
+  return CXST_FrameView.{
+    ok = true,
+    key_off = off + CXST_FRAME_HDR,
+    key_len = klen,
+    val_off = off + CXST_FRAME_HDR + klen,
+    val_len = vlen,
+    next_off = hash_off + CXST_HASH_LEN
+  };
+}
+
+CXST_open_or_recover :: (buf: [] u8, raw_len: int) -> CXST_OpenResult #export_c #effects(reads, writes, traps) {
+  if raw_len < CXST_HEADER_LEN || raw_len > buf.count {
+    return CXST_OpenResult.{};
+  }
+  raw := cast(string)buf[0..<raw_len];
+  if raw[0..<CXST_HEADER_LEN] != CXST_MAGIC {
+    return CXST_OpenResult.{};
+  }
+  vend: [1]int;
+  fcnt: [1]int;
+  if CXST_verify_seal(raw, vend[..], fcnt[..]) {
+    // Also verify all frames inside the sealed region are structurally sound.
+    cur := CXST_HEADER_LEN;
+    seen := 0;
+    while cur < vend[0] { // mutant: equivalent (at cur == vend[0] CXST_verify_frame_at fails limit - off < CXST_MIN_FRAME and breaks)
+      fv := CXST_verify_frame_at(raw, vend[0], cur);
+      if !fv.ok { break; }
+      cur = fv.next_off;
+      seen += 1;
+    }
+    if cur == vend[0] && seen == fcnt[0] {
+      return CXST_OpenResult.{
+        ok = true,
+        seal_valid = true,
+        valid_end = vend[0],
+        total_len = raw_len,
+        frame_count = seen
+      };
+    }
+  }
+  // Power-cut / torn-write recovery: scan intact verified frames from offset 8.
+  cur := CXST_HEADER_LEN;
+  intact := 0;
+  while cur < raw_len { // mutant: equivalent (at cur == raw_len CXST_verify_frame_at fails limit - off < CXST_MIN_FRAME and breaks)
+    fv := CXST_verify_frame_at(raw, raw_len, cur);
+    if !fv.ok { break; }
+    cur = fv.next_off;
+    intact += 1;
+  }
+  new_total := CXST_write_footer(buf, cur, intact);
+  if new_total == 0 { return CXST_OpenResult.{}; }
+  return CXST_OpenResult.{
+    ok = true,
+    seal_valid = false,
+    repaired = true,
+    valid_end = cur,
+    total_len = new_total,
+    frame_count = intact
+  };
+}
+
+CXST_append_frame :: (buf: [] u8, cur_total_len: int, key: string, val: string) -> int #export_c #effects(reads, writes, traps) {
+  if key.count <= 0 || key.count > CXST_MAX_KEY || val.count > CXST_MAX_VAL {
+    return 0;
+  }
+  base_len := cur_total_len;
+  if base_len == 0 {
+    base_len = CXST_init_empty(buf);
+  }
+  op := CXST_open_or_recover(buf, base_len);
+  if !op.ok { return 0; }
+  off := op.valid_end;
+  frame_bytes := CXST_FRAME_HDR + key.count + val.count + CXST_HASH_LEN;
+  if buf.count - off < frame_bytes + CXST_FOOTER_LEN {
+    return 0;
+  }
+  for i: 0..<4 { buf[off + i] = CXST_FRAME_MAGIC[i]; }
+  CXST_put_u32_le(buf, off + 4, cast(u32)key.count);
+  CXST_put_u32_le(buf, off + 8, cast(u32)val.count);
+  koff := off + CXST_FRAME_HDR;
+  for i: 0..<key.count { buf[koff + i] = key[i]; }
+  voff := koff + key.count;
+  for i: 0..<val.count { buf[voff + i] = val[i]; }
+  hoff := voff + val.count;
+  fd := S_hash(cast(string)buf[off..<hoff]);
+  CXST_put_digest(buf, hoff, fd);
+  return CXST_write_footer(buf, hoff + CXST_HASH_LEN, op.frame_count + 1);
+}
+
+CXST_build_idx :: (pack_raw: string, out_idx: [] u8) -> int #export_c #effects(reads, writes, traps) {
+  vend: [1]int;
+  fcnt: [1]int;
+  if !CXST_verify_seal(pack_raw, vend[..], fcnt[..]) { return 0; }
+  body_len := CXST_IDX_HDR + fcnt[0] * CXST_IDX_ROW;
+  need := body_len + CXST_HASH_LEN;
+  if out_idx.count < need { return 0; }
+  for i: 0..<8 { out_idx[i] = CXST_IDX_MAGIC[i]; }
+  CXST_put_u64_le(out_idx, 8, cast(u64)vend[0]);
+  CXST_put_u64_le(out_idx, 16, cast(u64)fcnt[0]);
+  p_seal_off := pack_raw.count - CXST_HASH_LEN;
+  for i: 0..<CXST_HASH_LEN { out_idx[24 + i] = pack_raw[p_seal_off + i]; }
+  cur := CXST_HEADER_LEN;
+  row := 0;
+  while cur < vend[0] && row < fcnt[0] { // mutant: equivalent (if cur == vend[0] verify_frame_at fails and returns 0; if row == fcnt[0] cur != vend[0] returns 0)
+    fv := CXST_verify_frame_at(pack_raw, vend[0], cur);
+    if !fv.ok { return 0; }
+    kh := CXST_fnv64(pack_raw[fv.key_off ..< fv.key_off + fv.key_len]);
+    roff := CXST_IDX_HDR + row * CXST_IDX_ROW;
+    CXST_put_u64_le(out_idx, roff, kh);
+    CXST_put_u64_le(out_idx, roff + 8, cast(u64)cur);
+    CXST_put_u64_le(out_idx, roff + 16, cast(u64)(fv.next_off - cur));
+    cur = fv.next_off;
+    row += 1;
+  }
+  if cur != vend[0] || row != fcnt[0] { return 0; }
+  idx_seal := S_hash(cast(string)out_idx[0..<body_len]);
+  CXST_put_digest(out_idx, body_len, idx_seal);
+  return need;
+}
+
+CXST_row_header_matches :: (pack_raw: string, foff: int, flen_u: u64, rhash: u64) -> bool #effects(reads, writes, traps) {
+  if pack_raw[foff ..< foff + 4] != CXST_FRAME_MAGIC { return false; }
+  klen_u := CXST_get_u32_le(pack_raw, foff + 4);
+  vlen_u := CXST_get_u32_le(pack_raw, foff + 8);
+  if klen_u == 0 || klen_u > cast(u32)CXST_MAX_KEY || vlen_u > cast(u32)CXST_MAX_VAL {
+    return false;
+  }
+  klen := cast(int)klen_u;
+  vlen := cast(int)vlen_u;
+  if cast(u64)(CXST_FRAME_HDR + klen + vlen + CXST_HASH_LEN) != flen_u {
+    return false;
+  }
+  return CXST_fnv64(pack_raw[foff + CXST_FRAME_HDR ..< foff + CXST_FRAME_HDR + klen]) == rhash;
+}
+
+CXST_verify_idx_rows :: (pack_raw: string, idx_raw: string, vend: int, n: int) -> bool #effects(reads, writes, traps) {
+  exp_off: u64 = cast(u64)CXST_HEADER_LEN;
+  for r: 0..<n {
+    roff := CXST_IDX_HDR + r * CXST_IDX_ROW;
+    rhash := CXST_get_u64_le(idx_raw, roff);
+    foff_u := CXST_get_u64_le(idx_raw, roff + 8);
+    flen_u := CXST_get_u64_le(idx_raw, roff + 16);
+    if foff_u != exp_off || flen_u > cast(u64)vend - exp_off {
+      return false;
+    }
+    if !CXST_row_header_matches(pack_raw, cast(int)foff_u, flen_u, rhash) {
+      return false;
+    }
+    exp_off += flen_u;
+  }
+  return exp_off == cast(u64)vend;
+}
+
+CXST_lookup :: (pack_raw: string, idx_raw: string, key: string) -> CXST_LookupResult #export_c #effects(reads, writes, traps) {
+  if key.count <= 0 || key.count > CXST_MAX_KEY { return CXST_LookupResult.{}; }
+  vend: [1]int;
+  fcnt: [1]int;
+  if !CXST_verify_seal(pack_raw, vend[..], fcnt[..]) {
+    return CXST_LookupResult.{};
+  }
+  kh := CXST_fnv64(key);
+  idx_bad := false;
+  if idx_raw.count >= CXST_IDX_HDR + CXST_HASH_LEN && idx_raw[0..<8] == CXST_IDX_MAGIC {
+    ivend := CXST_get_u64_le(idx_raw, 8);
+    icnt := CXST_get_u64_le(idx_raw, 16);
+    body_len := idx_raw.count - CXST_HASH_LEN;
+    p_seal_off := pack_raw.count - CXST_HASH_LEN;
+    if ivend == cast(u64)vend[0] && icnt == cast(u64)fcnt[0] &&
+       cast(u64)idx_raw.count == cast(u64)(CXST_IDX_HDR + CXST_HASH_LEN) + icnt * cast(u64)CXST_IDX_ROW &&
+       idx_raw[24..<56] == pack_raw[p_seal_off..<pack_raw.count] &&
+       CXST_match_digest(idx_raw, body_len, S_hash(idx_raw[0..<body_len])) &&
+       CXST_verify_idx_rows(pack_raw, idx_raw, vend[0], cast(int)icnt) {
+      n := cast(int)icnt;
+      for step: 0..<n {
+        r := n - 1 - step;
+        roff := CXST_IDX_HDR + r * CXST_IDX_ROW;
+        rhash := CXST_get_u64_le(idx_raw, roff);
+        if rhash != kh { continue; }
+        foff_u := CXST_get_u64_le(idx_raw, roff + 8);
+        flen_u := CXST_get_u64_le(idx_raw, roff + 16);
+        fv := CXST_verify_frame_at(pack_raw, vend[0], cast(int)foff_u);
+        if !fv.ok || cast(u64)(fv.next_off - cast(int)foff_u) != flen_u { // mutant: equivalent (CXST_verify_idx_rows already verified next_off - foff == flen)
+          idx_bad = true;
+          break;
+        }
+        if pack_raw[fv.key_off ..< fv.key_off + fv.key_len] == key {
+          return CXST_LookupResult.{
+            found = true,
+            seal_ok = true,
+            used_idx = true,
+            val_off = fv.val_off,
+            val_len = fv.val_len
+          };
+        }
+      }
+      if !idx_bad {
+        return CXST_LookupResult.{found = false, seal_ok = true, used_idx = true};
+      }
+    } else {
+      idx_bad = true;
+    }
+  } else if idx_raw.count > 0 {
+    idx_bad = true;
+  }
+
+  // Verified sequential fallback scan when .idx is absent, stale, torn, or tampered.
+  cur := CXST_HEADER_LEN;
+  best_off := 0;
+  best_len := 0;
+  matched := false;
+  while cur < vend[0] { // mutant: equivalent (at cur == vend[0] CXST_verify_frame_at fails limit - off < CXST_MIN_FRAME)
+    fv := CXST_verify_frame_at(pack_raw, vend[0], cur);
+    if !fv.ok { return CXST_LookupResult.{idx_stale = true}; }
+    if pack_raw[fv.key_off ..< fv.key_off + fv.key_len] == key {
+      matched = true;
+      best_off = fv.val_off;
+      best_len = fv.val_len;
+    }
+    cur = fv.next_off;
+  }
+  return CXST_LookupResult.{
+    found = matched,
+    seal_ok = true,
+    idx_stale = idx_bad,
+    val_off = best_off,
+    val_len = best_len
+  };
+}
+
+#test "CXST01 empty init, append, idx lookup, overwrite precedence, and capacity refusals" {
+  pack: [2048] u8;
+  idx: [512] u8;
+  #assert CXST_init_empty(pack[0..<63]) == 0;
+  n0 := CXST_init_empty(pack[0..<64]);
+  #assert n0 == 64;
+
+  vend: [1]int;
+  fcnt: [1]int;
+  #assert !CXST_verify_seal(cast(string)pack[0..<n0], vend[0..<0], fcnt[..]);
+  #assert !CXST_verify_seal(cast(string)pack[0..<n0], vend[..], fcnt[0..<0]);
+  #assert !CXST_verify_seal(cast(string)pack[0..<63], vend[..], fcnt[..]);
+  #assert CXST_verify_seal(cast(string)pack[0..<n0], vend[..], fcnt[..]);
+  #assert vend[0] == 8 && fcnt[0] == 0;
+
+  // Append frames from fresh buffer (cur_total_len == 0) and existing pack
+  n1 := CXST_append_frame(pack[..], 0, "pure:test_a", "verdict=pass\ncases=1\n");
+  #assert n1 > 64;
+  n2 := CXST_append_frame(pack[..], n1, "pure:test_b", "verdict=pass\ncases=64\n");
+  #assert n2 > n1;
+  n3 := CXST_append_frame(pack[..], n2, "pure:test_a", "verdict=pass\ncases=2\n");
+  #assert n3 > n2;
+
+  // Reject empty key or tight buffer
+  #assert CXST_append_frame(pack[..], n3, "", "v") == 0;
+  #assert CXST_append_frame(pack[0..<n3 + 10], n3, "k", "v") == 0;
+  #assert CXST_write_footer(pack[..], 7, 0) == 0;
+  #assert CXST_write_footer(pack[..], 8, -1) == 0;
+  #assert CXST_write_footer(pack[0..<60], 8, 0) == 0;
+
+  raw := cast(string)pack[0..<n3];
+  in_len := CXST_build_idx(raw, idx[..]);
+  #assert in_len == 88 + 3 * 24;
+  #assert CXST_build_idx(raw, idx[0..<in_len - 1]) == 0;
+  #assert CXST_build_idx("bad", idx[..]) == 0;
+
+  idx_s := cast(string)idx[0..<in_len];
+  lk_a := CXST_lookup(raw, idx_s, "pure:test_a");
+  #assert lk_a.found && lk_a.seal_ok && lk_a.used_idx && !lk_a.idx_stale;
+  #assert raw[lk_a.val_off ..< lk_a.val_off + lk_a.val_len] == "verdict=pass\ncases=2\n";
+
+  lk_b := CXST_lookup(raw, idx_s, "pure:test_b");
+  #assert lk_b.found && lk_b.used_idx && raw[lk_b.val_off ..< lk_b.val_off + lk_b.val_len] == "verdict=pass\ncases=64\n";
+
+  lk_miss := CXST_lookup(raw, idx_s, "pure:missing");
+  #assert !lk_miss.found && lk_miss.seal_ok && lk_miss.used_idx && !lk_miss.idx_stale;
+  #assert !CXST_lookup(raw, idx_s, "").seal_ok;
+
+  // Empty idx falls back cleanly without marking idx_stale
+  lk_noidx := CXST_lookup(raw, "", "pure:test_a");
+  #assert lk_noidx.found && lk_noidx.seal_ok && !lk_noidx.used_idx && !lk_noidx.idx_stale;
+  #assert raw[lk_noidx.val_off ..< lk_noidx.val_off + lk_noidx.val_len] == "verdict=pass\ncases=2\n";
+}
+
+#test "CXST01 untrusted .idx tampering and frame/seal bit-flips fail closed or fall back safely" {
+  pack: [1024] u8;
+  idx: [256] u8;
+  n1 := CXST_append_frame(pack[..], 0, "k1", "v1_payload");
+  n2 := CXST_append_frame(pack[..], n1, "k2", "v2_payload");
+  raw := cast(string)pack[0..<n2];
+  ilen := CXST_build_idx(raw, idx[..]);
+  #assert ilen == 136;
+
+  // 1. Corrupt idx magic -> falls back to verified pack scan with idx_stale=true
+  bad_idx: [136] u8;
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  bad_idx[0] = 88;
+  r1 := CXST_lookup(raw, cast(string)bad_idx[..], "k2");
+  #assert r1.found && r1.seal_ok && !r1.used_idx && r1.idx_stale;
+  #assert raw[r1.val_off ..< r1.val_off + r1.val_len] == "v2_payload";
+
+  // 1b. Corrupt embedded pack seal byte in idx (and resign idx!) -> caught by idx[24..<56] == pack_seal check!
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  bad_idx[24] = bad_idx[24] ^ 1;
+  CXST_put_digest(bad_idx[..], 104, S_hash(cast(string)bad_idx[0..<104]));
+  r1b := CXST_lookup(raw, cast(string)bad_idx[..], "k2");
+  #assert r1b.found && !r1b.used_idx && r1b.idx_stale;
+
+  // 1c. Corrupt idx trailing SHA-256 digest -> caught by CXST_match_digest!
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  bad_idx[135] = bad_idx[135] ^ 1;
+  r1c := CXST_lookup(raw, cast(string)bad_idx[..], "k2");
+  #assert r1c.found && !r1c.used_idx && r1c.idx_stale;
+
+  // 2. Repro A (stale overwritten value rhash flip, even with re-signed idx!) & Repro B (false-negative miss rhash flip!) & Repro C (duplicate offset / inner payload!)
+  ov_pack: [1024] u8;
+  ov_idx: [256] u8;
+  on1 := CXST_append_frame(ov_pack[..], 0, "k1", "v1_old");
+  on2 := CXST_append_frame(ov_pack[..], on1, "k1", "v1_new");
+  ov_raw := cast(string)ov_pack[0..<on2];
+  oilen := CXST_build_idx(ov_raw, ov_idx[..]);
+  #assert oilen == 136;
+  // Repro A: flip 1 bit in row 1 rhash AND even recompute idx SHA-256 -> MUST NOT return v1_old!
+  ov_idx[56 + 24] = ov_idx[56 + 24] ^ 1;
+  CXST_put_digest(ov_idx[..], 104, S_hash(cast(string)ov_idx[0..<104]));
+  ra := CXST_lookup(ov_raw, cast(string)ov_idx[0..<136], "k1");
+  #assert ra.found && ra.seal_ok && !ra.used_idx && ra.idx_stale;
+  #assert ov_raw[ra.val_off ..< ra.val_off + ra.val_len] == "v1_new";
+
+  // Repro B: single-row pack, flip 1 bit in row 0 rhash (re-signed!) -> MUST fall back and find v1_old!
+  s_pack: [512] u8;
+  s_idx: [112] u8;
+  sn1 := CXST_append_frame(s_pack[..], 0, "k1", "v1_old");
+  s_raw := cast(string)s_pack[0..<sn1];
+  #assert CXST_build_idx(s_raw, s_idx[..]) == 112;
+  s_idx[56] = s_idx[56] ^ 1;
+  CXST_put_digest(s_idx[..], 80, S_hash(cast(string)s_idx[0..<80]));
+  rb := CXST_lookup(s_raw, cast(string)s_idx[..], "k1");
+  #assert rb.found && rb.seal_ok && !rb.used_idx && rb.idx_stale && s_raw[rb.val_off ..< rb.val_off + rb.val_len] == "v1_old";
+
+  // Repro C: point row 1 (foff, flen) at Frame 0 (8, f0_len) and re-sign idx -> partition check rejects!
+  _ = CXST_build_idx(ov_raw, ov_idx[..]);
+  f0_len := CXST_get_u64_le(cast(string)ov_idx[0..<136], 56 + 16);
+  CXST_put_u64_le(ov_idx[..], 56 + 24 + 8, 8);
+  CXST_put_u64_le(ov_idx[..], 56 + 24 + 16, f0_len);
+  CXST_put_digest(ov_idx[..], 104, S_hash(cast(string)ov_idx[0..<104]));
+  rc := CXST_lookup(ov_raw, cast(string)ov_idx[0..<136], "k1");
+  #assert rc.found && !rc.used_idx && rc.idx_stale && ov_raw[rc.val_off ..< rc.val_off + rc.val_len] == "v1_new";
+
+  // Corrupt idx frame offset -> caught by partition check, falls back safely
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  CXST_put_u64_le(bad_idx[..], 56 + 24 + 8, 3); // offset < 8
+  CXST_put_digest(bad_idx[..], 104, S_hash(cast(string)bad_idx[0..<104]));
+  r2 := CXST_lookup(raw, cast(string)bad_idx[..], "k2");
+  #assert r2.found && r2.idx_stale && !r2.used_idx;
+
+  // 3. Corrupt idx frame length (too short < 45, short partition < vend, vend - exp_off boundary, and overflowing vend) -> caught by partition check, falls back safely (including on miss!)
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  CXST_put_u64_le(bad_idx[..], 56 + 24 + 16, 44);
+  CXST_put_digest(bad_idx[..], 104, S_hash(cast(string)bad_idx[0..<104]));
+  #assert CXST_lookup(raw, cast(string)bad_idx[..], "missing").idx_stale;
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  CXST_put_u64_le(bad_idx[..], 56 + 24 + 16, 45);
+  CXST_put_digest(bad_idx[..], 104, S_hash(cast(string)bad_idx[0..<104]));
+  #assert CXST_lookup(raw, cast(string)bad_idx[..], "missing").idx_stale;
+  // Exact vend - exp_off boundary on row 1: flen_u == n2 - 56 (<= vend + exp_off, but > vend - exp_off!)
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  CXST_put_u64_le(bad_idx[..], 56 + 24 + 16, cast(u64)(n2 - CXST_FOOTER_LEN));
+  CXST_put_digest(bad_idx[..], 104, S_hash(cast(string)bad_idx[0..<104]));
+  #assert CXST_lookup(raw, cast(string)bad_idx[..], "missing").idx_stale;
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  CXST_put_u64_le(bad_idx[..], 56 + 24 + 16, 999);
+  CXST_put_digest(bad_idx[..], 104, S_hash(cast(string)bad_idx[0..<104]));
+  r3 := CXST_lookup(raw, cast(string)bad_idx[..], "k2");
+  #assert r3.found && r3.idx_stale && !r3.used_idx;
+
+  // 4. Truncated idx -> falls back safely with idx_stale=true
+  r4 := CXST_lookup(raw, cast(string)idx[0..<40], "k1");
+  #assert r4.found && r4.idx_stale && raw[r4.val_off ..< r4.val_off + r4.val_len] == "v1_payload";
+
+  // 5. Corrupt pack footer seal byte (both first digest word and last digest word!) -> refuses immediately
+  bad_pack: [1024] u8;
+  vend2: [1] int; fcnt2: [1] int;
+  for i: 0..<n2 { bad_pack[i] = pack[i]; }
+  bad_pack[n2 - 32] = bad_pack[n2 - 32] ^ 1;
+  #assert !CXST_verify_seal(cast(string)bad_pack[0..<n2], vend2[..], fcnt2[..]);
+  for i: 0..<n2 { bad_pack[i] = pack[i]; }
+  bad_pack[n2 - 1] = bad_pack[n2 - 1] ^ 1;
+  #assert !CXST_verify_seal(cast(string)bad_pack[0..<n2], vend2[..], fcnt2[..]);
+  r5 := CXST_lookup(cast(string)bad_pack[0..<n2], cast(string)idx[0..<ilen], "k1");
+  #assert !r5.found && !r5.seal_ok;
+
+  // 6. Corrupt frame payload byte AND recompute footer seal + forge matching idx -> row_header_matches passes, frame SHA-256 catches corruption!
+  for i: 0..<n2 { bad_pack[i] = pack[i]; }
+  bad_pack[24] = bad_pack[24] ^ 0xFF;
+  _ = CXST_write_footer(bad_pack[..], n2 - CXST_FOOTER_LEN, 2);
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  for i: 0..<32 { bad_idx[24 + i] = bad_pack[n2 - 32 + i]; }
+  CXST_put_digest(bad_idx[..], 104, S_hash(cast(string)bad_idx[0..<104]));
+  r6 := CXST_lookup(cast(string)bad_pack[0..<n2], cast(string)bad_idx[..], "k1");
+  #assert !r6.found && !r6.seal_ok && r6.idx_stale;
+  // Also corrupt Frame 1 payload byte (not Frame 0!) and look up "k2" so sequential fallback fails at Frame 1 after idx sets idx_bad = true!
+  for i: 0..<n2 { bad_pack[i] = pack[i]; }
+  bad_pack[n1 - CXST_FOOTER_LEN + 18] = bad_pack[n1 - CXST_FOOTER_LEN + 18] ^ 0xFF;
+  _ = CXST_write_footer(bad_pack[..], n2 - CXST_FOOTER_LEN, 2);
+  for i: 0..<136 { bad_idx[i] = idx[i]; }
+  for i: 0..<32 { bad_idx[24 + i] = bad_pack[n2 - 32 + i]; }
+  CXST_put_digest(bad_idx[..], 104, S_hash(cast(string)bad_idx[0..<104]));
+  r6b := CXST_lookup(cast(string)bad_pack[0..<n2], cast(string)bad_idx[..], "k2");
+  #assert !r6b.found && !r6b.seal_ok && r6b.idx_stale;
+  for i: 0..<n2 { bad_pack[i] = pack[i]; }
+  bad_pack[24] = bad_pack[24] ^ 0xFF;
+  _ = CXST_write_footer(bad_pack[..], n2 - CXST_FOOTER_LEN, 2);
+  #assert CXST_build_idx(cast(string)bad_pack[0..<n2], idx[..]) == 0;
+  op6 := CXST_open_or_recover(bad_pack[..], n2);
+  #assert op6.ok && op6.repaired && !op6.seal_valid && op6.frame_count == 0 && op6.valid_end == 8;
+}
+
+#test "CXST01 power-cut torn write across frame and footer boundaries recovers exact prefix of intact frames" {
+  orig: [512] u8;
+  n1 := CXST_append_frame(orig[..], 0, "k1", "v1");
+  n2 := CXST_append_frame(orig[..], n1, "k2", "v2");
+  n3 := CXST_append_frame(orig[..], n2, "k3", "v3");
+  f1_end := n1 - CXST_FOOTER_LEN;
+  f2_end := n2 - CXST_FOOTER_LEN;
+  f3_end := n3 - CXST_FOOTER_LEN;
+
+  cuts := [11] int.[8, 15, f1_end - 1, f1_end, f1_end + 7, f2_end - 1, f2_end, f3_end - 1, f3_end, n3 - 1, n3];
+  for ci: 0..<11 {
+    cut := cuts[ci];
+    disk: [512] u8;
+    for i: 0..<cut { disk[i] = orig[i]; }
+    op := CXST_open_or_recover(disk[..], cut);
+    #assert op.ok;
+    if cut == n3 {
+      #assert op.seal_valid && !op.repaired && op.frame_count == 3 && op.valid_end == f3_end;
+    } else {
+      expected_frames := ifx cut >= f3_end then 3 else ifx cut >= f2_end then 2 else ifx cut >= f1_end then 1 else 0;
+      #assert op.repaired && !op.seal_valid && op.frame_count == expected_frames;
+      recovered := cast(string)disk[0..<op.total_len];
+      idx: [256] u8;
+      ilen := CXST_build_idx(recovered, idx[..]);
+      #assert ilen == 88 + expected_frames * 24;
+      la := CXST_lookup(recovered, cast(string)idx[0..<ilen], "k1");
+      lb := CXST_lookup(recovered, cast(string)idx[0..<ilen], "k2");
+      lg := CXST_lookup(recovered, cast(string)idx[0..<ilen], "k3");
+      #assert la.found == (expected_frames >= 1);
+      #assert lb.found == (expected_frames >= 2);
+      #assert lg.found == (expected_frames >= 3);
+    }
+  }
+}
+
+#test "CXST01 boundary guards on header, frame magic, lengths, fnv64, idx, and open_or_recover" {
+  #assert CXST_fnv64("") == cast(u64)14695981039346656037;
+  #assert CXST_fnv64("a") == cast(u64)12638187200555641996;
+  #assert CXST_fnv64("ab") != CXST_fnv64("bb") && CXST_fnv64("ab") != CXST_fnv64("ac");
+
+  buf: [256] u8;
+  #assert !CXST_open_or_recover(buf[..], 7).ok;
+  #assert !CXST_open_or_recover(buf[0..<10], 11).ok;
+  for i: 0..<16 { buf[i] = 65; }
+  #assert !CXST_open_or_recover(buf[..], 16).ok;
+  #assert CXST_append_frame(buf[0..<63], 0, "k", "v") == 0;
+  #assert CXST_append_frame(buf[..], 16, "k", "v") == 0;
+  // Torn valid magic in tiny buffer (< 64 bytes) so recovery CXST_write_footer returns 0
+  tiny_m: [16] u8;
+  for i: 0..<8 { tiny_m[i] = CXST_MAGIC[i]; }
+  #assert !CXST_open_or_recover(tiny_m[..], 16).ok;
+
+  n := CXST_init_empty(buf[..]);
+  #assert n == 64;
+  #assert CXST_open_or_recover(buf[0..<64], 64).ok;
+  raw := cast(string)buf[0..<n];
+  // Empty sealed pack with exact 88-byte idx & 1-byte idx & 87-byte idx
+  idx88: [88] u8;
+  #assert CXST_build_idx(raw, idx88[0..<87]) == 0;
+  #assert CXST_build_idx(raw, idx88[..]) == 88;
+  lk_e88 := CXST_lookup(raw, cast(string)idx88[..], "k");
+  #assert !lk_e88.found && lk_e88.seal_ok && lk_e88.used_idx && !lk_e88.idx_stale;
+  lk_e87 := CXST_lookup(raw, cast(string)idx88[0..<87], "k");
+  #assert !lk_e87.found && lk_e87.seal_ok && !lk_e87.used_idx && lk_e87.idx_stale;
+  lk_e1 := CXST_lookup(raw, "x", "k");
+  #assert !lk_e1.found && lk_e1.seal_ok && !lk_e1.used_idx && lk_e1.idx_stale && lk_e1.val_off == 0 && lk_e1.val_len == 0;
+  // idx with matching vend but wrong icnt (re-signed!), and wrong vend with matching icnt & byte length (re-signed!)
+  bad_i88: [88] u8;
+  for i: 0..<88 { bad_i88[i] = idx88[i]; }
+  CXST_put_u64_le(bad_i88[..], 16, 1);
+  CXST_put_digest(bad_i88[..], 56, S_hash(cast(string)bad_i88[0..<56]));
+  #assert CXST_lookup(raw, cast(string)bad_i88[..], "k").idx_stale;
+  for i: 0..<88 { bad_i88[i] = idx88[i]; }
+  CXST_put_u64_le(bad_i88[..], 8, 99);
+  CXST_put_digest(bad_i88[..], 56, S_hash(cast(string)bad_i88[0..<56]));
+  #assert CXST_lookup(raw, cast(string)bad_i88[..], "k").idx_stale;
+
+  // Valid frame placed at offset 7 so ONLY off < 8 rejects it!
+  off7: [64] u8;
+  for i: 0..<7 { off7[i] = 65; }
+  for i: 0..<4 { off7[7 + i] = CXST_FRAME_MAGIC[i]; }
+  CXST_put_u32_le(off7[..], 11, 1);
+  CXST_put_u32_le(off7[..], 15, 0);
+  off7[19] = 97;
+  d_off7 := S_hash(cast(string)off7[7..<20]);
+  CXST_put_digest(off7[..], 20, d_off7);
+  #assert !CXST_verify_frame_at(cast(string)off7[..], 52, 7).ok;
+  #assert !CXST_verify_frame_at(raw, n + 1, 8).ok;
+  #assert !CXST_verify_frame_at(raw, 8 + 44, 8).ok;
+  #assert !CXST_verify_frame_at(raw, n, 8).ok;
+
+  // Minimum valid 45-byte frame (1-byte key, 0-byte val) and exact buffer size for non-empty key+val (8 + 46 + 56 = 110)
+  exact109: [109] u8;
+  #assert CXST_append_frame(exact109[0..<108], 0, "a", "") == 0;
+  #assert CXST_append_frame(exact109[..], 0, "a", "") == 109;
+  exact110: [110] u8;
+  #assert CXST_append_frame(exact110[0..<109], 0, "a", "b") == 0;
+  #assert CXST_append_frame(exact110[..], 0, "a", "b") == 110;
+  // Tight buffer where frame itself exceeds slice capacity (returns 0 without trapping!)
+  s48 := "012345678901234567890123456789012345678901234567";
+  #assert CXST_append_frame(buf[0..<64], n, s48, "") == 0;
+  #assert CXST_append_frame(buf[0..<64], n, "a", s48) == 0;
+  raw109 := cast(string)exact109[..];
+  fv45 := CXST_verify_frame_at(raw109, 8 + 45, 8);
+  #assert fv45.ok && fv45.key_len == 1 && fv45.val_len == 0 && fv45.next_off == 53;
+  #assert !CXST_verify_frame_at(raw109, 8 + 44, 8).ok;
+  // Corrupt byte 0 of frame magic ('F' -> 'X')
+  bad_fm: [109] u8;
+  for i: 0..<109 { bad_fm[i] = exact109[i]; }
+  bad_fm[8] = 88;
+  #assert !CXST_verify_frame_at(cast(string)bad_fm[..], 53, 8).ok;
+  // idx row pointing to foff == 7, foff == 8 (valid!), foff == vend (53), and foff > INT64_MAX
+  idx112: [112] u8;
+  #assert CXST_build_idx(raw109, idx112[..]) == 112;
+  #assert CXST_lookup(raw109, cast(string)idx112[..], "a").used_idx;
+  lk_miss_fb := CXST_lookup(raw109, "", "z");
+  #assert !lk_miss_fb.found && lk_miss_fb.seal_ok && lk_miss_fb.val_off == 0 && lk_miss_fb.val_len == 0;
+  CXST_put_u64_le(idx112[..], 56 + 8, 7);
+  CXST_put_digest(idx112[..], 80, S_hash(cast(string)idx112[0..<80]));
+  #assert CXST_lookup(raw109, cast(string)idx112[..], "a").idx_stale;
+  _ = CXST_build_idx(raw109, idx112[..]);
+  CXST_put_u64_le(idx112[..], 56 + 8, 53);
+  CXST_put_digest(idx112[..], 80, S_hash(cast(string)idx112[0..<80]));
+  #assert CXST_lookup(raw109, cast(string)idx112[..], "a").idx_stale;
+  _ = CXST_build_idx(raw109, idx112[..]);
+  CXST_put_u64_le(idx112[..], 56 + 8, 0xFFFFFFFFFFFFFFFF);
+  CXST_put_digest(idx112[..], 80, S_hash(cast(string)idx112[0..<80]));
+  #assert CXST_lookup(raw109, cast(string)idx112[..], "a").idx_stale;
+
+  // Direct CXST_row_header_matches boundary tests (magic, klen=0, klen=512/513, vlen=8192/8193, flen mismatch)
+  #assert CXST_row_header_matches(raw109, 8, 45, CXST_fnv64("a"));
+  #assert !CXST_row_header_matches(cast(string)bad_fm[..], 8, 45, CXST_fnv64("a"));
+  #assert !CXST_row_header_matches(raw109, 8, 46, CXST_fnv64("a"));
+  rhm_b: [9000] u8;
+  for i: 0..<8 { rhm_b[i] = CXST_MAGIC[i]; }
+  for i: 0..<4 { rhm_b[8 + i] = CXST_FRAME_MAGIC[i]; }
+  for i: 0..<513 { rhm_b[20 + i] = 97; }
+  CXST_put_u32_le(rhm_b[..], 12, 0);
+  CXST_put_u32_le(rhm_b[..], 16, 1);
+  #assert !CXST_row_header_matches(cast(string)rhm_b[..], 8, 45, CXST_fnv64(""));
+  CXST_put_u32_le(rhm_b[..], 12, 512);
+  CXST_put_u32_le(rhm_b[..], 16, 0);
+  #assert CXST_row_header_matches(cast(string)rhm_b[..], 8, 44 + 512, CXST_fnv64(cast(string)rhm_b[20..<20 + 512]));
+  CXST_put_u32_le(rhm_b[..], 12, 513);
+  #assert !CXST_row_header_matches(cast(string)rhm_b[..], 8, 44 + 513, CXST_fnv64(cast(string)rhm_b[20..<20 + 513]));
+  CXST_put_u32_le(rhm_b[..], 12, 1);
+  CXST_put_u32_le(rhm_b[..], 16, 8192);
+  #assert CXST_row_header_matches(cast(string)rhm_b[..], 8, 44 + 1 + 8192, CXST_fnv64("a"));
+  CXST_put_u32_le(rhm_b[..], 16, 8193);
+  #assert !CXST_row_header_matches(cast(string)rhm_b[..], 8, 44 + 1 + 8193, CXST_fnv64("a"));
+  // vend - exp_off == 44 (< 45) vs 45 (== 45) + vend = 38 slice-trap guard (38 - 8 = 30 < 45 vs 38 + 8 = 46 >= 45!)
+  _ = CXST_build_idx(raw109, idx112[..]);
+  #assert CXST_verify_idx_rows(raw109, cast(string)idx112[..], 53, 1);
+  #assert !CXST_verify_idx_rows(raw109, cast(string)idx112[..], 52, 1);
+  #assert !CXST_verify_idx_rows(raw109[0..<20], cast(string)idx112[..], 38, 1);
+  CXST_put_u64_le(idx112[..], 56 + 16, 0xFFFFFFFFFFFFFFFF);
+  #assert !CXST_verify_idx_rows(raw109, cast(string)idx112[..], 53, 1);
+
+  // Sealed pack with mismatched footer frame_count (0 or 2 instead of 1)
+  mismatch_fc: [109] u8;
+  for i: 0..<109 { mismatch_fc[i] = exact109[i]; }
+  _ = CXST_write_footer(mismatch_fc[..], 53, 0);
+  #assert CXST_build_idx(cast(string)mismatch_fc[..], idx112[..]) == 0;
+  op_m0 := CXST_open_or_recover(mismatch_fc[..], 109);
+  #assert op_m0.ok && op_m0.repaired && op_m0.frame_count == 1;
+  _ = CXST_write_footer(mismatch_fc[..], 53, 2);
+  #assert CXST_build_idx(cast(string)mismatch_fc[..], idx112[..]) == 0;
+  op_m2 := CXST_open_or_recover(mismatch_fc[..], 109);
+  #assert op_m2.ok && op_m2.repaired && op_m2.frame_count == 1;
+
+  // Exact key (512 vs 513) and value (8192 vs 8193) limits
+  kbuf: [513] u8;
+  for i: 0..<513 { kbuf[i] = 97; }
+  vbuf: [8193] u8;
+  for i: 0..<8193 { vbuf[i] = 98; }
+  big: [9000] u8;
+  #assert CXST_append_frame(big[..], 0, cast(string)kbuf[0..<513], "v") == 0;
+  #assert CXST_append_frame(big[..], 0, "k", cast(string)vbuf[0..<8193]) == 0;
+  nb_k := CXST_append_frame(big[..], 0, cast(string)kbuf[0..<512], "");
+  #assert nb_k > 0;
+  #assert CXST_lookup(cast(string)big[0..<nb_k], "", cast(string)kbuf[0..<512]).found;
+  #assert !CXST_lookup(cast(string)big[0..<nb_k], "", cast(string)kbuf[0..<513]).seal_ok;
+  nb_v := CXST_append_frame(big[..], 0, "k", cast(string)vbuf[0..<8192]);
+  #assert nb_v > 0 && CXST_verify_frame_at(cast(string)big[0..<nb_v], nb_v - 56, 8).ok;
+
+  // Frame header validation for klen == 0, klen == 513, vlen == 8193 with valid SHA-256 so ONLY line 150 rejects!
+  for i: 0..<8 { big[i] = CXST_MAGIC[i]; }
+  for i: 0..<4 { big[8 + i] = CXST_FRAME_MAGIC[i]; }
+  CXST_put_u32_le(big[..], 12, 0);
+  CXST_put_u32_le(big[..], 16, 1);
+  CXST_put_digest(big[..], 21, S_hash(cast(string)big[8..<21]));
+  #assert !CXST_verify_frame_at(cast(string)big[..], 9000, 8).ok;
+  CXST_put_u32_le(big[..], 12, 513);
+  CXST_put_u32_le(big[..], 16, 0);
+  CXST_put_digest(big[..], 20 + 513, S_hash(cast(string)big[8..<20 + 513]));
+  #assert !CXST_verify_frame_at(cast(string)big[..], 9000, 8).ok;
+  CXST_put_u32_le(big[..], 12, 1);
+  CXST_put_u32_le(big[..], 16, 8193);
+  CXST_put_digest(big[..], 20 + 1 + 8193, S_hash(cast(string)big[8..<20 + 1 + 8193]));
+  #assert !CXST_verify_frame_at(cast(string)big[..], 9000, 8).ok;
+  CXST_put_u32_le(big[..], 16, 50);
+  #assert !CXST_verify_frame_at(cast(string)big[..], 60, 8).ok;
+
+  // Footer validation branches (including exact CXST_MAX_FRAMES == 1048576 vs 1048577)
+  vend: [1]int; fcnt: [1]int;
+  bad: [64] u8;
+  for i: 0..<64 { bad[i] = buf[i]; }
+  bad[0] = 88;
+  #assert !CXST_verify_seal(cast(string)bad[..], vend[..], fcnt[..]);
+  bad[0] = buf[0];
+  bad[8] = 88;
+  #assert !CXST_verify_seal(cast(string)bad[..], vend[..], fcnt[..]);
+  bad[8] = buf[8];
+  _ = CXST_write_footer(bad[..], 8, CXST_MAX_FRAMES);
+  #assert CXST_verify_seal(cast(string)bad[..], vend[..], fcnt[..]) && fcnt[0] == CXST_MAX_FRAMES;
+  _ = CXST_write_footer(bad[..], 8, CXST_MAX_FRAMES + 1);
+  #assert !CXST_verify_seal(cast(string)bad[..], vend[..], fcnt[..]);
+  _ = CXST_write_footer(bad[..], 8, 0);
+  CXST_put_u64_le(bad[..], 16, 99);
+  seal99 := S_hash(cast(string)bad[0..<32]);
+  CXST_put_digest(bad[..], 32, seal99);
+  #assert !CXST_verify_seal(cast(string)bad[..], vend[..], fcnt[..]);
+
+  // R1b Repro A: 116-byte pack (vend = 60, fcnt = 1) with forged klen = 500, vlen = 0, flen = 544 -> rejects without OOB!
+  rep_a_pack: [116] u8;
+  for i: 0..<8 { rep_a_pack[i] = CXST_MAGIC[i]; }
+  for i: 0..<4 { rep_a_pack[8 + i] = CXST_FRAME_MAGIC[i]; }
+  CXST_put_u32_le(rep_a_pack[..], 12, 500);
+  CXST_put_u32_le(rep_a_pack[..], 16, 0);
+  _ = CXST_write_footer(rep_a_pack[..], 60, 1);
+  rep_a_idx: [112] u8;
+  for i: 0..<8 { rep_a_idx[i] = CXST_IDX_MAGIC[i]; }
+  CXST_put_u64_le(rep_a_idx[..], 8, 60);
+  CXST_put_u64_le(rep_a_idx[..], 16, 1);
+  for i: 0..<32 { rep_a_idx[24 + i] = rep_a_pack[84 + i]; }
+  CXST_put_u64_le(rep_a_idx[..], 56, CXST_fnv64("t"));
+  CXST_put_u64_le(rep_a_idx[..], 64, 8);
+  CXST_put_u64_le(rep_a_idx[..], 72, 544);
+  CXST_put_digest(rep_a_idx[..], 80, S_hash(cast(string)rep_a_idx[0..<80]));
+  #assert !CXST_verify_idx_rows(cast(string)rep_a_pack[..], cast(string)rep_a_idx[..], 60, 1);
+  la_rep := CXST_lookup(cast(string)rep_a_pack[..], cast(string)rep_a_idx[..], "t");
+  #assert !la_rep.found && !la_rep.seal_ok && la_rep.idx_stale;
+  op_repa := CXST_open_or_recover(rep_a_pack[..], 116);
+  #assert op_repa.ok && op_repa.repaired && op_repa.frame_count == 0 && op_repa.valid_end == 8;
+
+  // R1b Repro B: 2-row pack (vend = 100, total = 156) where row 0 claims flen = 246 > vend - 8 -> rejects at row 0 without u64 underflow on row 1!
+  rep_b_pack: [156] u8;
+  for i: 0..<8 { rep_b_pack[i] = CXST_MAGIC[i]; }
+  for i: 0..<4 { rep_b_pack[8 + i] = CXST_FRAME_MAGIC[i]; }
+  CXST_put_u32_le(rep_b_pack[..], 12, 2);
+  CXST_put_u32_le(rep_b_pack[..], 16, 200);
+  rep_b_pack[20] = 107; rep_b_pack[21] = 49;
+  _ = CXST_write_footer(rep_b_pack[..], 100, 2);
+  rep_b_idx: [136] u8;
+  for i: 0..<8 { rep_b_idx[i] = CXST_IDX_MAGIC[i]; }
+  CXST_put_u64_le(rep_b_idx[..], 8, 100);
+  CXST_put_u64_le(rep_b_idx[..], 16, 2);
+  for i: 0..<32 { rep_b_idx[24 + i] = rep_b_pack[124 + i]; }
+  CXST_put_u64_le(rep_b_idx[..], 56, CXST_fnv64("k1"));
+  CXST_put_u64_le(rep_b_idx[..], 64, 8);
+  CXST_put_u64_le(rep_b_idx[..], 72, 246);
+  CXST_put_u64_le(rep_b_idx[..], 80, CXST_fnv64("k2"));
+  CXST_put_u64_le(rep_b_idx[..], 88, 254);
+  CXST_put_u64_le(rep_b_idx[..], 96, 46);
+  CXST_put_digest(rep_b_idx[..], 104, S_hash(cast(string)rep_b_idx[0..<104]));
+  #assert !CXST_verify_idx_rows(cast(string)rep_b_pack[..], cast(string)rep_b_idx[..], 100, 2);
+  lb_rep := CXST_lookup(cast(string)rep_b_pack[..], cast(string)rep_b_idx[..], "k2");
+  #assert !lb_rep.found && !lb_rep.seal_ok && lb_rep.idx_stale;
+}

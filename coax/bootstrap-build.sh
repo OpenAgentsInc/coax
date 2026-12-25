@@ -373,6 +373,7 @@ authority_passes=(
   driver/jobs driver/serve driver/cli-args driver/diagnostics driver/manifest
   driver/ast-build driver/source-compose driver/check-reuse
   driver/pipeline passes/concurrency-pass
+  cache/store passes/effect-services
 )
 ctir_mods=(parse_common parse_llvm parse_arm64 parse_x86_64 parse_ptx ast_lower emit_c_harness emit_spirv emit_ptx lockstep driver)
 

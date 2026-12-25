@@ -79,8 +79,11 @@ The repository's existing boundary and authority procedures declare `all` unless
 they already had a narrower contract. Everglade's shared movement and rules
 procedures explicitly permit only reads, writes and traps. Adding a clock,
 foreign call or I/O operation to their transitive closure fails compilation.
-The conservative `coax.effects.v1` resource report retains its existing schema;
-source effect admission uses the separate policy in `effect-contract.coax`.
+The conservative `coax.effects.v1` resource report retains its existing schema
+and, when `#service` declarations are present, appends `"services"` and
+`"service_procedures"` (including declared vs. required domain capabilities and
+shortest BFS call-path witnesses); source effect admission uses the separate
+policies in `effect-contract.coax` and `passes/effect-services.coax`.
 
 ## Transactions
 

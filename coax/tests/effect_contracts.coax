@@ -1,0 +1,132 @@
+// Focused suite 1/7: signature-checked #service & domain #effects(...) contracts (#15078, §2.1.B).
+#authority;
+
+Clock :: #service {
+  now_ms :: () -> s64 #effects(Clock);
+};
+
+Fs :: #service {
+  stat_size :: (id: u32) -> s64 #effects(Fs);
+};
+
+Net :: #service {
+  ping_rtt_ms :: (peer: u32) -> s64 #effects(Net);
+};
+
+Keychain :: #service {
+  slot_revision :: (slot: u32) -> u32 #effects(Keychain);
+};
+
+AudioInput :: #service {
+  queued_frames :: () -> u32 #effects(AudioInput);
+};
+
+GpuSurface :: #service {
+  drawable_epoch :: () -> u32 #effects(GpuSurface);
+};
+
+PsionicAsr :: #service {
+  partial_tokens :: () -> u32 #effects(PsionicAsr);
+};
+
+PsionicZealot :: #service {
+  gate_score_bp :: (nbytes: u32) -> u32 #effects(PsionicZealot);
+};
+
+HostLink :: #service {
+  channel_seq :: () -> u64 #effects(HostLink);
+};
+
+Tasks :: #service {
+  ready_count :: () -> u32 #effects(Tasks);
+};
+
+SimClockEC :: #layer Clock {
+  ms: s64;
+  init :: () #effects(writes) { ms = 500; }
+  now_ms :: () -> s64 #effects(reads) { return ms; }
+};
+
+SimFsEC :: #layer Fs {
+  base: s64;
+  init :: () #effects(writes) { base = 64; }
+  stat_size :: (id: u32) -> s64 #effects(reads, traps) { return base + cast(s64)id; }
+};
+
+SimNetEC :: #layer Net {
+  rtt: s64;
+  init :: () #effects(writes) { rtt = 12; }
+  ping_rtt_ms :: (peer: u32) -> s64 #effects(reads, traps) { return rtt + cast(s64)peer; }
+};
+
+SimKeychainEC :: #layer Keychain {
+  rev: u32;
+  init :: () #effects(writes) { rev = 3; }
+  slot_revision :: (slot: u32) -> u32 #effects(reads, traps) { return rev + slot; }
+};
+
+SimAudioEC :: #layer AudioInput {
+  frames: u32;
+  init :: () #effects(writes) { frames = 480; }
+  queued_frames :: () -> u32 #effects(reads) { return frames; }
+};
+
+SimGpuEC :: #layer GpuSurface {
+  ep: u32;
+  init :: () #effects(writes) { ep = 9; }
+  drawable_epoch :: () -> u32 #effects(reads) { return ep; }
+};
+
+SimAsrEC :: #layer PsionicAsr {
+  toks: u32;
+  init :: () #effects(writes) { toks = 5; }
+  partial_tokens :: () -> u32 #effects(reads) { return toks; }
+};
+
+SimZealotEC :: #layer PsionicZealot {
+  bias: u32;
+  init :: () #effects(writes) { bias = 900; }
+  gate_score_bp :: (nbytes: u32) -> u32 #effects(reads, traps) { return bias + nbytes; }
+};
+
+SimHostLinkEC :: #layer HostLink {
+  seq: u64;
+  init :: () #effects(writes) { seq = 41; }
+  channel_seq :: () -> u64 #effects(reads) { return seq; }
+};
+
+SimTasksEC :: #layer Tasks {
+  n: u32;
+  init :: () #effects(writes) { n = 2; }
+  ready_count :: () -> u32 #effects(reads) { return n; }
+};
+
+probe_clock_and_fs :: (id: u32) -> s64 #effects(traps, Clock, Fs) {
+  return Clock.now_ms() + Fs.stat_size(id);
+}
+
+probe_domain_mesh :: (peer: u32, slot: u32, nbytes: u32) -> s64 #effects(
+  traps, Clock, Fs, Net, Keychain, AudioInput, GpuSurface, PsionicAsr, PsionicZealot, HostLink, Tasks
+) {
+  a := probe_clock_and_fs(slot) + Net.ping_rtt_ms(peer);
+  b := cast(s64)(Keychain.slot_revision(slot) + AudioInput.queued_frames() + GpuSurface.drawable_epoch());
+  c := cast(s64)(PsionicAsr.partial_tokens() + PsionicZealot.gate_score_bp(nbytes) + Tasks.ready_count());
+  return a + b + c + cast(s64)HostLink.channel_seq();
+}
+
+wasm_suite_verify :: (want: s64) -> s32 #export_c #effects(reads, writes, traps) {
+  total: s64;
+  #provide(
+    SimClockEC, SimFsEC, SimNetEC, SimKeychainEC, SimAudioEC,
+    SimGpuEC, SimAsrEC, SimZealotEC, SimHostLinkEC, SimTasksEC
+  ) {
+    total = probe_domain_mesh(3, 2, 10);
+  }
+  // a = (500 + 66) + 15 = 581; b = 5 + 480 + 9 = 494; c = 5 + 910 + 2 = 917; + 41 = 2033
+  return ifx total == want then cast(s32)0 else cast(s32)1;
+}
+
+#test "signature-checked #service capabilities across all 10 domain services resolve and execute purely" {
+  #assert wasm_suite_verify(2033) == 0;
+  #assert wasm_suite_verify(0) == 1;
+}

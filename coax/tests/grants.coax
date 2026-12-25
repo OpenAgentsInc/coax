@@ -1,0 +1,109 @@
+// Focused suite 4/7: root-only coax.toml capability grants & multi-package #service/#layer
+// admission (#15078, §2.1.C; multi-package fixture also verified in tests/grants_pkgs/main.coax).
+#load "../lib/compiler/driver/manifest.coax";
+#load "@coax/sim/sim_clock.coax";
+#load "@coax/sim/mem_fs.coax";
+
+Clock :: #service {
+  now_ns :: () -> s64 #effects(Clock);
+  advance_ns :: (delta: s64) -> s64 #effects(Clock);
+};
+
+Fs :: #service {
+  put_u32 :: (inode: int, val: u32) -> bool #effects(Fs);
+  get_u32 :: (inode: int) -> u32 #effects(Fs);
+};
+
+GrantedSimClock :: #layer Clock {
+  clk: [1]SimClockState;
+  init :: () #effects(reads, writes, traps) {
+    _ = sim_clock_init(clk[..], 1000);
+  }
+  now_ns :: () -> s64 #effects(reads, traps) {
+    return sim_clock_now_ns(clk[..]);
+  }
+  advance_ns :: (delta: s64) -> s64 #effects(reads, writes, traps) {
+    _ = sim_clock_advance_ns(clk[..], delta);
+    return sim_clock_now_ns(clk[..]);
+  }
+};
+
+GrantedMemFs :: #layer Fs {
+  fs: [1]MemFs;
+  init :: () #effects(reads, writes, traps) {
+    _ = mem_fs_init(fs[..]);
+  }
+  put_u32 :: (inode: int, val: u32) -> bool #effects(reads, writes, traps) {
+    name := [2]u8.[cast,trunc(u8)(65 + (inode & 15)), 49];
+    payload := [4]u8.[
+      cast,trunc(u8)(val & 255),
+      cast,trunc(u8)((val >> 8) & 255),
+      cast,trunc(u8)((val >> 16) & 255),
+      cast,trunc(u8)((val >> 24) & 255)
+    ];
+    return mem_fs_write(fs[..], cast(string)name[..], payload[..]) == MemFsErr.ok;
+  }
+  get_u32 :: (inode: int) -> u32 #effects(reads, writes, traps) {
+    name := [2]u8.[cast,trunc(u8)(65 + (inode & 15)), 49];
+    out: [4]u8;
+    rd := mem_fs_read(fs[..], cast(string)name[..], out[..]);
+    if rd.bytes != 4 { return 99; }
+    return cast(u32)out[0] | (cast(u32)out[1] << 8) | (cast(u32)out[2] << 16) | (cast(u32)out[3] << 24);
+  }
+};
+
+granted_checkpoint :: (inode: int, delta: s64) -> s64 #effects(traps, Clock, Fs) {
+  t := Clock.advance_ns(delta);
+  ok_w := Fs.put_u32(inode, cast,trunc(u32)t);
+  if !ok_w { return -1; }
+  return Clock.now_ns() + cast(s64)Fs.get_u32(inode);
+}
+
+verify_multi_pkg_grant_policy :: () -> bool #effects(reads, writes, traps) {
+  toml := "grants = [\n  { via = [\"pkg_a\", \"pkg_b\"], services = [\"Clock\", \"Fs\"] },\n  { via = [\"pkg_a\", \"pkg_ffi\"], services = [], allow_foreign = true },\n]\n[packages]\npkg_a = \"pkgs/pkg_a/\"\npkg_b = \"pkgs/pkg_b\"\npkg_ffi = \"pkgs/pkg_ffi\"\n";
+  segs: [128]string;
+  arena: [2048]u8;
+  g_out: [8]DMF_GrantEntry;
+  items: [64]string;
+  gr := DMF_parse_grants(true, toml, "coax.toml", segs[..], arena[..], g_out[..], items[..]);
+  if !gr.ok || gr.grant_count != 2 { return false; }
+
+  // Non-root coax.toml with grants must be rejected
+  nr_arena: [256]u8;
+  nr_g: [2]DMF_GrantEntry;
+  nr_items: [8]string;
+  nonroot := DMF_parse_grants(false, toml, "pkgs/pkg_a/coax.toml", segs[..], nr_arena[..], nr_g[..], nr_items[..]);
+  if nonroot.ok { return false; }
+
+  pkgs := [3]DMF_PkgEntry.[
+    DMF_PkgEntry.{name = "pkg_a", dir = "pkgs/pkg_a/", allow_foreign = false, has_services = false, svc_offset = 0, svc_count = 0},
+    DMF_PkgEntry.{name = "pkg_b", dir = "pkgs/pkg_b", allow_foreign = false, has_services = true, svc_offset = 0, svc_count = 2},
+    DMF_PkgEntry.{name = "pkg_ffi", dir = "pkgs/pkg_ffi", allow_foreign = true, has_services = false, svc_offset = 0, svc_count = 0}
+  ];
+  syms := [2]string.["Clock", "Fs"];
+  hop_ab := [2]string.["pkg_a", "pkg_b"];
+  hop_ungranted := [2]string.["pkg_b", "pkg_a"];
+  hop_ffi := [2]string.["pkg_a", "pkg_ffi"];
+  if !DMF_admit_pkg_capability(pkgs[..], syms[..], g_out[0..<gr.grant_count], items[0..<gr.item_count], hop_ab[..], "Clock", false) { return false; }
+  if !DMF_admit_pkg_capability(pkgs[..], syms[..], g_out[0..<gr.grant_count], items[0..<gr.item_count], hop_ab[..], "Fs", false) { return false; }
+  if DMF_admit_pkg_capability(pkgs[..], syms[..], g_out[0..<gr.grant_count], items[0..<gr.item_count], hop_ab[..], "Net", false) { return false; }
+  if DMF_admit_pkg_capability(pkgs[..], syms[..], g_out[0..<gr.grant_count], items[0..<gr.item_count], hop_ungranted[..], "Clock", false) { return false; }
+  if !DMF_admit_pkg_capability(pkgs[..], syms[..], g_out[0..<gr.grant_count], items[0..<gr.item_count], hop_ffi[..], "c_open", true) { return false; }
+  if DMF_admit_pkg_capability(pkgs[..], syms[..], g_out[0..<gr.grant_count], items[0..<gr.item_count], hop_ab[..], "c_open", true) { return false; }
+  return DMF_trim_dir_slash(pkgs[0].dir) == "pkgs/pkg_a";
+}
+
+wasm_suite_verify :: () -> s32 #export_c #effects(reads, writes, traps) {
+  if !verify_multi_pkg_grant_policy() { return cast(s32)2; }
+  got: s64;
+  miss: u32;
+  #provide(GrantedSimClock, GrantedMemFs) {
+    miss = Fs.get_u32(7);
+    got = granted_checkpoint(2, 305419896) + cast(s64)Fs.get_u32(2) + cast(s64)miss;
+  }
+  return ifx got == 916262787 && miss == 99 then cast(s32)0 else cast(s32)1;
+}
+
+#test "multi-package root coax.toml grants policy & simulation layers satisfy capability bounds" {
+  #assert wasm_suite_verify() == 0;
+}

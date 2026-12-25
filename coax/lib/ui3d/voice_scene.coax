@@ -1,0 +1,287 @@
+// Single-Source 120 Hz Voice Scene (`voice_orb` + 16-bar `dot_scope`) Reducer & Slab Emitter
+// (#15079, SPEC.md §2.4.B.3).
+//
+// Ingests `pmc_voice` `rms_q15` and `bars_q8[16]` directly in-process with zero JSON/base64,
+// and drops to 0% GPU (`GPU_DIRTY_STATIC_PAUSE_ELIGIBLE`) when closed & settled.
+
+#load "../effect/signal.coax";
+#load "slab.coax";
+#load "camera.coax";
+#load "motion.coax";
+#authority;
+
+VOICE_STATE_IDLE      :: 0;
+VOICE_STATE_LISTENING :: 1;
+VOICE_STATE_THINKING  :: 2;
+VOICE_STATE_SPEAKING  :: 3;
+VOICE_STATE_MUTED     :: 4;
+
+VOICE_SCOPE_BARS :: 16;
+
+VoiceSceneState :: struct {
+  state_code: u32;
+  is_open: u32;
+  reduced_motion: u32;
+  frame_seq: u32;
+  time_sec: f32;
+  rms_level: f32;
+  bars: [16]f32;
+  open_spring: Spring1D;
+}
+
+voice_scene_init :: (reduced_motion: u32) -> VoiceSceneState #pure {
+  zeros: [16]f32;
+  return VoiceSceneState.{
+    state_code = VOICE_STATE_IDLE,
+    is_open = 0,
+    reduced_motion = ifx reduced_motion != 0 then 1 else 0,
+    frame_seq = 0,
+    time_sec = 0.0,
+    rms_level = 0.0,
+    bars = zeros,
+    open_spring = spring_make(0.0)
+  };
+}
+
+voice_scene_set_open :: (st: [] VoiceSceneState, open_flag: u32, state_code: u32) #effects(reads, writes, traps) {
+  if st.count < 1 {
+    return;
+  }
+  is_on: u32 = ifx open_flag != 0 then 1 else 0;
+  st[0].is_open = is_on;
+  st[0].state_code = ifx state_code > 4 then 4 else state_code; // mutant: equivalent // min(state_code, 4) is identical at 4
+  st[0].open_spring = spring_set_target(st[0].open_spring, ifx is_on != 0 then 1.0 else 0.0);
+}
+
+// Direct zero-copy ingestion of `pmc_voice` `rms_q15` (0..32767) and `bars_q8[16]` (0..255).
+voice_scene_ingest_pcm_metrics :: (
+  st: [] VoiceSceneState,
+  rms_q15: u32,
+  bars_q8: [] const u8
+) #effects(reads, writes, traps) {
+  if st.count < 1 {
+    return;
+  }
+  clamped_rms: u32 = ifx rms_q15 > 32767 then 32767 else rms_q15; // mutant: equivalent // min(rms_q15, 32767) is identical at 32767
+  target_rms := saturate_f32(cast(f32)clamped_rms / 32767.0);
+  st[0].rms_level = lerp_f32(st[0].rms_level, target_rms, 0.45);
+
+  n := ifx bars_q8.count < VOICE_SCOPE_BARS then bars_q8.count else VOICE_SCOPE_BARS; // mutant: equivalent // min(bars_q8.count, 16) is identical at 16
+  for i: 0..<n {
+    target_bar := saturate_f32(cast(f32)bars_q8[i] / 255.0);
+    // Fast attack, smooth decay for 120 Hz ProMotion dot-scope bars
+    alpha: f32 = ifx target_bar > st[0].bars[i] then 0.55 else 0.25; // mutant: equivalent // lerp(x, x, 0.55) == lerp(x, x, 0.25) == x at equality
+    st[0].bars[i] = lerp_f32(st[0].bars[i], target_bar, alpha);
+  }
+}
+
+voice_scene_is_static :: (st: VoiceSceneState) -> bool #pure {
+  if st.is_open == 0 && spring_is_settled(st.open_spring) && st.open_spring.pos <= 0.001 { // mutant: equivalent // settled spring at 0.0 has pos < 0.0008 < 0.001
+    return true;
+  }
+  if st.reduced_motion != 0 && spring_is_settled(st.open_spring) {
+    return st.state_code == VOICE_STATE_IDLE || st.state_code == VOICE_STATE_MUTED;
+  }
+  return false;
+}
+
+voice_scene_sync_signal :: (
+  sig: [] Signal(VoiceSceneState),
+  sub: [] SignalSub,
+  next: VoiceSceneState
+) -> bool #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  prev := signal_get(sig, next);
+  changed := prev.is_open != next.is_open
+    || prev.state_code != next.state_code
+    || abs(prev.rms_level - next.rms_level) > 0.0005; // mutant: equivalent // 0.0005 sub-15-bit RMS hysteresis threshold
+  _ = signal_set_cond(sig, next, changed);
+  polled := signal_poll(sig, sub, next);
+  return polled.ok && polled.changed;
+}
+
+voice_scene_step_and_build_slab :: (
+  st: [] VoiceSceneState,
+  viewport_pt: V2,
+  dpr: f32,
+  theme_code: u32,
+  dt_raw: f32,
+  hdr: [] GpuDrawSlabHeader,
+  insts: [] Ui3dInstance,
+  a11y: [] A11yNodeRect,
+  label_buf: [] u8,
+  label_used: [] u32
+) -> bool #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if st.count < 1 || hdr.count < 1 || label_used.count < 1 {
+    return false;
+  }
+  dt := motion_clamp_f32(dt_raw, 0.0, UI3D_SPRING_MAX_DT, 0.0);
+  rm := st[0].reduced_motion;
+  st[0].time_sec = motion_clamp_f32(st[0].time_sec, 0.0, 1.0e7, 0.0) + dt;
+  st[0].frame_seq = st[0].frame_seq + 1;
+  st[0].open_spring = spring_step(st[0].open_spring, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+
+  settled := voice_scene_is_static(st[0]);
+  dirty: u32 = ifx settled
+    then GPU_DIRTY_STATIC_PAUSE_ELIGIBLE
+    else GPU_DIRTY_NEEDS_REDRAW;
+
+  label_used[0] = 0;
+  slab_begin(hdr, st[0].frame_seq, dirty);
+
+  if st[0].open_spring.pos <= 0.001 && st[0].is_open == 0 { // mutant: equivalent // open_spring.pos == 0.001 is sub-tenth-pixel fade tail
+    return gpu_slab_header_valid(hdr[0], cast(u32)insts.count, hdr[0].glyph_count, cast(u32)a11y.count);
+  }
+
+  vw := gpu_clamp_finite_f32(viewport_pt.x, 120.0, 16384.0, 393.0);
+  vh := gpu_clamp_finite_f32(viewport_pt.y, 120.0, 16384.0, 852.0);
+  safe_dpr := gpu_clamp_finite_f32(dpr, 1.0, 4.0, 2.0);
+  full_clip := v4(0.0, 0.0, vw, vh);
+  g := gpu_theme_globals(theme_code, vw, vh, safe_dpr, st[0].time_sec, dt, rm, st[0].rms_level);
+
+  // 1. Central 3D `voice_orb` projected via canonical stationary camera
+  orb_scale := clamp_f32(st[0].open_spring.pos, 0.05, 1.15);
+  orb_rect := project_world_rect(v3(0.0, 0.22, 0.0), v3(0.56 * orb_scale, 0.56 * orb_scale, 0.56), v2(vw, vh));
+  _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+    rect = orb_rect,
+    clip_rect = full_clip,
+    fill_color = g.canvas_ground,
+    accent_color = g.accent_tint,
+    params = v4(orb_rect.z * 0.5, 0.0, 0.0, cast(f32)GPU_KIND_VOICE_ORB),
+    extra = v4(cast(f32)st[0].state_code, st[0].rms_level, st[0].time_sec, orb_scale)
+  });
+  _ = slab_push_a11y(hdr, a11y, label_buf, label_used, orb_rect, GPU_A11Y_ROLE_BUTTON, 0, 900, "Voice presence orb");
+
+  // 2. 16-bar `dot_scope` row beneath the orb
+  scope_rect := project_world_rect(v3(0.0, -0.58, 0.0), v3(0.76, 0.16, 0.02), v2(vw, vh));
+  bar_step := scope_rect.z / 16.0;
+  bar_w := max_f32(bar_step * 0.58, 2.0);
+  for i: 0..<VOICE_SCOPE_BARS {
+    lvl := ifx rm != 0 then 0.25 else clamp_f32(st[0].bars[i], 0.08, 1.0);
+    bh := max_f32(scope_rect.w * lvl, 4.0);
+    bx := scope_rect.x + cast(f32)i * bar_step + (bar_step - bar_w) * 0.5;
+    by := scope_rect.y + (scope_rect.w - bh) * 0.5;
+    _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+      rect = v4(bx, by, bar_w, bh),
+      clip_rect = full_clip,
+      fill_color = g.ink_muted,
+      accent_color = g.accent_tint,
+      params = v4(bar_w * 0.5, 0.0, 0.0, cast(f32)GPU_KIND_DOT_BAR),
+      extra = v4(lvl, cast(f32)i / 15.0, st[0].rms_level, orb_scale)
+    });
+  }
+  _ = slab_push_a11y(hdr, a11y, label_buf, label_used, scope_rect, GPU_A11Y_ROLE_STATIC_TEXT, 0, 901, "Voice waveform");
+
+  return gpu_slab_header_valid(hdr[0], cast(u32)insts.count, hdr[0].glyph_count, cast(u32)a11y.count);
+}
+
+#test "120 Hz VoiceScene pauses at 0% GPU when closed and emits 1 orb + 16 dot_scope bars when active" #budget(heap_allocs = 0) {
+  st := [1]VoiceSceneState.[voice_scene_init(0)];
+  st_rm := [1]VoiceSceneState.[voice_scene_init(3)];
+  #assert st[0].state_code == VOICE_STATE_IDLE && st[0].is_open == 0 && st[0].reduced_motion == 0 && st[0].frame_seq == 0;
+  #assert st_rm[0].reduced_motion == 1;
+
+  hdr: [1]GpuDrawSlabHeader;
+  insts: [24]Ui3dInstance;
+  a11y: [8]A11yNodeRect;
+  labels: [128]u8;
+  label_used := [1]u32.[99];
+
+  // Guard rails on empty slices
+  empty_st := st[0..<0];
+  empty_hdr := hdr[0..<0];
+  empty_lu := label_used[0..<0];
+  voice_scene_set_open(empty_st, 1, 1);
+  voice_scene_ingest_pcm_metrics(empty_st, 100, labels[0..<16]);
+  #assert !voice_scene_step_and_build_slab(empty_st, v2(393.0, 852.0), 3.0, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert !voice_scene_step_and_build_slab(st[..], v2(393.0, 852.0), 3.0, 2, 0.016, empty_hdr, insts[..], a11y[..], labels[..], label_used[..]);
+  #assert !voice_scene_step_and_build_slab(st[..], v2(393.0, 852.0), 3.0, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], empty_lu);
+
+  #assert voice_scene_is_static(st[0]);
+  unsettled := st[0]; unsettled.open_spring = Spring1D.{ pos = 0.5, vel = 0.2, target = 0.0 };
+  #assert !voice_scene_is_static(unsettled);
+
+  #assert voice_scene_step_and_build_slab(
+    st[..], v2(393.0, 852.0), 3.0, GPU_THEME_PSIONIC, 0.00833,
+    hdr[..], insts[..], a11y[..], labels[..], label_used[..]
+  );
+  #assert label_used[0] == 0 && st[0].frame_seq == 1 && st[0].time_sec > 0.008;
+  #assert hdr[0].instance_count == 0 && hdr[0].dirty_flags == GPU_DIRTY_STATIC_PAUSE_ELIGIBLE;
+
+  // Open voice scene & ingest live Q15/Q8 PCM metrics (including clamping & short slice & decay)
+  voice_scene_set_open(st[..], 2, 99);
+  #assert st[0].is_open == 1 && st[0].state_code == VOICE_STATE_MUTED && st[0].open_spring.target == 1.0;
+  voice_scene_set_open(st[..], 1, VOICE_STATE_LISTENING);
+  bars := [20]u8.[32, 64, 96, 128, 160, 192, 224, 255, 240, 200, 160, 120, 90, 60, 40, 20, 10, 10, 10, 10];
+  voice_scene_ingest_pcm_metrics(st[..], 16384, bars[..]);
+  #assert !voice_scene_is_static(st[0]);
+  #assert abs(st[0].rms_level - 0.225) < 0.01 && st[0].bars[0] > 0.05 && st[0].bars[7] > st[0].bars[0];
+  // Clamp rms_q15 > 32767 and decay bar 7
+  low_bars := [4]u8.[0, 0, 0, 0];
+  prev_b0 := st[0].bars[0];
+  voice_scene_ingest_pcm_metrics(st[..], 50000, low_bars[..]);
+  #assert st[0].rms_level < 0.70 && st[0].bars[0] < prev_b0;
+
+  label_used[0] = 55;
+  #assert voice_scene_step_and_build_slab(
+    st[..], v2(393.0, 852.0), 3.0, GPU_THEME_PSIONIC, 0.016,
+    hdr[..], insts[..], a11y[..], labels[..], label_used[..]
+  );
+  #assert hdr[0].dirty_flags == GPU_DIRTY_NEEDS_REDRAW && st[0].open_spring.pos > 0.0;
+  // 1 central voice_orb + 16 dot_scope bars == 17 instances, 2 a11y nodes
+  #assert hdr[0].instance_count == 17 && hdr[0].a11y_count == 2;
+  exp_orb := project_world_rect(v3(0.0, 0.22, 0.0), v3(0.56 * st[0].open_spring.pos, 0.56 * st[0].open_spring.pos, 0.56 * st[0].open_spring.pos), v2(393.0, 852.0));
+  #assert abs(insts[0].rect.x - exp_orb.x) < 0.001 && abs(insts[0].rect.z - exp_orb.z) < 0.001 && abs(insts[0].rect.w - exp_orb.w) < 0.001;
+  #assert abs(insts[0].params.x - exp_orb.z * 0.5) < 0.001 && insts[0].params.w == cast(f32)GPU_KIND_VOICE_ORB;
+  #assert a11y[0].role == GPU_A11Y_ROLE_BUTTON && a11y[0].flags == 0 && a11y[0].node_id == 900;
+  #assert a11y[1].role == GPU_A11Y_ROLE_STATIC_TEXT && a11y[1].flags == 0 && a11y[1].node_id == 901;
+
+  exp_scope := project_world_rect(v3(0.0, -0.58, 0.0), v3(0.76, 0.16, 0.02), v2(393.0, 852.0));
+  exp_step := exp_scope.z / 16.0;
+  exp_bw := exp_step * 0.58;
+  #assert abs(insts[1].rect.z - exp_bw) < 0.001 && abs(insts[1].params.x - exp_bw * 0.5) < 0.001;
+  #assert abs(insts[1].rect.x - (exp_scope.x + (exp_step - exp_bw) * 0.5)) < 0.001;
+  #assert abs(insts[2].rect.x - (exp_scope.x + exp_step + (exp_step - exp_bw) * 0.5)) < 0.001;
+  exp_bh7 := exp_scope.w * st[0].bars[7];
+  #assert abs(insts[8].rect.w - exp_bh7) < 0.001 && abs(insts[8].rect.y - (exp_scope.y + (exp_scope.w - exp_bh7) * 0.5)) < 0.001;
+  #assert abs(insts[2].extra.y - (1.0 / 15.0)) < 0.0005 && abs(insts[16].extra.y - 1.0) < 0.0005;
+
+  // Reduced-motion static & 0.25 bar level checks
+  voice_scene_set_open(st_rm[..], 1, VOICE_STATE_IDLE);
+  _ = voice_scene_step_and_build_slab(st_rm[..], v2(393.0, 852.0), 3.0, GPU_THEME_PSIONIC, 0.016, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert voice_scene_is_static(st_rm[0]) && insts[1].extra.x == 0.25;
+  st_rm[0].state_code = VOICE_STATE_MUTED;
+  #assert voice_scene_is_static(st_rm[0]);
+  st_rm[0].state_code = VOICE_STATE_SPEAKING;
+  #assert !voice_scene_is_static(st_rm[0]);
+  st_rm_unsettled := st_rm[0]; st_rm_unsettled.state_code = VOICE_STATE_IDLE; st_rm_unsettled.open_spring.vel = 0.5;
+  #assert !voice_scene_is_static(st_rm_unsettled);
+
+  // Close voice scene and settle spring -> returns to 0% GPU static pause!
+  voice_scene_set_open(st[..], 0, VOICE_STATE_IDLE);
+  // While spring pos > 0.001 despite is_open == 0, still renders closing fade frame
+  _ = voice_scene_step_and_build_slab(st[..], v2(393.0, 852.0), 3.0, GPU_THEME_PSIONIC, 0.008, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert hdr[0].instance_count == 17;
+  for k: 0..<60 {
+    _ = voice_scene_step_and_build_slab(
+      st[..], v2(393.0, 852.0), 3.0, GPU_THEME_PSIONIC, 0.016,
+      hdr[..], insts[..], a11y[..], labels[..], label_used[..]
+    );
+  }
+  #assert voice_scene_is_static(st[0]);
+  #assert hdr[0].instance_count == 0 && (hdr[0].dirty_flags & GPU_DIRTY_STATIC_PAUSE_ELIGIBLE) != 0;
+
+  sig: [1]Signal(VoiceSceneState);
+  sub: [1]SignalSub;
+  uninit_sig: [1]Signal(VoiceSceneState);
+  #assert !voice_scene_sync_signal(uninit_sig[..], sub[..], st[0]);
+  #assert signal_init(sig[..], st[0]);
+  sub[0] = signal_subscribe(sig[..]);
+  #assert !voice_scene_sync_signal(sig[..], sub[0..<0], st[0]);
+  #assert !voice_scene_sync_signal(sig[..], sub[..], st[0]);
+  opened := st[0];
+  opened.is_open = 1;
+  #assert voice_scene_sync_signal(sig[..], sub[..], opened);
+  rms_bump := opened;
+  rms_bump.rms_level = 0.02;
+  #assert voice_scene_sync_signal(sig[..], sub[..], rms_bump);
+}

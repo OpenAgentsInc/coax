@@ -1,0 +1,122 @@
+// Focused suite 2/7: #layer & #provide topological dependency sorting, static monomorphization,
+// nested lexical override, and reverse LIFO defer teardown (#15078, §2.1.B).
+#authority;
+
+TraceLog :: #service {
+  push :: (step: s64) #effects(TraceLog);
+  digest :: () -> s64 #effects(TraceLog);
+};
+
+Clock :: #service {
+  tick :: () -> s64 #effects(Clock);
+};
+
+StoreSvc :: #service {
+  read_base :: () -> s64 #effects(Clock, StoreSvc);
+};
+
+PipelineSvc :: #service {
+  compute_score :: (bonus: s64) -> s64 #effects(Clock, StoreSvc, PipelineSvc);
+};
+
+MemTraceLayer :: #layer TraceLog {
+  acc: s64;
+  push :: (step: s64) #effects(reads, writes, traps) {
+    acc = acc * 10 + step;
+  }
+  digest :: () -> s64 #effects(reads) {
+    return acc;
+  }
+};
+
+#layer SlowClockLayer : Clock {
+  t: s64;
+  init :: () #effects(writes, TraceLog) {
+    t = 100;
+    TraceLog.push(1);
+  }
+  deinit :: () #effects(TraceLog) {
+    TraceLog.push(6);
+  }
+  tick :: () -> s64 #effects(reads, writes, traps) {
+    t += 5;
+    return t;
+  }
+};
+
+FastClockLayer :: #layer Clock {
+  t: s64;
+  init :: () #effects(writes, TraceLog) {
+    t = 1000;
+    TraceLog.push(7);
+  }
+  deinit :: () #effects(TraceLog) {
+    TraceLog.push(8);
+  }
+  tick :: () -> s64 #effects(reads, writes, traps) {
+    t += 1;
+    return t;
+  }
+};
+
+SimStoreLayer :: #layer StoreSvc {
+  base: s64;
+  init :: () #effects(reads, writes, traps, Clock, TraceLog) {
+    base = Clock.tick() * 2;
+    TraceLog.push(2);
+  }
+  deinit :: () #effects(TraceLog) {
+    TraceLog.push(5);
+  }
+  read_base :: () -> s64 #effects(reads, traps, Clock) {
+    return base + Clock.tick();
+  }
+};
+
+SimPipelineLayer :: #layer PipelineSvc {
+  factor: s64;
+  init :: () #effects(reads, writes, traps, Clock, StoreSvc, TraceLog) {
+    factor = StoreSvc.read_base() + 3;
+    TraceLog.push(3);
+  }
+  deinit :: () #effects(TraceLog) {
+    TraceLog.push(4);
+  }
+  compute_score :: (bonus: s64) -> s64 #effects(reads, traps, Clock, StoreSvc) {
+    return factor + StoreSvc.read_base() + Clock.tick() + bonus;
+  }
+};
+
+run_pipeline_twice :: (b: s64) -> s64 #effects(traps, Clock, StoreSvc, PipelineSvc) {
+  return PipelineSvc.compute_score(b) + Clock.tick();
+}
+
+wasm_suite_verify :: (w_outer: s64, w_inner: s64, w_log: s64) -> s32 #export_c #effects(reads, writes, traps) {
+  res_outer: s64;
+  res_inner: s64;
+  log_final: s64;
+  #provide(MemTraceLayer) {
+    // Intentionally supply reverse dependency order: Pipeline -> Store -> Clock.
+    // Topological sort must init Clock(1) -> Store(2) -> Pipeline(3) and deinit (4)->(5)->(6)!
+    #provide(SimPipelineLayer, SimStoreLayer, SlowClockLayer) {
+      res_outer = run_pipeline_twice(7);
+      // Nested lexical override replaces Clock with FastClockLayer (7 -> 8)
+      #provide(FastClockLayer) {
+        res_inner = Clock.tick();
+      }
+    }
+    log_final = TraceLog.digest();
+  }
+  // SlowClock init: t=100; Store init: tick()->105, base=210; Pipeline init: read_base()=210+110=320, factor=323.
+  // compute_score(7): factor(323) + read_base(210+115=325) + tick(120) + 7 = 775; + tick(125) = 900.
+  // FastClock tick = 1001; trace = 1, 2, 3, 7, 8, 4, 5, 6 -> 12378456.
+  ok_all := res_outer == w_outer && res_inner == w_inner && log_final == w_log;
+  return ifx ok_all then cast(s32)0 else cast(s32)1;
+}
+
+#test "topological #layer init, monomorphized static dispatch, nested lexical override, and LIFO deinit" {
+  #assert wasm_suite_verify(900, 1001, 12378456) == 0;
+  #assert wasm_suite_verify(0, 1001, 12378456) == 1;
+  #assert wasm_suite_verify(900, 0, 12378456) == 1;
+  #assert wasm_suite_verify(900, 1001, 0) == 1;
+}

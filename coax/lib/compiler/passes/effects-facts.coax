@@ -1099,7 +1099,7 @@ EFF_fs_stmt :: (
 ) #effects(reads, writes, traps) {
   if !CNP_valid_id(sid, nodes.count) { return; }
   s := nodes[sid];
-  if s.kind == AG_TAG_STMT_TRANSACTION {
+  if s.kind == AG_TAG_STMT_TRANSACTION && !AG_has_flag(s.flags, AG_F_NO_HEAP_ALLOCS) {
     m0 := dst[0].byte_pos;
     CNP_push_diag(diags, dbuf, dst, s.loc, "E0708", m0, CNP_put_str(dbuf, m0, "#transaction is not supported under --freestanding"),
       "remove #transaction or omit --freestanding");
@@ -2085,6 +2085,10 @@ EFF_bpf_admit :: (
 
   r_fs0 := EFF_freestanding_admit(ts[..], ns[..], units[..], gens[0..<0], sids[..], uids[..], cids[..], ap[..], false, vis[..], diags[..], dbuf[..]);
   #assert !r_fs0.ok && r_fs0.diag_count == 2; // only print + #transaction when no_float=false!
+  ns[27].flags = AG_F_NO_HEAP_ALLOCS;
+  r_fs_nh := EFF_freestanding_admit(ts[..], ns[..], units[..], gens[0..<0], sids[..], uids[..], cids[..], ap[..], false, vis[..], diags[..], dbuf[..]);
+  #assert !r_fs_nh.ok && r_fs_nh.diag_count == 1; // #budget(heap_allocs = 0) stack-undo #transaction admitted under --freestanding!
+  ns[27].flags = 0;
   r_fs1 := EFF_freestanding_admit(ts[..], ns[..], units[..], gens[0..<0], sids[..], uids[..], cids[..], ap[..], true, vis[..], diags[..], dbuf[..]);
   #assert !r_fs1.ok && r_fs1.diag_count == 11;
 

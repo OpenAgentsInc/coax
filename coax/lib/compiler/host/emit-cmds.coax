@@ -190,6 +190,158 @@ HEM_report_inv_err :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, label: string, noun:
   HIO_err_ln2(mem, ar, msg, "");
 }
 
+HEM_jput :: (dst: [] u8, pos: int, s: string) -> int #effects(reads, writes, traps) {
+  if pos < 0 || pos + s.count > dst.count { return -1; }
+  for i: 0..<s.count { dst[pos + i] = s[i]; }
+  return pos + s.count;
+}
+
+HEM_jqstr :: (dst: [] u8, pos: int, s: string, pretty_svc: bool) -> int #effects(reads, writes, traps) {
+  if pos < 0 || pos + s.count * 2 + 4 > dst.count { return -1; }
+  p := pos;
+  dst[p] = '"'; p += 1;
+  i := 0;
+  while i < s.count {
+    if pretty_svc && i + 7 <= s.count && s[i] == '_' && s[i + 1] == '_' && s[i + 2] == 's' &&
+       s[i + 3] == 'v' && s[i + 4] == 'c' && s[i + 5] == '_' && s[i + 6] == '_' {
+      dst[p] = '.'; p += 1; i += 7; continue;
+    }
+    c := s[i];
+    if c == '"' || c == '\\' { dst[p] = '\\'; dst[p + 1] = c; p += 2; }
+    else if c == 10 { dst[p] = '\\'; dst[p + 1] = 'n'; p += 2; }
+    else if c == 13 { dst[p] = '\\'; dst[p + 1] = 'r'; p += 2; }
+    else if c == 9 { dst[p] = '\\'; dst[p + 1] = 't'; p += 2; }
+    else { dst[p] = c; p += 1; }
+    i += 1;
+  }
+  dst[p] = '"'; p += 1;
+  return p;
+}
+
+HEM_append_service_effects :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, f: HFE_File,
+  facts: HFE_PassFacts, selected: string, base_len: int, jbuf: [] u8
+) -> int #effects(reads, writes, traps) {
+  efs: [1] EFS_State;
+  orig_toks := mem.ps_tokens[src.ps_tok_off ..< src.ps_tok_off + src.ps_tok_cnt];
+  low_cap := orig_toks.count * 8 + 512;
+  efl_txt := HIO_bytes(mem, ar, orig_toks.count * 64 + 32768);
+  efl_ints := HIO_ints(mem, ar, low_cap * 18 + 64);
+  if ar[0].need_grow { return -1; }
+  if !EFL_scan_only(efs[..], orig_toks, efl_ints, efl_txt) {
+    HIO_ask_grow(ar, CDRV_F_BYTES, ar[0].byte_pos + 262144);
+    HIO_ask_grow(ar, CDRV_F_INTS, ar[0].int_pos + low_cap * 36);
+    return -1;
+  }
+  if efs[0].svc_cnt <= 0 { return base_len; }
+  np := facts.procs.count;
+  nodes := mem.ag_nodes[0..<f.ag_node_cnt];
+  meta_idx := HIO_ints(mem, ar, ifx np > 0 then np else 1);
+  parent := HIO_ints(mem, ar, ifx np > 0 then np else 1);
+  queue := HIO_ints(mem, ar, ifx np > 0 then np else 1);
+  pnames := HIO_strs(mem, ar, ifx np > 0 then np else 1);
+  if ar[0].need_grow { return -1; }
+  for i: 0..<np {
+    pid := facts.procs[i].proc_id;
+    if pid > 0 && pid < nodes.count {
+      pn := nodes[pid];
+      orig := ifx pn.origin > 0 && pn.origin < nodes.count then pn.origin else pid;
+      onm := nodes[orig].name;
+      pnames[i] = onm;
+      mi := EFS_find_proc(efs[..], onm);
+      if mi < 0 { mi = EFS_find_proc(efs[..], EFL_strip_spec_suffix(onm)); }
+      meta_idx[i] = mi;
+    } else {
+      pnames[i] = ""; meta_idx[i] = -1;
+    }
+  }
+  trim_end := base_len;
+  while trim_end > 0 && (jbuf[trim_end - 1] == 10 || jbuf[trim_end - 1] == 13 || jbuf[trim_end - 1] == ' ') { trim_end -= 1; }
+  if trim_end > 0 && jbuf[trim_end - 1] == '}' { trim_end -= 1; }
+  jp := trim_end;
+  jp = HEM_jput(jbuf, jp, ",\"services\":[");
+  for si: 0..<efs[0].svc_cnt {
+    if si > 0 { jp = HEM_jput(jbuf, jp, ","); }
+    jp = HEM_jqstr(jbuf, jp, efs[0].services[si].name, false);
+  }
+  jp = HEM_jput(jbuf, jp, "],\"service_procedures\":[");
+  wrote_p := 0;
+  for r: 0..<np {
+    rname := pnames[r];
+    if rname.count == 0 || HFE_has_substr(rname, "__svc__") { continue; }
+    if selected.count > 0 && rname != selected && EFL_strip_spec_suffix(rname) != selected { continue; }
+    for k: 0..<np { parent[k] = -2; }
+    parent[r] = r; queue[0] = r; head := 0; tail := 1;
+    inferred_svc: u64 = 0;
+    svc_term: [64]int;
+    for b: 0..<64 { svc_term[b] = -1; }
+    while head < tail {
+      cur := queue[head]; head += 1;
+      cmi := meta_idx[cur];
+      if cmi >= 0 {
+        own_s := efs[0].procs[cmi].intrinsic_svc_mask;
+        if own_s != 0 {
+          inferred_svc |= own_s;
+          for b: 0..<efs[0].svc_cnt {
+            if (own_s & (cast(u64)1 << cast(u64)b)) != 0 && svc_term[b] < 0 { svc_term[b] = cur; }
+          }
+        }
+      }
+      for e: facts.edges {
+        if e.from == cur && e.to >= 0 && e.to < np && parent[e.to] == -2 {
+          parent[e.to] = cur; queue[tail] = e.to; tail += 1;
+        }
+      }
+    }
+    rmi := meta_idx[r];
+    decl_svc: u64 = ifx rmi >= 0 && efs[0].procs[rmi].has_explicit_effects then efs[0].procs[rmi].declared_svc_mask else 0;
+    if decl_svc == 0 && inferred_svc == 0 { continue; }
+    if wrote_p > 0 { jp = HEM_jput(jbuf, jp, ","); }
+    jp = HEM_jput(jbuf, jp, "{\"name\":");
+    jp = HEM_jqstr(jbuf, jp, rname, false);
+    jp = HEM_jput(jbuf, jp, ",\"declared_services\":[");
+    dc := 0;
+    for b: 0..<efs[0].svc_cnt {
+      if (decl_svc & (cast(u64)1 << cast(u64)b)) != 0 {
+        if dc > 0 { jp = HEM_jput(jbuf, jp, ","); }
+        jp = HEM_jqstr(jbuf, jp, efs[0].services[b].name, false);
+        dc += 1;
+      }
+    }
+    jp = HEM_jput(jbuf, jp, "],\"required_services\":[");
+    rc := 0;
+    for b: 0..<efs[0].svc_cnt {
+      if (inferred_svc & (cast(u64)1 << cast(u64)b)) != 0 {
+        if rc > 0 { jp = HEM_jput(jbuf, jp, ","); }
+        jp = HEM_jqstr(jbuf, jp, efs[0].services[b].name, false);
+        rc += 1;
+      }
+    }
+    jp = HEM_jput(jbuf, jp, "],\"witnesses\":[");
+    wc := 0;
+    for b: 0..<efs[0].svc_cnt {
+      if (inferred_svc & (cast(u64)1 << cast(u64)b)) != 0 {
+        if wc > 0 { jp = HEM_jput(jbuf, jp, ","); }
+        jp = HEM_jput(jbuf, jp, "{\"service\":");
+        jp = HEM_jqstr(jbuf, jp, efs[0].services[b].name, false);
+        jp = HEM_jput(jbuf, jp, ",\"path\":[");
+        chain: [64]int; clen := 0; at := svc_term[b];
+        while at >= 0 && clen < 64 { chain[clen] = at; clen += 1; if at == r { break; } at = parent[at]; }
+        for ci: 0..<clen {
+          if ci > 0 { jp = HEM_jput(jbuf, jp, ","); }
+          jp = HEM_jqstr(jbuf, jp, pnames[chain[clen - 1 - ci]], true);
+        }
+        jp = HEM_jput(jbuf, jp, "]}");
+        wc += 1;
+      }
+    }
+    jp = HEM_jput(jbuf, jp, "]}");
+    wrote_p += 1;
+  }
+  jp = HEM_jput(jbuf, jp, "]}\n");
+  return jp;
+}
+
 HEM_effects_report :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, f: [] HFE_File, opts: HFE_EmitOpts, selected: string, out_text: [] string) -> bool #effects(foreign, io, reads, writes, traps) {
   pin: [1] HFE_PassInput;
   facts: [1] HFE_PassFacts;
@@ -213,7 +365,13 @@ HEM_effects_report :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState
       iblk[n * 3 ..< n * 4], iblk[n * 4 ..< n * 5], iblk[n * 5 ..< n * 5 + 9], obuf
     );
     if rr.status == 0 {
-      if out_text.count > 0 { out_text[0] = cast(string)obuf[0..<rr.byte_len]; }
+      nlen := rr.byte_len;
+      if f[0].efs_active {
+        nlen = HEM_append_service_effects(mem, ar, src, f[0], facts[0], selected, rr.byte_len, obuf);
+        if ar[0].need_grow { return false; }
+        if nlen < 0 { cap *= 2; continue; }
+      }
+      if out_text.count > 0 { out_text[0] = cast(string)obuf[0..<nlen]; }
       return true;
     }
     if rr.status != 1 {

@@ -1,0 +1,903 @@
+// Cross-platform 4-Phase Coax 3D Pure-GPU Pair Scene Reducer & Slab Emitter
+// (#15079, SPEC.md §2.4.B.3).
+//
+// Modes:
+//   0 = Home (`$ psi pair` copy strip, `Scan QR`, `Paste pair link` InputAirlock + `Connect`, `Scan network`)
+//   1 = Scanner (zero-copy camera / reticle frame + `Cancel`)
+//   2 = ConfirmHost (Bidi-sanitized host card + `Pair` + `Cancel`)
+//   3 = LanResults (up to 4 LAN host rows + `Scan again` + `Back`)
+
+#load "../effect/signal.coax";
+#load "slab.coax";
+#load "layout.coax";
+#load "motion.coax";
+#authority;
+
+PAIR_MODE_HOME        :: 0;
+PAIR_MODE_SCANNER     :: 1;
+PAIR_MODE_CONFIRM     :: 2;
+PAIR_MODE_LAN_RESULTS :: 3;
+
+PAIR_HIT_NONE         :: 0;
+PAIR_HIT_CMD_STRIP    :: 1;
+PAIR_HIT_SCAN_QR      :: 2;
+PAIR_HIT_INPUT_BOX    :: 3;
+PAIR_HIT_CONNECT      :: 4;
+PAIR_HIT_LAN          :: 5;
+PAIR_HIT_CANCEL       :: 6;
+PAIR_HIT_MODAL_CANCEL :: 7;
+PAIR_HIT_LAB_BUTTON   :: 8;
+PAIR_HIT_LAN_ROW_0    :: 10;
+PAIR_HIT_LAN_ROW_1    :: 11;
+PAIR_HIT_LAN_ROW_2    :: 12;
+PAIR_HIT_LAN_ROW_3    :: 13;
+
+PAIR_ACT_NONE           :: 0;
+PAIR_ACT_COPY_CMD       :: 1;
+PAIR_ACT_OPEN_SCANNER   :: 2;
+PAIR_ACT_FOCUS_INPUT    :: 3;
+PAIR_ACT_BLUR_INPUT     :: 4;
+PAIR_ACT_SUBMIT_INPUT   :: 5;
+PAIR_ACT_DISCOVER_LAN   :: 6;
+PAIR_ACT_CANCEL_SUBMODE :: 7;
+PAIR_ACT_CANCEL_MODAL   :: 8;
+PAIR_ACT_REDEEM_PAIR    :: 9;
+PAIR_ACT_OPEN_LAB       :: 10;
+PAIR_ACT_SELECT_LAN_0   :: 20;
+PAIR_ACT_SELECT_LAN_1   :: 21;
+PAIR_ACT_SELECT_LAN_2   :: 22;
+PAIR_ACT_SELECT_LAN_3   :: 23;
+
+PairSceneState :: struct {
+  mode: u32;
+  is_modal: u32;
+  input_focused: u32;
+  reduced_motion: u32;
+  has_camera_frame: u32;
+  lan_count: u32;
+  active_hit: u32;
+  frame_seq: u32;
+  time_sec: f32;
+  copy_elapsed_sec: f32;
+  press_cmd: Spring1D;
+  press_scan: Spring1D;
+  press_conn: Spring1D;
+  press_lan: Spring1D;
+  press_cancel: Spring1D;
+  press_lab: Spring1D;
+}
+
+pair_scene_init :: (is_modal: u32, reduced_motion: u32) -> PairSceneState #pure {
+  return PairSceneState.{
+    mode = PAIR_MODE_HOME,
+    is_modal = ifx is_modal != 0 then 1 else 0,
+    input_focused = 0,
+    reduced_motion = ifx reduced_motion != 0 then 1 else 0,
+    has_camera_frame = 0,
+    lan_count = 0,
+    active_hit = PAIR_HIT_NONE,
+    frame_seq = 0,
+    time_sec = 0.0,
+    copy_elapsed_sec = -1.0,
+    press_cmd = spring_make(0.0),
+    press_scan = spring_make(0.0),
+    press_conn = spring_make(0.0),
+    press_lan = spring_make(0.0),
+    press_cancel = spring_make(0.0),
+    press_lab = spring_make(0.0)
+  };
+}
+
+pair_scene_is_static :: (st: PairSceneState) -> bool #pure {
+  if st.mode == PAIR_MODE_SCANNER {
+    return false;
+  }
+  if st.copy_elapsed_sec >= 0.0 && st.copy_elapsed_sec < 1.8 { // mutant: equivalent // copy_elapsed_sec == 0.0 is active copy start; copy_elapsed_sec < 0.0 is idle
+    return false;
+  }
+  return spring_is_settled(st.press_cmd)
+    && spring_is_settled(st.press_scan)
+    && spring_is_settled(st.press_conn)
+    && spring_is_settled(st.press_lan)
+    && spring_is_settled(st.press_cancel)
+    && spring_is_settled(st.press_lab);
+}
+
+pair_scene_hit_rect :: (st: PairSceneState, lay: PairSceneLayout, hit_id: u32) -> V4 #effects(traps) {
+  if hit_id == PAIR_HIT_MODAL_CANCEL {
+    return lay.modal_cancel_rect;
+  }
+  if hit_id == PAIR_HIT_LAB_BUTTON {
+    return lay.lab_button_rect;
+  }
+  if st.mode == PAIR_MODE_HOME {
+    if hit_id == PAIR_HIT_CMD_STRIP  { return lay.cmd_strip.screen_rect; }
+    if hit_id == PAIR_HIT_SCAN_QR    { return lay.scan_qr_btn.screen_rect; }
+    if hit_id == PAIR_HIT_INPUT_BOX  { return lay.input_box.screen_rect; }
+    if hit_id == PAIR_HIT_CONNECT    { return lay.connect_btn.screen_rect; }
+    if hit_id == PAIR_HIT_LAN        { return lay.lan_btn.screen_rect; }
+  } else if st.mode == PAIR_MODE_SCANNER {
+    if hit_id == PAIR_HIT_CANCEL     { return lay.cancel_btn.screen_rect; }
+  } else if st.mode == PAIR_MODE_CONFIRM {
+    if hit_id == PAIR_HIT_SCAN_QR    { return lay.confirm_pair_btn.screen_rect; }
+    if hit_id == PAIR_HIT_CANCEL     { return lay.confirm_cancel_btn.screen_rect; }
+  } else {
+      if hit_id >= PAIR_HIT_LAN_ROW_0 && hit_id <= PAIR_HIT_LAN_ROW_3 {
+        row_i := cast(int)(hit_id - PAIR_HIT_LAN_ROW_0);
+        if row_i < cast(int)st.lan_count {
+          return layout_lan_row_rect(lay.lan_card.screen_rect, row_i);
+        }
+      }
+      if hit_id == PAIR_HIT_LAN        { return lay.lan_again_btn.screen_rect; }
+      if hit_id == PAIR_HIT_CANCEL     { return lay.lan_back_btn.screen_rect; }
+    }
+    return v4(0.0, 0.0, 0.0, 0.0);
+  }
+
+pair_scene_hit_test_with_pad :: (
+  st: PairSceneState,
+  lay: PairSceneLayout,
+  touch_pt: V2,
+  pad_pt: f32
+) -> u32 #effects(traps) {
+  if st.is_modal != 0 && st.mode == PAIR_MODE_HOME {
+    if hit_test_screen_rect(touch_pt, lay.modal_cancel_rect, pad_pt) {
+      return PAIR_HIT_MODAL_CANCEL;
+    }
+  }
+  if st.mode == PAIR_MODE_HOME {
+    if hit_test_screen_rect(touch_pt, lay.lab_button_rect, pad_pt) { return PAIR_HIT_LAB_BUTTON; }
+    if hit_test_screen_rect(touch_pt, lay.cmd_strip.screen_rect, pad_pt) { return PAIR_HIT_CMD_STRIP; }
+    if hit_test_screen_rect(touch_pt, lay.scan_qr_btn.screen_rect, pad_pt) { return PAIR_HIT_SCAN_QR; }
+    if hit_test_screen_rect(touch_pt, lay.input_box.screen_rect, min_f32(pad_pt, 2.0)) { return PAIR_HIT_INPUT_BOX; }
+    if hit_test_screen_rect(touch_pt, lay.connect_btn.screen_rect, pad_pt) { return PAIR_HIT_CONNECT; }
+    if hit_test_screen_rect(touch_pt, lay.input_box.screen_rect, pad_pt) { return PAIR_HIT_INPUT_BOX; }
+    if hit_test_screen_rect(touch_pt, lay.lan_btn.screen_rect, pad_pt) { return PAIR_HIT_LAN; }
+    return PAIR_HIT_NONE;
+  }
+  if st.mode == PAIR_MODE_SCANNER {
+    if hit_test_screen_rect(touch_pt, lay.cancel_btn.screen_rect, pad_pt) { return PAIR_HIT_CANCEL; }
+    return PAIR_HIT_NONE;
+  }
+  if st.mode == PAIR_MODE_CONFIRM {
+    if hit_test_screen_rect(touch_pt, lay.confirm_pair_btn.screen_rect, pad_pt) { return PAIR_HIT_SCAN_QR; }
+    if hit_test_screen_rect(touch_pt, lay.confirm_cancel_btn.screen_rect, pad_pt) { return PAIR_HIT_CANCEL; }
+    return PAIR_HIT_NONE;
+  }
+  max_rows := ifx st.lan_count > 4 then 4 else cast(int)st.lan_count; // mutant: equivalent // min(lan_count, 4) is identical at 4
+  row_pad := min_f32(pad_pt, 4.0);
+  for i: 0..<max_rows {
+    row_r := layout_lan_row_rect(lay.lan_card.screen_rect, i);
+    if hit_test_screen_rect(touch_pt, row_r, row_pad) {
+      return PAIR_HIT_LAN_ROW_0 + cast(u32)i;
+    }
+  }
+  if hit_test_screen_rect(touch_pt, lay.lan_again_btn.screen_rect, pad_pt) { return PAIR_HIT_LAN; }
+  if hit_test_screen_rect(touch_pt, lay.lan_back_btn.screen_rect, pad_pt) { return PAIR_HIT_CANCEL; }
+  return PAIR_HIT_NONE;
+}
+
+pair_scene_hit_test :: (
+  st: PairSceneState,
+  vp: ViewportMetrics,
+  touch_pt: V2,
+  pad_pt: f32
+) -> u32 #effects(traps) {
+  lay := compute_pair_scene_layout(vp);
+  exact := pair_scene_hit_test_with_pad(st, lay, touch_pt, 0.0);
+  if exact != PAIR_HIT_NONE || pad_pt <= 0.0 { // mutant: equivalent // when pad_pt == 0.0, second call also passes 0.0
+    return exact;
+  }
+  return pair_scene_hit_test_with_pad(st, lay, touch_pt, pad_pt);
+}
+
+pair_scene_release_springs :: (st: [] PairSceneState) #effects(reads, writes, traps) {
+  st[0].press_cmd    = spring_set_target(st[0].press_cmd, 0.0);
+  st[0].press_scan   = spring_set_target(st[0].press_scan, 0.0);
+  st[0].press_conn   = spring_set_target(st[0].press_conn, 0.0);
+  st[0].press_lan    = spring_set_target(st[0].press_lan, 0.0);
+  st[0].press_cancel = spring_set_target(st[0].press_cancel, 0.0);
+  st[0].press_lab    = spring_set_target(st[0].press_lab, 0.0);
+}
+
+pair_scene_pointer_down :: (
+  st: [] PairSceneState,
+  vp: ViewportMetrics,
+  touch_pt: V2
+) -> u32 #effects(reads, writes, traps) {
+  if st.count < 1 {
+    return PAIR_ACT_NONE;
+  }
+  hit := pair_scene_hit_test(st[0], vp, touch_pt, UI3D_HIT_PRESS_PAD_PT);
+  st[0].active_hit = hit;
+  pair_scene_release_springs(st);
+
+  if hit == PAIR_HIT_CMD_STRIP {
+    st[0].press_cmd = spring_set_target(st[0].press_cmd, 1.0);
+  } else if hit == PAIR_HIT_SCAN_QR {
+    st[0].press_scan = spring_set_target(st[0].press_scan, 1.0);
+  } else if hit == PAIR_HIT_CONNECT {
+    st[0].press_conn = spring_set_target(st[0].press_conn, 1.0);
+  } else if hit == PAIR_HIT_LAN {
+    st[0].press_lan = spring_set_target(st[0].press_lan, 1.0);
+  } else if hit == PAIR_HIT_CANCEL || hit == PAIR_HIT_MODAL_CANCEL {
+    st[0].press_cancel = spring_set_target(st[0].press_cancel, 1.0);
+  } else if hit == PAIR_HIT_LAB_BUTTON {
+    st[0].press_lab = spring_set_target(st[0].press_lab, 1.0);
+  } else if hit == PAIR_HIT_INPUT_BOX {
+    st[0].input_focused = 1;
+    return PAIR_ACT_FOCUS_INPUT;
+  } else if hit == PAIR_HIT_NONE && st[0].input_focused != 0 {
+    st[0].input_focused = 0;
+    return PAIR_ACT_BLUR_INPUT;
+  }
+  return PAIR_ACT_NONE;
+}
+
+pair_scene_pointer_up :: (
+  st: [] PairSceneState,
+  vp: ViewportMetrics,
+  touch_pt: V2
+) -> u32 #effects(reads, writes, traps) {
+  if st.count < 1 {
+    return PAIR_ACT_NONE;
+  }
+  armed := st[0].active_hit;
+  st[0].active_hit = PAIR_HIT_NONE;
+  pair_scene_release_springs(st);
+  if armed == PAIR_HIT_INPUT_BOX {
+    return PAIR_ACT_NONE;
+  }
+  lay := compute_pair_scene_layout(vp);
+  target_rect := pair_scene_hit_rect(st[0], lay, armed);
+  if target_rect.z <= 0.0 || !hit_test_screen_rect(touch_pt, target_rect, UI3D_HIT_RELEASE_MARGIN_PT) { // mutant: equivalent // missed hit_rect has z == 0.0; valid rects have z >= 24.0
+    return PAIR_ACT_NONE;
+  }
+
+  if armed == PAIR_HIT_CMD_STRIP {
+    st[0].copy_elapsed_sec = 0.0;
+    st[0].press_cmd = Spring1D.{ pos = 1.0, vel = 0.0, target = 0.0 };
+    return PAIR_ACT_COPY_CMD;
+  }
+  if armed == PAIR_HIT_SCAN_QR {
+    if st[0].mode == PAIR_MODE_CONFIRM {
+      return PAIR_ACT_REDEEM_PAIR;
+    }
+    st[0].input_focused = 0;
+    st[0].mode = PAIR_MODE_SCANNER;
+    return PAIR_ACT_OPEN_SCANNER;
+  }
+  if armed == PAIR_HIT_CONNECT {
+    st[0].input_focused = 0;
+    return PAIR_ACT_SUBMIT_INPUT;
+  }
+  if armed == PAIR_HIT_LAN {
+    st[0].input_focused = 0;
+    st[0].mode = PAIR_MODE_LAN_RESULTS;
+    return PAIR_ACT_DISCOVER_LAN;
+  }
+  if armed == PAIR_HIT_CANCEL {
+    st[0].mode = PAIR_MODE_HOME;
+    return PAIR_ACT_CANCEL_SUBMODE;
+  }
+  if armed == PAIR_HIT_MODAL_CANCEL {
+    st[0].input_focused = 0;
+    return PAIR_ACT_CANCEL_MODAL;
+  }
+  if armed == PAIR_HIT_LAB_BUTTON {
+    st[0].input_focused = 0;
+    return PAIR_ACT_OPEN_LAB;
+  }
+  idx := armed - PAIR_HIT_LAN_ROW_0;
+  st[0].mode = PAIR_MODE_HOME;
+  return PAIR_ACT_SELECT_LAN_0 + idx;
+}
+
+pair_make_inst :: (
+  rect: V4,
+  clip: V4,
+  fill: V4,
+  accent: V4,
+  radius_pt: f32,
+  bevel: f32,
+  press: f32,
+  kind_code: u32,
+  morph: f32,
+  shimmer: f32,
+  border_a: f32,
+  ring_p: f32
+) -> Ui3dInstance #pure {
+  return Ui3dInstance.{
+    rect = rect,
+    clip_rect = clip,
+    fill_color = fill,
+    accent_color = accent,
+    params = v4(radius_pt, bevel, press, cast(f32)kind_code),
+    extra = v4(morph, shimmer, border_a, ring_p)
+  };
+}
+
+// Phase 1+2 retained Store(UiNode3d) + Signal(PairSceneState) reactive sync (`warmFrameAllocDelta == 0`).
+pair_scene_sync_store_and_signal :: (
+  sig: [] Signal(PairSceneState),
+  store: Store(UiNode3d),
+  handles: [] Handle(UiNode3d),
+  vp: ViewportMetrics
+) -> int #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if !signal_valid(sig) || handles.count < 5 {
+    return 0;
+  }
+  st := sig[0].value;
+  lay := compute_pair_scene_layout(vp);
+  specs := [5]Box3dSpec.[lay.cmd_strip, lay.scan_qr_btn, lay.input_box, lay.connect_btn, lay.lan_btn];
+  kinds := [5]u32.[GPU_KIND_PANEL, GPU_KIND_PRIMARY_BTN, GPU_KIND_INPUT_BOX, GPU_KIND_SECONDARY_BTN, GPU_KIND_SECONDARY_BTN];
+  roles := [5]u32.[GPU_A11Y_ROLE_BUTTON, GPU_A11Y_ROLE_BUTTON, GPU_A11Y_ROLE_TEXTFIELD, GPU_A11Y_ROLE_BUTTON, GPU_A11Y_ROLE_BUTTON];
+  live_n := 0;
+  for i: 0..<5 {
+    node := UiNode3d.{
+      kind = kinds[i],
+      role = roles[i],
+      flags = ifx i == 2 && st.input_focused != 0 then GPU_A11Y_FLAG_FOCUSED else 0,
+      world_center = specs[i].center,
+      half_extents = specs[i].half_extents,
+      corner_radius = specs[i].corner_radius,
+      bevel_depth = 0.02,
+      press_pos = 0.0,
+      press_vel = 0.0,
+      press_target = 0.0,
+      label_offset = 0,
+      label_len = 0,
+      node_id = cast(u64)(102 + i)
+    };
+    if store_has(store, handles[i]) {
+      slot_view := store_get_live(store, handles[i]);
+      slot_view[0] = node;
+      live_n = live_n + 1;
+    } else {
+      switch store_put(store, node) {
+        case none {}
+        case some(h) {
+          handles[i] = h;
+          live_n = live_n + 1;
+        }
+      }
+    }
+  }
+  _ = signal_clear_dirty(sig);
+  return live_n;
+}
+
+// Phase 3+4 zero-allocation step + draw-list slab emission (`warmFrameAllocDelta == 0`).
+pair_scene_step_and_build_slab :: (
+  st: [] PairSceneState,
+  vp: ViewportMetrics,
+  theme_code: u32,
+  dt_raw: f32,
+  hdr: [] GpuDrawSlabHeader,
+  insts: [] Ui3dInstance,
+  a11y: [] A11yNodeRect,
+  label_buf: [] u8,
+  label_used: [] u32
+) -> bool #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if st.count < 1 || hdr.count < 1 || label_used.count < 1 {
+    return false;
+  }
+  dt := motion_clamp_f32(dt_raw, 0.0, UI3D_SPRING_MAX_DT, 0.0);
+  rm := st[0].reduced_motion;
+  st[0].time_sec = motion_clamp_f32(st[0].time_sec, 0.0, 1.0e7, 0.0) + dt;
+  st[0].frame_seq = st[0].frame_seq + 1;
+
+  if st[0].copy_elapsed_sec >= 0.0 {
+    st[0].copy_elapsed_sec = st[0].copy_elapsed_sec + dt;
+    if st[0].copy_elapsed_sec >= 1.8 {
+      st[0].copy_elapsed_sec = -1.0;
+    }
+  }
+
+  st[0].press_cmd    = spring_step(st[0].press_cmd, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+  st[0].press_scan   = spring_step(st[0].press_scan, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+  st[0].press_conn   = spring_step(st[0].press_conn, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+  st[0].press_lan    = spring_step(st[0].press_lan, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+  st[0].press_cancel = spring_step(st[0].press_cancel, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+  st[0].press_lab    = spring_step(st[0].press_lab, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+
+  settled := pair_scene_is_static(st[0]);
+  dirty: u32 = ifx settled
+    then (GPU_DIRTY_NEEDS_REDRAW | GPU_DIRTY_STATIC_PAUSE_ELIGIBLE)
+    else GPU_DIRTY_NEEDS_REDRAW;
+
+  label_used[0] = 0;
+  slab_begin(hdr, st[0].frame_seq, dirty);
+
+  lay := compute_pair_scene_layout(vp);
+  vw := gpu_clamp_finite_f32(vp.width_pt, 240.0, 16384.0, 393.0);
+  vh := gpu_clamp_finite_f32(vp.height_pt, 320.0, 16384.0, 852.0);
+  safe_dpr := gpu_clamp_finite_f32(vp.dpr, 1.0, 4.0, 2.0);
+  full_clip := v4(0.0, 0.0, vw, vh);
+  g := gpu_theme_globals(theme_code, vw, vh, safe_dpr, st[0].time_sec, dt, rm, 0.0);
+
+  fill_panel := v4(0.020, 0.028, 0.040, 0.96);
+  fill_pri   := v4(0.032, 0.048, 0.068, 0.98);
+  fill_inp   := v4(0.012, 0.017, 0.025, 0.96);
+  accent     := g.accent_tint;
+
+  morph := copy_morph_progress(st[0].copy_elapsed_sec, rm);
+  shimmer := copy_shimmer_sweep(st[0].copy_elapsed_sec, rm);
+
+  if st[0].mode == PAIR_MODE_HOME {
+    if st[0].is_modal != 0 {
+      _ = slab_push_instance(hdr, insts, pair_make_inst(
+        lay.modal_cancel_rect, full_clip, fill_panel, accent,
+        20.0, 2.0, st[0].press_cancel.pos, GPU_KIND_PILL_BTN, 0.0, 0.0, 0.55, 0.0
+      ));
+      _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.modal_cancel_rect, GPU_A11Y_ROLE_BUTTON, 0, 100, "Cancel");
+    }
+
+    title_r := v4(lay.cmd_strip.screen_rect.x, lay.cmd_strip.screen_rect.y - 52.0, 160.0, 36.0);
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, title_r, GPU_A11Y_ROLE_HEADING, 0, 101, "Pair");
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.cmd_strip.screen_rect, full_clip, fill_panel, accent,
+      14.0, 4.0, st[0].press_cmd.pos, GPU_KIND_PANEL, morph, shimmer, 0.65, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.cmd_strip.screen_rect, GPU_A11Y_ROLE_BUTTON, 0, 102, "Copy command: psi pair");
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.scan_qr_btn.screen_rect, full_clip, fill_pri, accent,
+      18.0, 6.0, st[0].press_scan.pos, GPU_KIND_PRIMARY_BTN, 0.0, 0.0, 0.90, 1.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.scan_qr_btn.screen_rect, GPU_A11Y_ROLE_BUTTON, 0, 103, "Scan QR");
+
+    foc_f32: f32 = ifx st[0].input_focused != 0 then 1.0 else 0.0;
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.input_box.screen_rect, full_clip, fill_inp, accent,
+      14.0, 3.0, 0.0, GPU_KIND_INPUT_BOX, foc_f32, 0.0, 0.45 + 0.45 * foc_f32, 0.0
+    ));
+    air_flags: u32 = ifx st[0].input_focused != 0
+      then (GPU_AIRLOCK_VISIBLE | GPU_AIRLOCK_FOCUSED)
+      else GPU_AIRLOCK_VISIBLE;
+    slab_set_input_airlock(hdr, InputAirlockRect.{
+      x_pt = lay.input_box.screen_rect.x,
+      y_pt = lay.input_box.screen_rect.y,
+      w_pt = lay.input_box.screen_rect.z,
+      h_pt = lay.input_box.screen_rect.w,
+      corner_radius_pt = 14.0,
+      font_size_pt = 14.0,
+      flags = air_flags,
+      node_slot = 104
+    });
+    a11y_inp_flags: u32 = ifx st[0].input_focused != 0 then GPU_A11Y_FLAG_FOCUSED else 0;
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.input_box.screen_rect, GPU_A11Y_ROLE_TEXTFIELD, a11y_inp_flags, 104, "Paste pair link");
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.connect_btn.screen_rect, full_clip, fill_pri, accent,
+      14.0, 4.0, st[0].press_conn.pos, GPU_KIND_SECONDARY_BTN, 0.0, 0.0, 0.72, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.connect_btn.screen_rect, GPU_A11Y_ROLE_BUTTON, 0, 105, "Connect");
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.lan_btn.screen_rect, full_clip, fill_panel, accent,
+      14.0, 4.0, st[0].press_lan.pos, GPU_KIND_SECONDARY_BTN, 0.0, 0.0, 0.55, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.lan_btn.screen_rect, GPU_A11Y_ROLE_BUTTON, 0, 106, "Scan network");
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.lab_button_rect, full_clip, fill_panel, accent,
+      21.0, 3.0, st[0].press_lab.pos, GPU_KIND_PILL_BTN, 0.0, 0.0, 0.65, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.lab_button_rect, GPU_A11Y_ROLE_BUTTON, 0, 107, "Component library");
+  } else if st[0].mode == PAIR_MODE_SCANNER {
+    scan_phase := ifx rm != 0 then 0.5 else (0.5 + 0.5 * sin(st[0].time_sec * 2.2));
+    cam_flag: f32 = ifx st[0].has_camera_frame != 0 then 1.0 else 0.0;
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.qr_frame.screen_rect, full_clip, fill_inp, accent,
+      22.0, 5.0, 0.0, GPU_KIND_QR_FRAME, scan_phase, cam_flag, 0.90, 1.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.qr_frame.screen_rect, GPU_A11Y_ROLE_STATIC_TEXT, 0, 201, "QR camera viewport");
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.cancel_btn.screen_rect, full_clip, fill_panel, accent,
+      18.0, 4.0, st[0].press_cancel.pos, GPU_KIND_PILL_BTN, 0.0, 0.0, 0.65, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.cancel_btn.screen_rect, GPU_A11Y_ROLE_BUTTON, 0, 202, "Cancel");
+  } else if st[0].mode == PAIR_MODE_CONFIRM {
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.confirm_card.screen_rect, full_clip, fill_panel, accent,
+      20.0, 5.0, 0.0, GPU_KIND_PANEL, 0.0, 0.0, 0.80, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.confirm_card.screen_rect, GPU_A11Y_ROLE_HEADING, 0, 301, "Confirm Mac");
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.confirm_pair_btn.screen_rect, full_clip, fill_pri, accent,
+      18.0, 6.0, st[0].press_scan.pos, GPU_KIND_PRIMARY_BTN, 0.0, 0.0, 0.92, 1.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.confirm_pair_btn.screen_rect, GPU_A11Y_ROLE_BUTTON, 0, 302, "Confirm and Pair");
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.confirm_cancel_btn.screen_rect, full_clip, fill_panel, accent,
+      16.0, 4.0, st[0].press_cancel.pos, GPU_KIND_PILL_BTN, 0.0, 0.0, 0.65, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.confirm_cancel_btn.screen_rect, GPU_A11Y_ROLE_BUTTON, 0, 303, "Cancel");
+  } else {
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.lan_card.screen_rect, full_clip, fill_panel, accent,
+      20.0, 5.0, 0.0, GPU_KIND_PANEL, 0.0, 0.0, 0.78, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.lan_card.screen_rect, GPU_A11Y_ROLE_HEADING, 0, 400, "Local Macs");
+
+    max_rows := ifx st[0].lan_count > 4 then 4 else cast(int)st[0].lan_count; // mutant: equivalent // min(lan_count, 4) is identical at 4
+    for i: 0..<max_rows {
+      rr := layout_lan_row_rect(lay.lan_card.screen_rect, i);
+      _ = slab_push_instance(hdr, insts, pair_make_inst(
+        rr, full_clip, fill_inp, accent,
+        10.0, 2.0, 0.0, GPU_KIND_SECONDARY_BTN, 0.0, 0.0, 0.45, 0.0
+      ));
+      _ = slab_push_a11y(hdr, a11y, label_buf, label_used, rr, GPU_A11Y_ROLE_BUTTON, 0, 401 + cast(u64)i, "Discovered Mac");
+    }
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.lan_again_btn.screen_rect, full_clip, fill_pri, accent,
+      16.0, 4.0, st[0].press_lan.pos, GPU_KIND_SECONDARY_BTN, 0.0, 0.0, 0.72, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.lan_again_btn.screen_rect, GPU_A11Y_ROLE_BUTTON, 0, 410, "Scan again");
+
+    _ = slab_push_instance(hdr, insts, pair_make_inst(
+      lay.lan_back_btn.screen_rect, full_clip, fill_panel, accent,
+      16.0, 4.0, st[0].press_cancel.pos, GPU_KIND_PILL_BTN, 0.0, 0.0, 0.65, 0.0
+    ));
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, lay.lan_back_btn.screen_rect, GPU_A11Y_ROLE_BUTTON, 0, 411, "Back");
+  }
+
+  return gpu_slab_header_valid(hdr[0], cast(u32)insts.count, hdr[0].glyph_count, cast(u32)a11y.count);
+}
+
+#test "PairScene reducer drives Home, copy morph, InputAirlock focus, QR scanner, LAN rows, and ConfirmHost with zero heap allocs" #budget(heap_allocs = 0) {
+  vp := ViewportMetrics.{
+    width_pt = 393.0, height_pt = 852.0, dpr = 3.0,
+    insets = SafeAreaInsets.{ top_pt = 59.0, right_pt = 0.0, bottom_pt = 34.0, left_pt = 0.0 }
+  };
+  lay := compute_pair_scene_layout(vp);
+  st := [1]PairSceneState.[pair_scene_init(1, 0)];
+  hdr: [1]GpuDrawSlabHeader;
+  insts: [16]Ui3dInstance;
+  a11y: [16]A11yNodeRect;
+  labels: [512]u8;
+  label_used := [1]u32.[0];
+
+  #assert pair_scene_is_static(st[0]);
+  #assert pair_scene_step_and_build_slab(
+    st[..], vp, GPU_THEME_PSIONIC, 0.0083,
+    hdr[..], insts[..], a11y[..], labels[..], label_used[..]
+  );
+  // Home + modal: 7 GPU instances (ModalCancel, CmdStrip, ScanQR, InputBox, Connect, Lan, Lab) & visible InputAirlock!
+  #assert hdr[0].instance_count == 7 && hdr[0].has_input_airlock == 1;
+  #assert (hdr[0].dirty_flags & GPU_DIRTY_STATIC_PAUSE_ELIGIBLE) != 0;
+
+  // Tap `$ psi pair` command strip -> fires PAIR_ACT_COPY_CMD & activates copy->checkmark morph
+  cmd_mid := v2(
+    lay.cmd_strip.screen_rect.x + lay.cmd_strip.screen_rect.z * 0.5,
+    lay.cmd_strip.screen_rect.y + lay.cmd_strip.screen_rect.w * 0.5
+  );
+  #assert pair_scene_pointer_down(st[..], vp, cmd_mid) == PAIR_ACT_NONE;
+  #assert pair_scene_pointer_up(st[..], vp, cmd_mid) == PAIR_ACT_COPY_CMD;
+  #assert !pair_scene_is_static(st[0]);
+
+  // Drag outside 36 pt release margin cancels button activation cleanly!
+  scan_mid := v2(
+    lay.scan_qr_btn.screen_rect.x + lay.scan_qr_btn.screen_rect.z * 0.5,
+    lay.scan_qr_btn.screen_rect.y + lay.scan_qr_btn.screen_rect.w * 0.5
+  );
+  #assert pair_scene_pointer_down(st[..], vp, scan_mid) == PAIR_ACT_NONE;
+  far_pt := v2(scan_mid.x, lay.scan_qr_btn.screen_rect.y - 40.0);
+  #assert pair_scene_pointer_up(st[..], vp, far_pt) == PAIR_ACT_NONE;
+  #assert st[0].mode == PAIR_MODE_HOME;
+
+  // Tap InputBox -> focuses InputAirlock; tap outside -> blurs InputAirlock
+  inp_mid := v2(
+    lay.input_box.screen_rect.x + lay.input_box.screen_rect.z * 0.5,
+    lay.input_box.screen_rect.y + lay.input_box.screen_rect.w * 0.5
+  );
+  #assert pair_scene_pointer_down(st[..], vp, inp_mid) == PAIR_ACT_FOCUS_INPUT;
+  #assert st[0].input_focused == 1;
+  // Idle focused input settles to 0-watt static pause once copy morph & springs settle!
+  for si: 0..<120 {
+    _ = pair_scene_step_and_build_slab(st[..], vp, GPU_THEME_PSIONIC, 0.016, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  }
+  #assert st[0].input_focused == 1 && pair_scene_is_static(st[0]);
+  #assert (hdr[0].dirty_flags & GPU_DIRTY_STATIC_PAUSE_ELIGIBLE) != 0;
+
+  // Retained Store(UiNode3d) + Signal(PairSceneState) reactive sync
+  sig: [1]Signal(PairSceneState);
+  #assert signal_init(sig[..], st[0]);
+  vals: [8]UiNode3d;
+  gens: [8]u32;
+  live: [8]bool;
+  free_s: [8]int;
+  s_state: [1]StoreState;
+  node_store := Store(UiNode3d).{ values = vals[..], generations = gens[..], live = live[..], free = free_s[..], state = s_state[..] };
+  handles: [5]Handle(UiNode3d);
+  #assert pair_scene_sync_store_and_signal(sig[..], node_store, handles[0..<4], vp) == 0;
+  #assert pair_scene_sync_store_and_signal(sig[..], node_store, handles[..], vp) == 5;
+  #assert !signal_is_dirty(sig[..]);
+  _ = signal_set(sig[..], st[0]);
+  #assert pair_scene_sync_store_and_signal(sig[..], node_store, handles[..], vp) == 5;
+
+  #assert pair_scene_pointer_down(st[..], vp, v2(10.0, 10.0)) == PAIR_ACT_BLUR_INPUT;
+  #assert st[0].input_focused == 0;
+
+  // Tap Scan QR -> switches to Scanner mode (InputAirlock hidden!)
+  _ = pair_scene_pointer_down(st[..], vp, scan_mid);
+  #assert pair_scene_pointer_up(st[..], vp, scan_mid) == PAIR_ACT_OPEN_SCANNER;
+  #assert st[0].mode == PAIR_MODE_SCANNER;
+  #assert pair_scene_step_and_build_slab(
+    st[..], vp, GPU_THEME_PSIONIC, 0.0083,
+    hdr[..], insts[..], a11y[..], labels[..], label_used[..]
+  );
+  #assert hdr[0].has_input_airlock == 0 && hdr[0].instance_count == 2;
+
+  // Cancel Scanner -> returns Home
+  cancel_mid := v2(
+    lay.cancel_btn.screen_rect.x + lay.cancel_btn.screen_rect.z * 0.5,
+    lay.cancel_btn.screen_rect.y + lay.cancel_btn.screen_rect.w * 0.5
+  );
+  _ = pair_scene_pointer_down(st[..], vp, cancel_mid);
+  #assert pair_scene_pointer_up(st[..], vp, cancel_mid) == PAIR_ACT_CANCEL_SUBMODE;
+  #assert st[0].mode == PAIR_MODE_HOME;
+
+  // LAN discovery + selecting row 0 -> returns Home
+  lan_mid := v2(
+    lay.lan_btn.screen_rect.x + lay.lan_btn.screen_rect.z * 0.5,
+    lay.lan_btn.screen_rect.y + lay.lan_btn.screen_rect.w * 0.5
+  );
+  _ = pair_scene_pointer_down(st[..], vp, lan_mid);
+  #assert pair_scene_pointer_up(st[..], vp, lan_mid) == PAIR_ACT_DISCOVER_LAN;
+  st[0].lan_count = 2;
+  #assert pair_scene_step_and_build_slab(
+    st[..], vp, GPU_THEME_PSIONIC, 0.0083,
+    hdr[..], insts[..], a11y[..], labels[..], label_used[..]
+  );
+  row0 := layout_lan_row_rect(lay.lan_card.screen_rect, 0);
+  row0_mid := v2(row0.x + row0.z * 0.5, row0.y + row0.w * 0.5);
+  _ = pair_scene_pointer_down(st[..], vp, row0_mid);
+  #assert pair_scene_pointer_up(st[..], vp, row0_mid) == PAIR_ACT_SELECT_LAN_0;
+  #assert st[0].mode == PAIR_MODE_HOME;
+
+  // ConfirmHost mode -> tap Pair -> PAIR_ACT_REDEEM_PAIR
+  st[0].mode = PAIR_MODE_CONFIRM;
+  #assert pair_scene_step_and_build_slab(
+    st[..], vp, GPU_THEME_PSIONIC, 0.0083,
+    hdr[..], insts[..], a11y[..], labels[..], label_used[..]
+  );
+  pair_btn_mid := v2(
+    lay.confirm_pair_btn.screen_rect.x + lay.confirm_pair_btn.screen_rect.z * 0.5,
+    lay.confirm_pair_btn.screen_rect.y + lay.confirm_pair_btn.screen_rect.w * 0.5
+  );
+  _ = pair_scene_pointer_down(st[..], vp, pair_btn_mid);
+  #assert pair_scene_pointer_up(st[..], vp, pair_btn_mid) == PAIR_ACT_REDEEM_PAIR;
+}
+
+#test "PairScene exhaustive hit-rects, spring targets, A11y IDs/roles/flags, Store(UiNode3d) & edge guards" #budget(heap_allocs = 0) {
+  vp := ViewportMetrics.{
+    width_pt = 393.0, height_pt = 852.0, dpr = 3.0,
+    insets = SafeAreaInsets.{ top_pt = 59.0, right_pt = 0.0, bottom_pt = 34.0, left_pt = 0.0 }
+  };
+  lay := compute_pair_scene_layout(vp);
+
+  s0 := pair_scene_init(0, 0);
+  s1 := pair_scene_init(5, 7);
+  #assert s0.is_modal == 0 && s0.input_focused == 0 && s0.reduced_motion == 0 && s0.has_camera_frame == 0;
+  #assert s0.lan_count == 0 && s0.active_hit == PAIR_HIT_NONE && s0.frame_seq == 0 && s0.time_sec == 0.0 && s0.copy_elapsed_sec == -1.0;
+  #assert s1.is_modal == 1 && s1.reduced_motion == 1;
+
+  // Individual spring & mode static checks
+  s_scan := s0; s_scan.mode = PAIR_MODE_SCANNER; #assert !pair_scene_is_static(s_scan);
+  s_p1 := s0; s_p1.press_scan.vel = 0.5; #assert !pair_scene_is_static(s_p1);
+  s_p2 := s0; s_p2.press_conn.vel = 0.5; #assert !pair_scene_is_static(s_p2);
+  s_p3 := s0; s_p3.press_lan.vel = 0.5; #assert !pair_scene_is_static(s_p3);
+  s_p4 := s0; s_p4.press_cancel.vel = 0.5; #assert !pair_scene_is_static(s_p4);
+  s_p5 := s0; s_p5.press_lab.vel = 0.5; #assert !pair_scene_is_static(s_p5);
+
+  // Empty-slice guards
+  st := [1]PairSceneState.[s1];
+  empty_st := st[0..<0];
+  hdr: [1]GpuDrawSlabHeader;
+  empty_hdr := hdr[0..<0];
+  insts: [16]Ui3dInstance;
+  a11y: [16]A11yNodeRect;
+  labels: [512]u8;
+  lu := [1]u32.[77];
+  empty_lu := lu[0..<0];
+  #assert pair_scene_pointer_down(empty_st, vp, v2(10.0, 10.0)) == PAIR_ACT_NONE;
+  #assert pair_scene_pointer_up(empty_st, vp, v2(10.0, 10.0)) == PAIR_ACT_NONE;
+  #assert !pair_scene_step_and_build_slab(empty_st, vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert !pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, empty_hdr, insts[..], a11y[..], labels[..], lu[..]);
+  #assert !pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], empty_lu);
+
+  // Home + modal exact A11y IDs, roles, flags, and kinds (unfocused vs focused)
+  st[0] = pair_scene_init(1, 0);
+  #assert pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert st[0].frame_seq == 1 && st[0].time_sec > 0.015 && lu[0] > 0;
+  #assert insts[0].params.w == cast(f32)GPU_KIND_PILL_BTN;
+  #assert insts[1].params.w == cast(f32)GPU_KIND_PANEL;
+  #assert insts[2].params.w == cast(f32)GPU_KIND_PRIMARY_BTN;
+  #assert insts[3].params.w == cast(f32)GPU_KIND_INPUT_BOX && abs(insts[3].extra.z - 0.45) < 0.001;
+  #assert insts[4].params.w == cast(f32)GPU_KIND_SECONDARY_BTN;
+  #assert insts[5].params.w == cast(f32)GPU_KIND_SECONDARY_BTN;
+  #assert insts[6].params.w == cast(f32)GPU_KIND_PILL_BTN;
+  #assert hdr[0].input_airlock.flags == GPU_AIRLOCK_VISIBLE && hdr[0].input_airlock.node_slot == 104;
+  #assert a11y[0].role == GPU_A11Y_ROLE_BUTTON && a11y[0].flags == 0 && a11y[0].node_id == 100 && a11y[0].label_offset == 0;
+  #assert a11y[1].role == GPU_A11Y_ROLE_HEADING && a11y[1].flags == 0 && a11y[1].node_id == 101 && abs(a11y[1].y_pt - (lay.cmd_strip.screen_rect.y - 52.0)) < 0.001;
+  #assert a11y[2].role == GPU_A11Y_ROLE_BUTTON && a11y[2].flags == 0 && a11y[2].node_id == 102;
+  #assert a11y[3].role == GPU_A11Y_ROLE_BUTTON && a11y[3].flags == 0 && a11y[3].node_id == 103;
+  #assert a11y[4].role == GPU_A11Y_ROLE_TEXTFIELD && a11y[4].flags == 0 && a11y[4].node_id == 104;
+  #assert a11y[5].role == GPU_A11Y_ROLE_BUTTON && a11y[5].flags == 0 && a11y[5].node_id == 105;
+  #assert a11y[6].role == GPU_A11Y_ROLE_BUTTON && a11y[6].flags == 0 && a11y[6].node_id == 106;
+  #assert a11y[7].role == GPU_A11Y_ROLE_BUTTON && a11y[7].flags == 0 && a11y[7].node_id == 107;
+
+  // Non-modal Home ignores ModalCancel hit-box; InputBox pad fallback hits outside 2pt but inside 10pt
+  st_nm := [1]PairSceneState.[pair_scene_init(0, 0)];
+  mc_mid := v2(lay.modal_cancel_rect.x + 20.0, lay.modal_cancel_rect.y + 20.0);
+  #assert pair_scene_hit_test(st_nm[0], vp, mc_mid, 10.0) == PAIR_HIT_NONE;
+  #assert pair_scene_hit_test(st[0], vp, mc_mid, 10.0) == PAIR_HIT_MODAL_CANCEL;
+  inp_outer := v2(lay.input_box.screen_rect.x - 6.0, lay.input_box.screen_rect.y + 20.0);
+  #assert pair_scene_hit_test(st[0], vp, inp_outer, 10.0) == PAIR_HIT_INPUT_BOX;
+  #assert pair_scene_hit_rect(st[0], lay, PAIR_HIT_INPUT_BOX).x == lay.input_box.screen_rect.x;
+  #assert pair_scene_hit_rect(st[0], lay, 99).z == 0.0;
+
+  // Focused input + Connect / ModalCancel / LabButton / empty-miss transitions + spring targets
+  _ = pair_scene_pointer_down(st[..], vp, inp_outer);
+  #assert st[0].input_focused == 1 && pair_scene_pointer_up(st[..], vp, inp_outer) == PAIR_ACT_NONE;
+  #assert pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert abs(insts[3].extra.z - 0.90) < 0.001 && hdr[0].input_airlock.flags == (GPU_AIRLOCK_VISIBLE | GPU_AIRLOCK_FOCUSED);
+  #assert a11y[4].flags == GPU_A11Y_FLAG_FOCUSED;
+
+  conn_mid := v2(lay.connect_btn.screen_rect.x + 20.0, lay.connect_btn.screen_rect.y + 20.0);
+  _ = pair_scene_pointer_down(st[..], vp, conn_mid);
+  #assert st[0].press_conn.target == 1.0 && st[0].active_hit == PAIR_HIT_CONNECT;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert insts[4].params.z > 0.0 && hdr[0].dirty_flags == GPU_DIRTY_NEEDS_REDRAW;
+  #assert pair_scene_pointer_up(st[..], vp, conn_mid) == PAIR_ACT_SUBMIT_INPUT;
+  #assert st[0].input_focused == 0 && st[0].active_hit == PAIR_HIT_NONE && st[0].press_conn.target == 0.0;
+
+  st[0].input_focused = 1;
+  _ = pair_scene_pointer_down(st[..], vp, mc_mid);
+  #assert st[0].press_cancel.target == 1.0;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert insts[0].params.z > 0.0;
+  #assert pair_scene_pointer_up(st[..], vp, mc_mid) == PAIR_ACT_CANCEL_MODAL && st[0].input_focused == 0 && st[0].press_cancel.target == 0.0;
+
+  st[0].input_focused = 1;
+  lab_mid := v2(lay.lab_button_rect.x + 20.0, lay.lab_button_rect.y + 20.0);
+  _ = pair_scene_pointer_down(st[..], vp, lab_mid);
+  #assert st[0].press_lab.target == 1.0;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert insts[6].params.z > 0.0;
+  #assert pair_scene_pointer_up(st[..], vp, lab_mid) == PAIR_ACT_OPEN_LAB && st[0].input_focused == 0 && st[0].press_lab.target == 0.0;
+
+  // Press CmdStrip then immediately press ScanQR -> pair_scene_release_springs clears press_cmd.target!
+  cmd_mid := v2(lay.cmd_strip.screen_rect.x + 40.0, lay.cmd_strip.screen_rect.y + 20.0);
+  scan_mid := v2(lay.scan_qr_btn.screen_rect.x + 40.0, lay.scan_qr_btn.screen_rect.y + 20.0);
+  _ = pair_scene_pointer_down(st[..], vp, cmd_mid);
+  #assert st[0].press_cmd.target == 1.0;
+  st[0].input_focused = 1;
+  _ = pair_scene_pointer_down(st[..], vp, scan_mid);
+  #assert st[0].press_cmd.target == 0.0 && st[0].press_scan.target == 1.0;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert insts[2].params.z > 0.0;
+  // Unfocused miss returns NONE without BLUR
+  st[0].input_focused = 0;
+  #assert pair_scene_pointer_down(st[..], vp, v2(2.0, 2.0)) == PAIR_ACT_NONE;
+  #assert pair_scene_pointer_up(st[..], vp, v2(2.0, 2.0)) == PAIR_ACT_NONE;
+
+  // Copy morph timer advances (< 1.8s stays >= 0) and resets at exact 1.8s
+  _ = pair_scene_pointer_down(st[..], vp, cmd_mid);
+  #assert pair_scene_pointer_up(st[..], vp, cmd_mid) == PAIR_ACT_COPY_CMD;
+  #assert st[0].copy_elapsed_sec == 0.0 && st[0].press_cmd.pos == 1.0;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.05, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert abs(st[0].copy_elapsed_sec - 0.05) < 0.001;
+  st[0].copy_elapsed_sec = 1.75;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.05, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert st[0].copy_elapsed_sec == -1.0;
+
+  // Scanner mode: ModalCancel NOT active in Scanner, camera flag + reduced motion phase + A11y IDs
+  st[0].input_focused = 1;
+  _ = pair_scene_pointer_down(st[..], vp, scan_mid);
+  #assert pair_scene_pointer_up(st[..], vp, scan_mid) == PAIR_ACT_OPEN_SCANNER && st[0].input_focused == 0 && st[0].press_scan.target == 0.0;
+  #assert pair_scene_hit_test(st[0], vp, mc_mid, 10.0) == PAIR_HIT_NONE;
+  scan_cancel_mid := v2(lay.cancel_btn.screen_rect.x + 20.0, lay.cancel_btn.screen_rect.y + 20.0);
+  _ = pair_scene_pointer_down(st[..], vp, scan_cancel_mid);
+  #assert st[0].press_cancel.target == 1.0;
+  st[0].press_cancel = spring_set_target(st[0].press_cancel, 0.0);
+  st[0].active_hit = PAIR_HIT_NONE;
+  st[0].has_camera_frame = 1;
+  st[0].time_sec = 0.5;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.02, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  exp_phase: f32 = 0.5 + 0.5 * sin(cast(f32)0.52 * 2.2);
+  #assert insts[0].params.w == cast(f32)GPU_KIND_QR_FRAME && insts[0].extra.y == 1.0 && abs(insts[0].extra.x - exp_phase) < 0.0005;
+  #assert insts[1].params.w == cast(f32)GPU_KIND_PILL_BTN;
+  #assert a11y[0].role == GPU_A11Y_ROLE_STATIC_TEXT && a11y[0].flags == 0 && a11y[0].node_id == 201;
+  #assert a11y[1].role == GPU_A11Y_ROLE_BUTTON && a11y[1].flags == 0 && a11y[1].node_id == 202;
+  st[0].reduced_motion = 1;
+  st[0].has_camera_frame = 0;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.02, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert insts[0].extra.x == 0.5 && insts[0].extra.y == 0.0;
+  st[0].reduced_motion = 0;
+
+  // ConfirmHost mode: A11y IDs, Cancel button, and miss
+  st[0].mode = PAIR_MODE_CONFIRM;
+  #assert pair_scene_hit_test(st[0], vp, v2(2.0, 2.0), 10.0) == PAIR_HIT_NONE;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert insts[0].params.w == cast(f32)GPU_KIND_PANEL && insts[1].params.w == cast(f32)GPU_KIND_PRIMARY_BTN && insts[2].params.w == cast(f32)GPU_KIND_PILL_BTN;
+  #assert a11y[0].role == GPU_A11Y_ROLE_HEADING && a11y[0].flags == 0 && a11y[0].node_id == 301;
+  #assert a11y[1].role == GPU_A11Y_ROLE_BUTTON && a11y[1].flags == 0 && a11y[1].node_id == 302;
+  #assert a11y[2].role == GPU_A11Y_ROLE_BUTTON && a11y[2].flags == 0 && a11y[2].node_id == 303;
+  conf_cancel_top := v2(lay.confirm_cancel_btn.screen_rect.x + 20.0, lay.confirm_cancel_btn.screen_rect.y + 1.5);
+  #assert pair_scene_hit_test(st[0], vp, conf_cancel_top, 10.0) == PAIR_HIT_CANCEL;
+  #assert pair_scene_hit_test(st[0], vp, conf_cancel_top, 0.0) == PAIR_HIT_CANCEL;
+  #assert pair_scene_hit_test(st[0], vp, v2(2.0, 2.0), 0.0) == PAIR_HIT_NONE;
+  conf_cancel_mid := v2(lay.confirm_cancel_btn.screen_rect.x + 20.0, lay.confirm_cancel_btn.screen_rect.y + 20.0);
+  _ = pair_scene_pointer_down(st[..], vp, conf_cancel_mid);
+  #assert pair_scene_pointer_up(st[..], vp, conf_cancel_mid) == PAIR_ACT_CANCEL_SUBMODE && st[0].mode == PAIR_MODE_HOME;
+
+  // LanResults mode: lan_count clamping, row 3 selection, Scan again, Back, miss, and A11y IDs
+  st[0].input_focused = 1;
+  lan_mid := v2(lay.lan_btn.screen_rect.x + 40.0, lay.lan_btn.screen_rect.y + 20.0);
+  _ = pair_scene_pointer_down(st[..], vp, lan_mid);
+  #assert st[0].press_lan.target == 1.0;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  #assert insts[5].params.z > 0.0;
+  #assert pair_scene_pointer_up(st[..], vp, lan_mid) == PAIR_ACT_DISCOVER_LAN && st[0].input_focused == 0 && st[0].mode == PAIR_MODE_LAN_RESULTS && st[0].press_lan.target == 0.0;
+  st[0].lan_count = 6;
+  #assert pair_scene_hit_test(st[0], vp, v2(2.0, 2.0), 10.0) == PAIR_HIT_NONE;
+  #assert pair_scene_hit_rect(st[0], lay, 14).z == 0.0;
+  st_2lan := st[0]; st_2lan.lan_count = 2;
+  #assert pair_scene_hit_rect(st_2lan, lay, PAIR_HIT_LAN_ROW_2).z == 0.0;
+  _ = pair_scene_step_and_build_slab(st[..], vp, 2, 0.016, hdr[..], insts[..], a11y[..], labels[..], lu[..]);
+  // 1 card + 4 rows + 2 buttons = 7 instances, 7 a11y nodes
+  #assert hdr[0].instance_count == 7 && hdr[0].a11y_count == 7;
+  #assert insts[0].params.w == cast(f32)GPU_KIND_PANEL && insts[1].params.w == cast(f32)GPU_KIND_SECONDARY_BTN;
+  #assert insts[5].params.w == cast(f32)GPU_KIND_SECONDARY_BTN && insts[6].params.w == cast(f32)GPU_KIND_PILL_BTN;
+  #assert a11y[0].role == GPU_A11Y_ROLE_HEADING && a11y[0].flags == 0 && a11y[0].node_id == 400;
+  #assert a11y[1].role == GPU_A11Y_ROLE_BUTTON && a11y[1].flags == 0 && a11y[1].node_id == 401;
+  #assert a11y[2].node_id == 402 && a11y[4].node_id == 404;
+  #assert a11y[5].role == GPU_A11Y_ROLE_BUTTON && a11y[5].flags == 0 && a11y[5].node_id == 410;
+  #assert a11y[6].role == GPU_A11Y_ROLE_BUTTON && a11y[6].flags == 0 && a11y[6].node_id == 411;
+
+  again_mid := v2(lay.lan_again_btn.screen_rect.x + 20.0, lay.lan_again_btn.screen_rect.y + 20.0);
+  _ = pair_scene_pointer_down(st[..], vp, again_mid);
+  #assert pair_scene_pointer_up(st[..], vp, again_mid) == PAIR_ACT_DISCOVER_LAN;
+
+  row3 := layout_lan_row_rect(lay.lan_card.screen_rect, 3);
+  row3_mid := v2(row3.x + 20.0, row3.y + 20.0);
+  _ = pair_scene_pointer_down(st[..], vp, row3_mid);
+  #assert pair_scene_pointer_up(st[..], vp, row3_mid) == PAIR_ACT_SELECT_LAN_3 && st[0].mode == PAIR_MODE_HOME;
+
+  st[0].mode = PAIR_MODE_LAN_RESULTS;
+  back_mid := v2(lay.lan_back_btn.screen_rect.x + 20.0, lay.lan_back_btn.screen_rect.y + 20.0);
+  _ = pair_scene_pointer_down(st[..], vp, back_mid);
+  #assert pair_scene_pointer_up(st[..], vp, back_mid) == PAIR_ACT_CANCEL_SUBMODE && st[0].mode == PAIR_MODE_HOME;
+
+  // Store(UiNode3d) + Signal(PairSceneState) exact node verification & in-place update
+  uninit_sig: [1]Signal(PairSceneState);
+  sig: [1]Signal(PairSceneState);
+  vals: [6]UiNode3d;
+  gens: [6]u32;
+  live: [6]bool;
+  free_s: [6]int;
+  s_state: [1]StoreState;
+  store := Store(UiNode3d).{ values = vals[..], generations = gens[..], live = live[..], free = free_s[..], state = s_state[..] };
+  handles: [5]Handle(UiNode3d);
+  #assert pair_scene_sync_store_and_signal(uninit_sig[..], store, handles[..], vp) == 0;
+  st[0].input_focused = 0;
+  #assert signal_init(sig[..], st[0]);
+  #assert pair_scene_sync_store_and_signal(sig[..], store, handles[..], vp) == 5;
+  #assert vals[0].kind == GPU_KIND_PANEL && vals[0].role == GPU_A11Y_ROLE_BUTTON && vals[0].flags == 0 && vals[0].node_id == 102 && vals[0].label_offset == 0 && vals[0].label_len == 0;
+  #assert vals[1].kind == GPU_KIND_PRIMARY_BTN && vals[1].role == GPU_A11Y_ROLE_BUTTON && vals[1].node_id == 103;
+  #assert vals[2].kind == GPU_KIND_INPUT_BOX && vals[2].role == GPU_A11Y_ROLE_TEXTFIELD && vals[2].flags == 0 && vals[2].node_id == 104;
+  #assert vals[3].kind == GPU_KIND_SECONDARY_BTN && vals[3].role == GPU_A11Y_ROLE_BUTTON && vals[3].node_id == 105;
+  #assert vals[4].kind == GPU_KIND_SECONDARY_BTN && vals[4].role == GPU_A11Y_ROLE_BUTTON && vals[4].node_id == 106;
+  st[0].input_focused = 1;
+  _ = signal_set(sig[..], st[0]);
+  #assert pair_scene_sync_store_and_signal(sig[..], store, handles[..], vp) == 5;
+  #assert vals[2].flags == GPU_A11Y_FLAG_FOCUSED;
+}

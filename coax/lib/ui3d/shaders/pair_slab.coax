@@ -1,0 +1,283 @@
+// Single-Source Coax 3D Slab Shader (`pair_slab.coax`, #15079, SPEC.md §2.4.A–B).
+// Compiles cleanly to Metal MSL (`coax metal`), Vulkan SPIR-V (`coax spirv`),
+// and WebGPU WGSL (`coax wgsl`), and runs pure CPU `#test` + `#forall` checks.
+//
+// Zero `bool` fields in GPU structs (E0707) and zero hardcoded color literals:
+// all palette colors arrive via `ThemeGpuGlobals` (192 bytes).
+
+#load "../../ui_core/backend/gpu.coax";
+#load "../camera.coax";
+
+SlabVaryings :: struct {
+  pos: V4;
+  // x = frag_x_pt, y = frag_y_pt, z = instance_id_f32, w = kind_f32
+  uv: V4;
+}
+
+ps_sd_round_box :: (p: V2, b: V2, r: f32) -> f32 #pure {
+  qx := abs(p.x) - b.x + r;
+  qy := abs(p.y) - b.y + r;
+  out_d := v2_len(v2(max_f32(qx, 0.0), max_f32(qy, 0.0)));
+  in_d := min_f32(max_f32(qx, qy), 0.0);
+  return out_d + in_d - r;
+}
+
+ps_sd_segment :: (p: V2, a: V2, b: V2) -> f32 #pure {
+  pa := v2_sub(p, a);
+  ba := v2_sub(b, a);
+  denom := max_f32(dot2(ba, ba), 0.000001);
+  h := clamp_f32(dot2(pa, ba) / denom, 0.0, 1.0);
+  return v2_len(v2_sub(pa, v2_scale(ba, h)));
+}
+
+ps_copy_check_icon :: (local_pt: V2, morph: f32) -> f32 #pure {
+  d_sq1 := abs(ps_sd_round_box(v2_sub(local_pt, v2(-2.2, 2.2)), v2(5.2, 5.2), 1.5)) - 0.9;
+  d_sq2 := abs(ps_sd_round_box(v2_sub(local_pt, v2(2.2, -2.2)), v2(5.2, 5.2), 1.5)) - 0.9;
+  d_copy := min_f32(d_sq1, d_sq2);
+
+  d_c1 := ps_sd_segment(local_pt, v2(-6.0, 0.4), v2(-1.4, 5.0)) - 1.25;
+  d_c2 := ps_sd_segment(local_pt, v2(-1.4, 5.0), v2(6.8, -4.4)) - 1.25;
+  d_check := min_f32(d_c1, d_c2);
+
+  copy_a := (1.0 - smoothstep_f32(-0.8, 0.8, d_copy)) * (1.0 - smoothstep_f32(0.0, 0.45, morph));
+  check_a := (1.0 - smoothstep_f32(-0.8, 0.8, d_check)) * smoothstep_f32(0.35, 0.85, morph);
+  return max_f32(copy_a, check_a);
+}
+
+ps_corner_brackets :: (local_pt: V2, half_ext: V2, arm_pt: f32, thick_pt: f32) -> f32 #pure {
+  qx := abs(local_pt.x);
+  qy := abs(local_pt.y);
+  in_y: f32 = ifx qy >= half_ext.y - arm_pt && qy <= half_ext.y + thick_pt then 1.0 else 0.0;
+  in_x: f32 = ifx qx >= half_ext.x - arm_pt && qx <= half_ext.x + thick_pt then 1.0 else 0.0;
+  vert_a := (1.0 - smoothstep_f32(0.0, thick_pt, abs(qx - half_ext.x))) * in_y;
+  horz_a := (1.0 - smoothstep_f32(0.0, thick_pt, abs(qy - half_ext.y))) * in_x;
+  return max_f32(vert_a, horz_a);
+}
+
+ps_quad_corner :: (vid: u32) -> V2 #pure {
+  // 2 triangles (6 vertices): (0,0)-(1,0)-(0,1) and (0,1)-(1,0)-(1,1)
+  ux: f32 = ifx vid == 1 || vid == 4 || vid == 5 then 1.0 else 0.0;
+  uy: f32 = ifx vid == 2 || vid == 3 || vid == 5 then 1.0 else 0.0;
+  return v2(ux, uy);
+}
+
+ps_eval_fragment :: (pt: V2, g: ThemeGpuGlobals, inst: Ui3dInstance) -> V4 #pure {
+  // Scissor clip check against `inst.clip_rect` (min_x, min_y, max_x, max_y)
+  if pt.x < inst.clip_rect.x || pt.x > inst.clip_rect.z || pt.y < inst.clip_rect.y || pt.y > inst.clip_rect.w {
+    return v4(0.0, 0.0, 0.0, 0.0);
+  }
+
+  dpr := clamp_f32(g.viewport_and_dpr.z, 1.0, 4.0);
+  aa := clamp_f32(0.85 / dpr, 0.25, 0.95);
+  reduced := g.viewport_and_dpr.w;
+
+  press := clamp_f32(inst.params.z, 0.0, 1.2);
+  press_sink_pt := ifx reduced >= 0.5 then 0.0 else press * 1.5;
+
+  w := max_f32(inst.rect.z, 2.0);
+  h := max_f32(inst.rect.w, 2.0);
+  half_ext := v2(w * 0.5, h * 0.5);
+  center := v2(inst.rect.x + half_ext.x, inst.rect.y + half_ext.y + press_sink_pt);
+  local := v2_sub(pt, center);
+
+  radius := clamp_f32(inst.params.x, 0.0, min_f32(half_ext.x, half_ext.y));
+  sdf := ps_sd_round_box(local, half_ext, radius);
+  body_cov := 1.0 - smoothstep_f32(-aa, aa, sdf);
+  if body_cov <= 0.0001 {
+    return v4(0.0, 0.0, 0.0, 0.0);
+  }
+
+  // Sculpted 3D bevel normal & crown highlight
+  bevel := clamp_f32(inst.params.y, 1.0, 12.0);
+  bevel_band := saturate_f32(1.0 + sdf / bevel);
+  top_light := saturate_f32(-local.y / max_f32(half_ext.y, 1.0));
+  rim_sdf := abs(sdf + 0.75) - 0.65;
+  rim_cov := 1.0 - smoothstep_f32(-aa, aa, rim_sdf);
+
+  ground := v3(saturate_f32(g.canvas_ground.x), saturate_f32(g.canvas_ground.y), saturate_f32(g.canvas_ground.z));
+  ink := v3(saturate_f32(g.ink_primary.x), saturate_f32(g.ink_primary.y), saturate_f32(g.ink_primary.z));
+  muted := v3(saturate_f32(g.ink_muted.x), saturate_f32(g.ink_muted.y), saturate_f32(g.ink_muted.z));
+  accent := v3(
+    saturate_f32(inst.accent_color.x),
+    saturate_f32(inst.accent_color.y),
+    saturate_f32(inst.accent_color.z)
+  );
+  base_fill := v3(
+    saturate_f32(inst.fill_color.x),
+    saturate_f32(inst.fill_color.y),
+    saturate_f32(inst.fill_color.z)
+  );
+
+  kind := inst.params.w;
+  morph := saturate_f32(inst.extra.x);
+  shimmer := saturate_f32(inst.extra.y);
+  border_a := saturate_f32(inst.extra.z);
+  brackets_on := saturate_f32(inst.extra.w);
+
+  surf := v3_lerp(ground, base_fill, 0.88);
+  surf = v3_lerp(surf, ink, top_light * 0.05 + bevel_band * 0.04);
+  surf = v3_lerp(surf, accent, press * 0.14);
+
+  // Kind 0: Command/Card panel (with optional copy->checkmark icon + shimmer sweep)
+  if kind < 0.5 {
+    if shimmer > 0.01 && shimmer < 0.99 && reduced < 0.5 {
+      sweep_x := lerp_f32(-half_ext.x * 1.15, half_ext.x * 1.15, shimmer);
+      dist_x := (local.x - sweep_x) / max_f32(half_ext.x * 0.28, 1.0);
+      band := saturate_f32(1.0 - dist_x * dist_x);
+      surf = v3_lerp(surf, accent, band * 0.34);
+    }
+    if h >= 36.0 && h <= 84.0 && w >= 180.0 {
+      icon_pt := v2(local.x - (half_ext.x - 24.0), local.y);
+      icon_a := ps_copy_check_icon(icon_pt, morph);
+      icon_col := v3_lerp(muted, accent, morph);
+      surf = v3_lerp(surf, icon_col, icon_a);
+    }
+  } else if kind < 1.5 {
+    // Kind 1: Primary CTA button (`Scan QR` / `Pair`) + L-brackets
+    surf = v3_lerp(surf, accent, 0.10 + 0.14 * top_light);
+    if brackets_on >= 0.5 {
+      br_a := ps_corner_brackets(local, v2(half_ext.x - 5.0, half_ext.y - 5.0), 12.0, 1.6);
+      surf = v3_lerp(surf, v3_lerp(accent, ink, 0.35), br_a * 0.85);
+    }
+  } else if kind < 2.5 {
+    // Kind 2: Input box (`Paste pair link`) focus highlight
+    surf = v3_lerp(surf, accent, morph * 0.08);
+  } else if kind >= 3.5 && kind < 4.5 {
+    // Kind 4: QR camera reticle frame + scanline
+    ret_a := ps_corner_brackets(local, v2(half_ext.x * 0.76, half_ext.y * 0.76), 22.0, 2.0);
+    scan_y := lerp_f32(-half_ext.y * 0.68, half_ext.y * 0.68, morph);
+    laser_d := abs(local.y - scan_y);
+    in_scan_x: f32 = ifx abs(local.x) < half_ext.x * 0.74 then 1.0 else 0.0;
+    laser_a := (1.0 - smoothstep_f32(0.0, 3.5, laser_d)) * in_scan_x;
+    surf = v3_lerp(surf, accent, max_f32(ret_a * 0.88, laser_a * 0.55));
+  }
+
+  rim_col := v3_lerp(muted, accent, saturate_f32(0.45 + 0.45 * press + 0.35 * morph));
+  final_rgb := v3_lerp(surf, rim_col, saturate_f32(rim_cov * border_a));
+
+  alpha := saturate_f32(body_cov * saturate_f32(inst.fill_color.w));
+  premul := v3_scale(final_rgb, alpha);
+  return v4(
+    clamp_f32(premul.x, 0.0, alpha),
+    clamp_f32(premul.y, 0.0, alpha),
+    clamp_f32(premul.z, 0.0, alpha),
+    alpha
+  );
+}
+
+pair_slab_vs :: (
+  vid: u32,
+  iid: u32,
+  globals: [] ThemeGpuGlobals,
+  instances: [] Ui3dInstance
+) -> SlabVaryings #effects(reads, traps) {
+  z0: u32 = 0;
+  g := globals[z0];
+  inst := instances[iid];
+  dpr := clamp_f32(g.viewport_and_dpr.z, 1.0, 4.0);
+  vw_pt := max_f32(g.viewport_and_dpr.x / dpr, 1.0);
+  vh_pt := max_f32(g.viewport_and_dpr.y / dpr, 1.0);
+
+  c := ps_quad_corner(vid);
+  pad: f32 = 3.0;
+  px := (inst.rect.x - pad) + c.x * (inst.rect.z + pad * 2.0);
+  py := (inst.rect.y - pad) + c.y * (inst.rect.w + pad * 2.0);
+
+  ndc := screen_pt_to_ndc(v2(px, py), v2(vw_pt, vh_pt));
+  return SlabVaryings.{
+    pos = v4(ndc.x, ndc.y, 0.0, 1.0),
+    uv = v4(px, py, cast(f32)iid, inst.params.w)
+  };
+}
+
+pair_slab_fs :: (
+  vin: SlabVaryings,
+  globals: [] ThemeGpuGlobals,
+  instances: [] Ui3dInstance
+) -> V4 #effects(reads, traps) {
+  if vin.uv.z < 0.0 {
+    return v4(0.0, 0.0, 0.0, 0.0);
+  }
+  z0: u32 = 0;
+  idx: u32 = cast(u32)(vin.uv.z + 0.5);
+  return ps_eval_fragment(v2(vin.uv.x, vin.uv.y), globals[z0], instances[idx]);
+}
+
+#test "pair_slab shader structs and vertex/fragment stages evaluate cleanly across kinds" {
+  #assert size_of(ThemeGpuGlobals) == 192;
+  #assert size_of(Ui3dInstance) == 96;
+  #assert size_of(SlabVaryings) == 32;
+
+  g := [1]ThemeGpuGlobals.[gpu_theme_globals(GPU_THEME_PSIONIC, 1179.0, 2556.0, 3.0, 0.5, 0.016, 0, 0.0)];
+  insts := [2]Ui3dInstance.[
+    Ui3dInstance.{
+      rect = v4(20.0, 100.0, 353.0, 56.0),
+      clip_rect = v4(0.0, 0.0, 393.0, 852.0),
+      fill_color = v4(0.02, 0.03, 0.04, 0.96),
+      accent_color = g[0].accent_tint,
+      params = v4(14.0, 4.0, 0.25, 0.0),
+      extra = v4(0.8, 0.4, 0.7, 0.0)
+    },
+    Ui3dInstance.{
+      rect = v4(20.0, 180.0, 353.0, 64.0),
+      clip_rect = v4(0.0, 0.0, 393.0, 852.0),
+      fill_color = v4(0.03, 0.05, 0.07, 0.98),
+      accent_color = g[0].accent_tint,
+      params = v4(18.0, 6.0, 0.0, 1.0),
+      extra = v4(0.0, 0.0, 0.9, 1.0)
+    }
+  ];
+
+  v0 := pair_slab_vs(0, 0, g[..], insts[..]);
+  v5 := pair_slab_vs(5, 0, g[..], insts[..]);
+  #assert v5.pos.x > v0.pos.x && v5.pos.y < v0.pos.y;
+
+  inside := pair_slab_fs(SlabVaryings.{ pos = v4(0.0, 0.0, 0.0, 1.0), uv = v4(196.0, 128.0, 0.0, 0.0) }, g[..], insts[..]);
+  outside := pair_slab_fs(SlabVaryings.{ pos = v4(0.0, 0.0, 0.0, 1.0), uv = v4(5.0, 5.0, 0.0, 0.0) }, g[..], insts[..]);
+  #assert inside.w > 0.9 && outside.w == 0.0;
+}
+
+#forall "ps_eval_fragment is NaN-free and premultiplied RGBA stays in [0, 1]" kind_i: 0..<6, theme_i: 0..<3, px_i: 0..<5 {
+  g := gpu_theme_globals(cast(u32)theme_i, 800.0, 600.0, 2.0, 0.4, 0.016, 0, 0.0);
+  inst := Ui3dInstance.{
+    rect = v4(20.0, 20.0, 200.0, 60.0),
+    clip_rect = v4(0.0, 0.0, 400.0, 300.0),
+    fill_color = v4(0.02, 0.03, 0.04, 0.95),
+    accent_color = g.accent_tint,
+    params = v4(12.0, 4.0, 0.2, cast(f32)kind_i),
+    extra = v4(0.5, 0.5, 0.8, 1.0)
+  };
+  pt := v2(15.0 + cast(f32)px_i * 52.0, 50.0);
+  c := ps_eval_fragment(pt, g, inst);
+  #assert c.x == c.x && c.y == c.y && c.z == c.z && c.w == c.w;
+  #assert c.w >= 0.0 && c.w <= 1.0;
+  #assert c.x >= 0.0 && c.x <= c.w;
+  #assert c.y >= 0.0 && c.y <= c.w;
+  #assert c.z >= 0.0 && c.z <= c.w;
+}
+
+#forall "pair_slab_vs clip-space NDC matches CPU project_world_rect + screen_pt_to_ndc with 0.0 drift" cx_i: -2..<3, cy_i: -2..<3, vp_i: 0..<2 {
+  vw: f32 = ifx vp_i == 0 then 393.0 else 844.0;
+  vh: f32 = ifx vp_i == 0 then 852.0 else 390.0;
+  dpr: f32 = 3.0;
+  vp := v2(vw, vh);
+  wc := v3(cast(f32)cx_i * 0.25, cast(f32)cy_i * 0.25, 0.0);
+  he := v3(0.45, 0.16, 0.04);
+  cpu_rect := project_world_rect(wc, he, vp);
+
+  g := [1]ThemeGpuGlobals.[gpu_theme_globals(GPU_THEME_PSIONIC, vw * dpr, vh * dpr, dpr, 0.0, 0.016, 0, 0.0)];
+  insts := [1]Ui3dInstance.[Ui3dInstance.{
+    rect = cpu_rect,
+    clip_rect = v4(0.0, 0.0, vw, vh),
+    fill_color = v4(0.02, 0.03, 0.04, 1.0),
+    accent_color = g[0].accent_tint,
+    params = v4(12.0, 4.0, 0.0, 0.0),
+    extra = v4(0.0, 0.0, 0.8, 0.0)
+  }];
+  vs_tl := pair_slab_vs(0, 0, g[..], insts[..]);
+  vs_br := pair_slab_vs(5, 0, g[..], insts[..]);
+  cpu_tl := screen_pt_to_ndc(v2(cpu_rect.x - 3.0, cpu_rect.y - 3.0), vp);
+  cpu_br := screen_pt_to_ndc(v2(cpu_rect.x + cpu_rect.z + 3.0, cpu_rect.y + cpu_rect.w + 3.0), vp);
+  #assert abs(vs_tl.pos.x - cpu_tl.x) <= 0.0001 && abs(vs_tl.pos.y - cpu_tl.y) <= 0.0001;
+  #assert abs(vs_br.pos.x - cpu_br.x) <= 0.0001 && abs(vs_br.pos.y - cpu_br.y) <= 0.0001;
+}

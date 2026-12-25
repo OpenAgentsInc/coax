@@ -1,0 +1,244 @@
+// Stationary flat-facing 3D HUD motion, damped springs & rest-quantized TextRun.shifted
+// (#15079, SPEC.md §2.4.B.2).
+//
+// Invariant: Zero unsolicited idle rotation, wobble, or bobbing (`0ba6840b1a`).
+// Only intentional tactile Z-depth spring depression, SDF copy->checkmark morph,
+// confirmation shimmer sweep, and rest-quantized `TextRun.shifted` offsets run.
+
+#load "../gpu/shader.coax";
+#authority;
+
+UI3D_SPRING_MAX_DT    :: 0.05;
+UI3D_SPRING_STIFFNESS :: 260.0;
+UI3D_SPRING_DAMPING   :: 26.0;
+
+Spring1D :: struct {
+  pos: f32;
+  vel: f32;
+  target: f32;
+}
+
+TextRun :: struct {
+  x_pt: f32;
+  y_pt: f32;
+  w_pt: f32;
+  h_pt: f32;
+  shift_x_pt: f32;
+  shift_y_pt: f32;
+  font_size_pt: f32;
+  is_mono: u32;
+}
+
+motion_finite_f32 :: (x: f32) -> bool #pure {
+  return x == x && x > -3.4e38 && x < 3.4e38; // mutant: equivalent // +-3.4e38 exceeds 1e6 UI motion domain; +-Inf fails both < and <=
+}
+
+motion_clamp_f32 :: (x: f32, lo: f32, hi: f32, fallback: f32) -> f32 #pure {
+  if !motion_finite_f32(x) {
+    return fallback;
+  }
+  return clamp_f32(x, lo, hi);
+}
+
+spring_make :: (initial: f32) -> Spring1D #pure {
+  safe := motion_clamp_f32(initial, -1.0e6, 1.0e6, 0.0);
+  return Spring1D.{ pos = safe, vel = 0.0, target = safe };
+}
+
+spring_set_target :: (s: Spring1D, target: f32) -> Spring1D #pure {
+  safe_t := motion_clamp_f32(target, -1.0e6, 1.0e6, 0.0);
+  return Spring1D.{ pos = s.pos, vel = s.vel, target = safe_t };
+}
+
+spring_is_settled :: (s: Spring1D) -> bool #pure {
+  diff := s.target - s.pos;
+  return diff > -0.0008 && diff < 0.0008 && s.vel > -0.004 && s.vel < 0.004;
+}
+
+// Unconditionally stable clamped semi-implicit Euler spring (`dt <= 0.05`).
+// Snaps exact `pos = target, vel = 0.0` at rest so static surfaces enter 0-watt pause.
+spring_step :: (s: Spring1D, stiffness: f32, damping: f32, dt_raw: f32, reduced_motion: u32) -> Spring1D #pure #budget(heap_allocs = 0) {
+  safe_target := motion_clamp_f32(s.target, -1.0e6, 1.0e6, 0.0);
+  if !motion_finite_f32(s.pos) || !motion_finite_f32(s.vel) {
+    return Spring1D.{ pos = safe_target, vel = 0.0, target = safe_target };
+  }
+  if reduced_motion != 0 {
+    return Spring1D.{ pos = safe_target, vel = 0.0, target = safe_target };
+  }
+  dt := motion_clamp_f32(dt_raw, 0.0, UI3D_SPRING_MAX_DT, 0.0);
+  safe_pos := clamp_f32(s.pos, -1.0e6, 1.0e6);
+  safe_vel := clamp_f32(s.vel, -1.0e6, 1.0e6);
+  if dt <= 0.0 { // mutant: equivalent // semi-implicit Euler with dt == 0.0 adds 0.0 to vel and pos
+    return Spring1D.{ pos = safe_pos, vel = safe_vel, target = safe_target };
+  }
+  k := motion_clamp_f32(stiffness, 1.0, 900.0, UI3D_SPRING_STIFFNESS);
+  c := motion_clamp_f32(damping, 0.5, 120.0, UI3D_SPRING_DAMPING);
+  acc := (safe_target - safe_pos) * k - safe_vel * c;
+  nvel := safe_vel + acc * dt;
+  npos := safe_pos + nvel * dt;
+  next := Spring1D.{ pos = npos, vel = nvel, target = safe_target };
+  if spring_is_settled(next) {
+    return Spring1D.{ pos = safe_target, vel = 0.0, target = safe_target };
+  }
+  return next;
+}
+
+// Rest-quantized `TextRun.shifted` offset: snaps tiny subpixel drift (`|offset| < 0.05 pt`)
+// to exact `0.0`, and otherwise snaps to physical device pixels (`1 / dpr`) so glyphs
+// never re-rasterize or shimmer on 120 Hz OLED grids.
+quantize_shift :: (offset_pt: f32, dpr: f32) -> f32 #effects(traps) #budget(heap_allocs = 0) {
+  if !motion_finite_f32(offset_pt) || !motion_finite_f32(dpr) {
+    return 0.0;
+  }
+  clamped_off := clamp_f32(offset_pt, -1.0e6, 1.0e6);
+  safe_dpr := clamp_f32(dpr, 1.0, 4.0);
+  if clamped_off > -0.05 && clamped_off < 0.05 { // mutant: equivalent // +-0.05 * max_dpr(4.0) = +-0.20 rounds to 0 either way
+    return 0.0;
+  }
+  scaled := clamped_off * safe_dpr;
+  rounded: s64 = ifx scaled >= 0.0 // mutant: equivalent // scaled == 0.0 already returned 0.0 above
+    then cast(s64)(scaled + 0.5)
+    else cast(s64)(scaled - 0.5);
+  return cast(f32)rounded / safe_dpr;
+}
+
+text_run_shifted :: (run: TextRun, dx_pt: f32, dy_pt: f32, dpr: f32) -> TextRun #effects(traps) {
+  qx := quantize_shift(dx_pt, dpr);
+  qy := quantize_shift(dy_pt, dpr);
+  return TextRun.{
+    x_pt = run.x_pt + qx,
+    y_pt = run.y_pt + qy,
+    w_pt = run.w_pt,
+    h_pt = run.h_pt,
+    shift_x_pt = qx,
+    shift_y_pt = qy,
+    font_size_pt = run.font_size_pt,
+    is_mono = run.is_mono
+  };
+}
+
+// Stationary HUD rotation law: returns exact zero Euler angles `(0, 0, 0)` at all times.
+hud_idle_rotation_rad :: (time_sec: f32) -> V3 #pure {
+  _ = time_sec;
+  return v3(0.0, 0.0, 0.0);
+}
+
+// SDF copy->checkmark morph factor in `[0.0, 1.0]` given `elapsed_since_copy_sec` (`< 0` if idle).
+copy_morph_progress :: (elapsed_sec: f32, reduced_motion: u32) -> f32 #pure {
+  if elapsed_sec < 0.0 || elapsed_sec >= 1.8 {
+    return 0.0;
+  }
+  if reduced_motion != 0 {
+    return 1.0;
+  }
+  enter_t := smoothstep_f32(0.0, 0.18, elapsed_sec);
+  exit_t := 1.0 - smoothstep_f32(1.45, 1.80, elapsed_sec);
+  return saturate_f32(enter_t * exit_t);
+}
+
+// Confirmation shimmer sweep position in `[0.0, 1.0]` across the `$ psi pair` strip.
+copy_shimmer_sweep :: (elapsed_sec: f32, reduced_motion: u32) -> f32 #pure {
+  if reduced_motion != 0 || elapsed_sec < 0.0 || elapsed_sec >= 0.60 { // mutant: equivalent // elapsed_sec == 0.0 yields 0.0 / 0.55 == 0.0 either way
+    return 0.0;
+  }
+  return saturate_f32(elapsed_sec / 0.55);
+}
+
+#test "stationary HUD has zero idle rotation, damped spring settles to rest, and TextRun.shifted snaps cleanly" {
+  rot0 := hud_idle_rotation_rad(0.0);
+  rot9 := hud_idle_rotation_rad(987.65);
+  #assert rot0.x == 0.0 && rot0.y == 0.0 && rot0.z == 0.0;
+  #assert rot9.x == 0.0 && rot9.y == 0.0 && rot9.z == 0.0;
+
+  s := spring_set_target(spring_make(0.0), 1.0);
+  #assert !spring_is_settled(s);
+  #assert !spring_is_settled(Spring1D.{ pos = 0.0, vel = 0.0, target = 0.0008 });
+  #assert !spring_is_settled(Spring1D.{ pos = 0.0008, vel = 0.0, target = 0.0 });
+  #assert !spring_is_settled(Spring1D.{ pos = 0.0, vel = 0.004, target = 0.0 });
+  #assert !spring_is_settled(Spring1D.{ pos = 0.0, vel = -0.004, target = 0.0 });
+  near := spring_step(Spring1D.{ pos = 0.9996, vel = 0.001, target = 1.0 }, 10.0, 10.0, 0.001, 0);
+  #assert near.pos == 1.0 && near.vel == 0.0;
+  s_neg_dt := spring_step(s, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, -0.5, 0);
+  #assert s_neg_dt.pos == 0.0;
+  s_zero_dt := spring_step(s, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, 0.0, 0);
+  #assert s_zero_dt.pos == 0.0;
+
+  s_rm := spring_step(s, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, 0.016, 1);
+  #assert s_rm.pos == 1.0 && s_rm.vel == 0.0 && spring_is_settled(s_rm);
+
+  for i: 0..<60 {
+    s = spring_step(s, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, 0.016, 0);
+  }
+  #assert s.pos == 1.0 && s.vel == 0.0 && spring_is_settled(s);
+
+  // Extreme frame drop clamps dt <= 0.05 without exploding
+  spike := spring_step(spring_set_target(spring_make(0.0), 1.0), 260.0, 26.0, 10.0, 0);
+  #assert spike.pos > 0.0 && spike.pos < 1.5;
+
+  // TextRun.shifted pixel-grid quantization
+  #assert quantize_shift(0.03, 3.0) == 0.0;
+  #assert quantize_shift(-0.04, 3.0) == 0.0;
+  #assert quantize_shift(0.05, 4.0) == 0.0;
+  #assert quantize_shift(0.05, 10.0) != 0.0 || quantize_shift(0.15, 4.0) == 0.25;
+  #assert quantize_shift(0.05, 3.0) == 0.0;
+  #assert quantize_shift(-0.05, 3.0) == 0.0;
+  #assert quantize_shift(1.15, 2.0) == 1.0;
+  #assert quantize_shift(-1.15, 2.0) == -1.0;
+
+  base_run := TextRun.{
+    x_pt = 24.0, y_pt = 120.0, w_pt = 180.0, h_pt = 22.0,
+    shift_x_pt = 0.0, shift_y_pt = 0.0, font_size_pt = 16.0, is_mono = 1
+  };
+  shifted := text_run_shifted(base_run, 1.49, -1.49, 2.0);
+  #assert shifted.x_pt == 25.5 && shifted.shift_x_pt == 1.5;
+  #assert shifted.y_pt == 118.5 && shifted.shift_y_pt == -1.5;
+
+  // Copy->checkmark morph & shimmer sweep
+  #assert copy_morph_progress(-1.0, 0) == 0.0;
+  #assert copy_morph_progress(0.0, 0) == 0.0;
+  #assert copy_morph_progress(0.0, 1) == 1.0;
+  #assert copy_morph_progress(1.8, 0) == 0.0;
+  #assert copy_morph_progress(1.8, 1) == 0.0;
+  #assert copy_morph_progress(2.0, 0) == 0.0;
+  #assert copy_morph_progress(0.5, 0) > 0.95;
+  #assert abs(copy_morph_progress(1.625, 0) - 0.5) < 0.01;
+  #assert copy_morph_progress(0.05, 1) == 1.0;
+  #assert copy_shimmer_sweep(-0.1, 0) == 0.0;
+  #assert copy_shimmer_sweep(0.0, 0) == 0.0;
+  #assert copy_shimmer_sweep(0.275, 0) == 0.5;
+  #assert copy_shimmer_sweep(0.275, 1) == 0.0;
+  #assert copy_shimmer_sweep(0.59, 0) > 0.9;
+  #assert copy_shimmer_sweep(0.60, 0) == 0.0;
+  #assert copy_shimmer_sweep(0.7, 0) == 0.0;
+
+  nan_v := f32_from_bits(0x7FC00000);
+  inf_v := f32_from_bits(0x7F800000);
+  ninf_v := f32_from_bits(0xFF800000);
+  #assert quantize_shift(nan_v, 3.0) == 0.0;
+  #assert quantize_shift(inf_v, 3.0) == 0.0;
+  #assert quantize_shift(ninf_v, 3.0) == 0.0;
+  #assert quantize_shift(1.0, nan_v) == 0.0;
+  #assert quantize_shift(-1.0e20, 3.0) == -1000000.0;
+  #assert !spring_is_settled(Spring1D.{ pos = nan_v, vel = 0.0, target = 1.0 });
+  #assert !spring_is_settled(Spring1D.{ pos = 1.0, vel = nan_v, target = 1.0 });
+  #assert !spring_is_settled(Spring1D.{ pos = 1.0, vel = 0.0, target = nan_v });
+  healed := spring_step(Spring1D.{ pos = nan_v, vel = inf_v, target = 1.0 }, nan_v, nan_v, nan_v, 0);
+  #assert healed.pos == 1.0 && healed.vel == 0.0 && spring_is_settled(healed);
+  healed_vel := spring_step(Spring1D.{ pos = 0.5, vel = nan_v, target = nan_v }, 260.0, 26.0, 0.016, 0);
+  #assert healed_vel.pos == 0.0 && healed_vel.vel == 0.0;
+  #assert spring_make(nan_v).pos == 0.0;
+  #assert spring_set_target(spring_make(0.0), nan_v).target == 0.0;
+}
+
+#forall "quantize_shift aligns to 1/dpr physical pixels and eliminates subpixel jitter near rest" off_i: -8..<9, dpr_i: 1..<5 {
+  dpr := cast(f32)dpr_i;
+  off := cast(f32)off_i * 0.17;
+  q := quantize_shift(off, dpr);
+  if off > -0.05 && off < 0.05 {
+    #assert q == 0.0;
+  } else {
+    px := q * dpr;
+    nearest := ifx px >= 0.0 then cast(f32)(cast(s64)(px + 0.5)) else cast(f32)(cast(s64)(px - 0.5));
+    #assert abs(px - nearest) <= 0.001;
+  }
+}

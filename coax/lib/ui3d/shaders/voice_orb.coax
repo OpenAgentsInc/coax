@@ -1,0 +1,182 @@
+// Single-Source 120 Hz Voice Orb Shader (`voice_orb.coax`, #15079, SPEC.md §2.4.B.3).
+// Compiles cleanly to Metal MSL (`coax metal`), Vulkan SPIR-V (`coax spirv`),
+// and WebGPU WGSL (`coax wgsl`), with pure CPU `#test` + `#forall` checks.
+//
+// Zero `bool` fields in GPU structs (E0707) and zero hardcoded color literals.
+
+#load "../../ui_core/backend/gpu.coax";
+#load "../camera.coax";
+
+VoiceOrbVaryings :: struct {
+  pos: V4;
+  // x = local_nx [-1..1], y = local_ny [-1..1], z = instance_id_f32, w = pad
+  uv: V4;
+}
+
+vo_quad_corner :: (vid: u32) -> V2 #pure {
+  ux: f32 = ifx vid == 1 || vid == 4 || vid == 5 then 1.0 else 0.0;
+  uy: f32 = ifx vid == 2 || vid == 3 || vid == 5 then 1.0 else 0.0;
+  return v2(ux, uy);
+}
+
+vo_radius_at :: (p: V2, time_s: f32, state_code: f32, level: f32, reduced_motion: f32) -> f32 #pure {
+  base_r: f32 = 0.78;
+  if reduced_motion >= 0.5 || state_code >= 3.5 {
+    return base_r;
+  }
+  lvl := saturate_f32(level);
+  harm := sin(p.x * 3.6 + time_s * 1.4) * cos(p.y * 3.6 - time_s * 1.1);
+  if state_code < 0.5 {
+    return base_r + 0.014 * sin(time_s * 1.2) + 0.007 * harm;
+  }
+  if state_code < 1.5 {
+    reach: f32 = 0.024 + lvl * 0.080;
+    rip := sin(p.x * 6.2 + time_s * 3.4) * cos(p.y * 6.2 - time_s * 2.8);
+    return base_r + reach * (0.45 * sin(time_s * 2.5) + 0.55 * rip);
+  }
+  if state_code < 2.5 {
+    return base_r - 0.030 + 0.020 * sin(time_s * 2.9) + 0.012 * sin((p.x * p.x + p.y * p.y) * 8.5 - time_s * 3.8);
+  }
+  swing: f32 = 0.030 + lvl * 0.110;
+  wa := sin(p.x * 5.0 + time_s * 4.2) * cos(p.y * 4.6 - time_s * 3.4);
+  wb := sin((p.x - p.y) * 7.2 + time_s * 5.1);
+  return base_r + swing * (0.62 * wa + 0.38 * wb);
+}
+
+vo_eval_orb :: (p: V2, g: ThemeGpuGlobals, inst: Ui3dInstance) -> V4 #pure {
+  dist := v2_len(p);
+  dpr := clamp_f32(g.viewport_and_dpr.z, 1.0, 4.0);
+  diam_pt := max_f32(min_f32(inst.rect.z, inst.rect.w), 16.0);
+  px := clamp_f32(2.0 / (diam_pt * dpr), 0.002, 0.05);
+
+  reduced := g.viewport_and_dpr.w;
+  theme_code := g.timing_and_theme.z;
+  state_code := inst.extra.x;
+  level := max_f32(saturate_f32(inst.extra.y), saturate_f32(g.timing_and_theme.w));
+  time_s := g.timing_and_theme.x + inst.extra.z * 0.1;
+
+  ground := v3(saturate_f32(g.canvas_ground.x), saturate_f32(g.canvas_ground.y), saturate_f32(g.canvas_ground.z));
+  ink := v3(saturate_f32(g.ink_primary.x), saturate_f32(g.ink_primary.y), saturate_f32(g.ink_primary.z));
+  muted := v3(saturate_f32(g.ink_muted.x), saturate_f32(g.ink_muted.y), saturate_f32(g.ink_muted.z));
+  accent := v3(saturate_f32(g.accent_tint.x), saturate_f32(g.accent_tint.y), saturate_f32(g.accent_tint.z));
+  warn := v3(saturate_f32(g.sem_warn.x), saturate_f32(g.sem_warn.y), saturate_f32(g.sem_warn.z));
+
+  if reduced >= 0.5 {
+    ring_sdf := abs(dist - 0.76) - 0.020;
+    cov := 1.0 - smoothstep_f32(-px, px, ring_sdf);
+    gain: f32 = ifx state_code >= 3.5 then 0.25 else (ifx state_code >= 0.5 then 0.85 else 0.45);
+    col_rm := ifx theme_code >= 0.5 then v3_lerp(ink, accent, 0.72) else ink;
+    a_rm := saturate_f32(cov * gain);
+    rgb_rm := v3_scale(col_rm, a_rm);
+    return v4(clamp_f32(rgb_rm.x, 0.0, a_rm), clamp_f32(rgb_rm.y, 0.0, a_rm), clamp_f32(rgb_rm.z, 0.0, a_rm), a_rm);
+  }
+
+  radius := vo_radius_at(p, time_s, state_code, level, reduced);
+  sdf := dist - radius;
+  body_cov := 1.0 - smoothstep_f32(-px * 1.25, px * 1.25, sdf);
+  if body_cov <= 0.0001 {
+    return v4(0.0, 0.0, 0.0, 0.0);
+  }
+
+  norm_r := clamp_f32(dist / max_f32(radius, 0.001), 0.0, 1.0);
+  nz := sqrt(max_f32(0.0, 1.0 - norm_r * norm_r));
+  normal := v3_norm(v3(p.x / max_f32(radius, 0.001), p.y / max_f32(radius, 0.001), nz));
+  light_dir := v3_norm(v3(-0.36 + 0.16 * cos(time_s * 0.6), 0.54 + 0.14 * sin(time_s * 0.6), 0.75));
+  ndotl := saturate_f32(dot3(normal, light_dir));
+  fres := saturate_f32(1.0 - nz);
+  rim := fres * fres * (0.35 + 0.65 * fres);
+  crown := ndotl * ndotl * (0.30 + 0.50 * level);
+  core_mask := smoothstep_f32(0.16, 0.96, norm_r);
+
+  sub_rgb := ifx theme_code >= 0.5 then v3_lerp(muted, accent, 0.48) else muted;
+  rim_rgb := ifx theme_code >= 0.5 && theme_code < 1.5
+    then v3_lerp(accent, warn, level * 0.35)
+    else (ifx theme_code >= 1.5 then v3_lerp(accent, ink, 0.36 + 0.26 * crown) else ink);
+
+  lit_sub := v3_lerp(ground, sub_rgb, saturate_f32((0.20 + 0.48 * crown) * core_mask));
+  lit_rgb := v3_lerp(lit_sub, rim_rgb, saturate_f32((0.28 + 0.68 * rim) * core_mask));
+
+  muted_a: f32 = ifx state_code >= 3.5 then 0.45 else 1.0;
+  alpha := saturate_f32(body_cov * muted_a);
+  premul := v3_scale(lit_rgb, alpha);
+  return v4(
+    clamp_f32(premul.x, 0.0, alpha),
+    clamp_f32(premul.y, 0.0, alpha),
+    clamp_f32(premul.z, 0.0, alpha),
+    alpha
+  );
+}
+
+voice_orb_vs :: (
+  vid: u32,
+  iid: u32,
+  globals: [] ThemeGpuGlobals,
+  instances: [] Ui3dInstance
+) -> VoiceOrbVaryings #effects(reads, traps) {
+  z0: u32 = 0;
+  g := globals[z0];
+  inst := instances[iid];
+  dpr := clamp_f32(g.viewport_and_dpr.z, 1.0, 4.0);
+  vw_pt := max_f32(g.viewport_and_dpr.x / dpr, 1.0);
+  vh_pt := max_f32(g.viewport_and_dpr.y / dpr, 1.0);
+
+  c := vo_quad_corner(vid);
+  px := inst.rect.x + c.x * inst.rect.z;
+  py := inst.rect.y + c.y * inst.rect.w;
+  ndc := screen_pt_to_ndc(v2(px, py), v2(vw_pt, vh_pt));
+
+  lnx := c.x * 2.0 - 1.0;
+  lny := 1.0 - c.y * 2.0;
+  return VoiceOrbVaryings.{
+    pos = v4(ndc.x, ndc.y, 0.0, 1.0),
+    uv = v4(lnx, lny, cast(f32)iid, 0.0)
+  };
+}
+
+voice_orb_fs :: (
+  vin: VoiceOrbVaryings,
+  globals: [] ThemeGpuGlobals,
+  instances: [] Ui3dInstance
+) -> V4 #effects(reads, traps) {
+  if vin.uv.z < 0.0 {
+    return v4(0.0, 0.0, 0.0, 0.0);
+  }
+  z0: u32 = 0;
+  idx: u32 = cast(u32)(vin.uv.z + 0.5);
+  return vo_eval_orb(v2(vin.uv.x, vin.uv.y), globals[z0], instances[idx]);
+}
+
+#test "voice_orb_vs and voice_orb_fs render speaking, muted, and reduced-motion states cleanly" {
+  g := [1]ThemeGpuGlobals.[gpu_theme_globals(GPU_THEME_PSIONIC, 800.0, 800.0, 2.0, 1.0, 0.0083, 0, 0.7)];
+  insts := [1]Ui3dInstance.[Ui3dInstance.{
+    rect = v4(100.0, 100.0, 200.0, 200.0),
+    clip_rect = v4(0.0, 0.0, 400.0, 400.0),
+    fill_color = g[0].canvas_ground,
+    accent_color = g[0].accent_tint,
+    params = v4(100.0, 0.0, 0.0, 6.0),
+    extra = v4(3.0, 0.75, 0.5, 1.0)
+  }];
+  v0 := voice_orb_vs(0, 0, g[..], insts[..]);
+  #assert v0.uv.x == -1.0 && v0.uv.y == 1.0;
+  mid := voice_orb_fs(VoiceOrbVaryings.{ pos = v4(0.0, 0.0, 0.0, 1.0), uv = v4(0.4, 0.2, 0.0, 0.0) }, g[..], insts[..]);
+  out := voice_orb_fs(VoiceOrbVaryings.{ pos = v4(0.0, 0.0, 0.0, 1.0), uv = v4(0.99, 0.99, 0.0, 0.0) }, g[..], insts[..]);
+  #assert mid.w > 0.9 && out.w == 0.0;
+}
+
+#forall "vo_eval_orb is NaN-free and premultiplied RGBA stays in [0, 1]" ix: 0..<5, iy: 0..<5, st_i: 0..<5, rm_i: 0..<2 {
+  g := gpu_theme_globals(GPU_THEME_PSIONIC, 600.0, 600.0, 2.0, 0.5, 0.0083, cast(u32)rm_i, 0.6);
+  inst := Ui3dInstance.{
+    rect = v4(50.0, 50.0, 160.0, 160.0),
+    clip_rect = v4(0.0, 0.0, 300.0, 300.0),
+    fill_color = g.canvas_ground,
+    accent_color = g.accent_tint,
+    params = v4(80.0, 0.0, 0.0, 6.0),
+    extra = v4(cast(f32)st_i, 0.6, 0.2, 1.0)
+  };
+  nx := (cast(f32)ix / 2.0) - 1.0;
+  ny := (cast(f32)iy / 2.0) - 1.0;
+  c := vo_eval_orb(v2(nx, ny), g, inst);
+  #assert c.x == c.x && c.y == c.y && c.z == c.z && c.w == c.w;
+  #assert c.w >= 0.0 && c.w <= 1.0;
+  #assert c.x >= 0.0 && c.x <= c.w && c.y >= 0.0 && c.y <= c.w && c.z >= 0.0 && c.z <= c.w;
+}

@@ -76,16 +76,39 @@ typedef struct { const char *data; int64_t count; } coax_string;
 #define COAX_NORETURN [[noreturn]]
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define COAX_NORETURN _Noreturn
-#elif defined(__GNUC__)
+#elif defined(__GNUC__) || defined(__clang__)
 #define COAX_NORETURN __attribute__((noreturn))
 #else
 #define COAX_NORETURN
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define COAX_NO_HEAP_SCOPE() uint32_t coax_nh_g_ __attribute__((cleanup(coax_no_heap_cleanup))) = (++g_coax_no_heap_depth, 1u)
+#else
+#define COAX_NO_HEAP_SCOPE() ((void)0)
+#endif
+#ifndef COAX_BUF_GUARD_BYTES
+#define COAX_BUF_GUARD_BYTES 8u
 #endif
 
 COAX_NORETURN static void coax_trap(const char *what, int32_t line) {
   fflush(stdout);
   fprintf(stderr, "%s:%d: %s\n", coax_path_for(line), coax_line_for(line), what);
   abort();
+}
+static uint64_t g_coax_heap_allocs = 0;
+static uint32_t g_coax_no_heap_depth = 0;
+static inline void coax_no_heap_cleanup(uint32_t *g) { if (*g && g_coax_no_heap_depth > 0u) g_coax_no_heap_depth--; }
+COAX_NORETURN static void coax_budget_heap_fail(int32_t line) {
+  fprintf(stderr, "coax: error[E0959]: #budget(heap_allocs = 0) violated at C11 runtime (%s:%d, allocs=%llu)\n", coax_source_path, line, (unsigned long long)g_coax_heap_allocs);
+  _Exit(42);
+}
+static inline void *coax_heap_alloc_guarded(size_t n, int32_t line) {
+  g_coax_heap_allocs++;
+  if (g_coax_no_heap_depth > 0u) coax_budget_heap_fail(line);
+  return calloc(1u, n + COAX_BUF_GUARD_BYTES);
+}
+static inline void coax_drop_iter_list(void *head, size_t next_off, void (*drop_fn)(void *)) {
+  for (void *cur = head, *nxt; cur; cur = nxt) { nxt = *(void **)((unsigned char *)cur + next_off); if (drop_fn) drop_fn(cur); else free(cur); }
 }
 
 /* Checked arithmetic for every integer width. Debug builds call the
@@ -97,10 +120,10 @@ COAX_NORETURN static void coax_trap(const char *what, int32_t line) {
   static inline T coax_sub_##N(T a, T b, int32_t l) { T r; if (__builtin_sub_overflow(a, b, &r)) coax_trap("integer overflow in '-'", l); return r; } \
   static inline T coax_mul_##N(T a, T b, int32_t l) { T r; if (__builtin_mul_overflow(a, b, &r)) coax_trap("integer overflow in '*'", l); return r; } \
   static inline T coax_neg_##N(T a, int32_t l) { T r; if (__builtin_sub_overflow((T)0, a, &r)) coax_trap("integer overflow in unary '-'", l); return r; } \
-  static inline T coax_wadd_##N(T a, T b) { T r; __builtin_add_overflow(a, b, &r); return r; }         \
-  static inline T coax_wsub_##N(T a, T b) { T r; __builtin_sub_overflow(a, b, &r); return r; }         \
-  static inline T coax_wmul_##N(T a, T b) { T r; __builtin_mul_overflow(a, b, &r); return r; }         \
-  static inline T coax_wneg_##N(T a) { T r; __builtin_sub_overflow((T)0, a, &r); return r; }           \
+  static inline T coax_wadd_##N(T a, T b) { return (T)((uint64_t)a + (uint64_t)b); }                   \
+  static inline T coax_wsub_##N(T a, T b) { return (T)((uint64_t)a - (uint64_t)b); }                   \
+  static inline T coax_wmul_##N(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); }                   \
+  static inline T coax_wneg_##N(T a) { return (T)(0u - (uint64_t)a); }                                 \
   static inline T coax_div_##N(T a, T b, int32_t l) {                                                   \
     if (b == 0) coax_trap("division by zero", l);                                                       \
     if (SIGNED && a == MIN && b == (T)-1) coax_trap("integer overflow in '/'", l);                      \

@@ -1,0 +1,7 @@
+// Intermediate package @pkg_a forwarding capability calls into @pkg_b.
+#authority;
+#load "@pkg_b/leaf.coax";
+
+pkg_a_run_hop :: (inode: int, delta: s64) -> s64 #effects(traps, Clock, Fs) {
+  return pkg_b_checkpoint(inode, delta);
+}

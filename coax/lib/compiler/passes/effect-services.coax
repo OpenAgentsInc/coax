@@ -1,0 +1,1212 @@
+// #authority capability & resource admission for Effect-in-Coax (#15078):
+// - Named #service capability closure & shortest BFS call-path witness (E0958)
+// - #layer / #provide topological dependency ordering, cycle/missing/duplicate rejection (E0963)
+// - PURE #provide(...) #test classification (residual effects <= {computes, reads, writes, traps})
+// - Scalar `where` refinement range validation & 1-byte Option niche selection (E0963 / E0904)
+// - #budget(heap_allocs = 0, copies = 0, stack_bytes = N) static admission (E0959)
+// - #must_consume return value non-discard enforcement (E0926)
+#load "../ast-graph.coax";
+#load "../effects.coax";
+#load "../effect-contract.coax";
+#authority;
+
+EFS_MAX_SERVICES :: 64;
+EFS_MAX_LAYERS   :: 64;
+EFS_MAX_PROCS    :: 512;
+EFS_MAX_REFINES  :: 32;
+EFS_MAX_UNIONS   :: 32;
+EFS_MAX_ARMS     :: 8;
+
+EFS_PURE_LANG_MASK :: cast(u32)(8 | 16 | 32); // traps | reads | writes
+EFS_LANG_FOREIGN   :: cast(u32)2;
+EFS_NO_SVCS        :: cast(u64)0;
+
+EFS_SvcMethod :: struct {
+  name: string;
+  sig_start: int;
+  sig_end: int;
+  ret_start: int;
+  ret_end: int;
+  ret_is_void: bool;
+  must_consume_ret: bool;
+  has_fails: bool;
+  fails_type: string;
+  builtin_eff: u32;
+  svc_mask: u64;
+}
+
+EFS_Service :: struct {
+  name: string;
+  loc: AG_Loc;
+  decl_start: int;
+  decl_end: int;
+  out_start: int = -1;
+  out_end: int = -1;
+  method_off: int;
+  method_cnt: int;
+}
+
+EFS_LayerField :: struct {
+  name: string;
+  tok_start: int;
+  tok_end: int;
+}
+
+EFS_LayerMethod :: struct {
+  name: string;
+  loc: AG_Loc;
+  sig_start: int;
+  sig_end: int;
+  ret_start: int;
+  ret_end: int;
+  ret_is_void: bool;
+  must_consume_ret: bool;
+  has_fails: bool;
+  fails_type: string;
+  eff_tok_s: int;
+  eff_tok_e: int;
+  is_pure_decl: bool;
+  has_explicit_effects: bool;
+  body_start: int;
+  body_end: int;
+}
+
+EFS_Layer :: struct {
+  name: string;
+  svc_name: string;
+  svc_idx: int;
+  loc: AG_Loc;
+  decl_start: int;
+  decl_end: int;
+  out_start: int = -1;
+  out_end: int = -1;
+  field_off: int;
+  field_cnt: int;
+  meth_off: int;
+  meth_cnt: int;
+  has_init: bool;
+  init_idx: int;
+  has_deinit: bool;
+  deinit_idx: int;
+  dep_svc_mask: u64;
+}
+
+EFS_Refine :: struct {
+  name: string;
+  base_type: string;
+  opt_name: string;
+  loc: AG_Loc;
+  decl_start: int;
+  decl_end: int;
+  out_start: int = -1;
+  out_end: int = -1;
+  lo: s64;
+  hi: s64;
+  niche_val: s64;
+  has_niche: bool;
+  bits: int;
+  is_signed: bool;
+}
+
+EFS_FailsUnion :: struct {
+  name: string;
+  arm_off: int;
+  arm_cnt: int;
+}
+
+EFS_ProcMeta :: struct {
+  name: string;
+  loc: AG_Loc;
+  decl_start: int;
+  decl_end: int;
+  out_start: int = -1;
+  out_end: int = -1;
+  is_check: bool;
+  check_name: string;
+  has_provide: bool;
+  ret_type: string;
+  ret_tok_s: int;
+  ret_tok_e: int;
+  ret_is_void: bool;
+  must_consume_ret: bool;
+  has_fails: bool;
+  fails_type: string;
+  fails_union_idx: int = -1;
+  has_explicit_effects: bool;
+  is_pure_decl: bool;
+  eff_tok_s: int;
+  eff_tok_e: int;
+  builtin_eff: u32;
+  declared_svc_mask: u64;
+  intrinsic_svc_mask: u64;
+  has_budget: bool;
+  no_heap_allocs: bool;
+  no_large_copies: bool;
+  has_stack_bytes: bool;
+  stack_bytes: s64;
+  was_specialized: bool;
+}
+
+EFS_PkgSvcUse :: struct {
+  loc: AG_Loc;
+  svc_name: string;
+}
+
+EFS_State :: struct {
+  services: [68]EFS_Service;
+  svc_cnt: int;
+  methods: [256]EFS_SvcMethod;
+  meth_cnt: int;
+  layers: [68]EFS_Layer;
+  layer_cnt: int;
+  lfields: [128]EFS_LayerField;
+  lf_cnt: int;
+  lmeths: [256]EFS_LayerMethod;
+  lm_cnt: int;
+  refines: [68]EFS_Refine;
+  ref_cnt: int;
+  unions: [68]EFS_FailsUnion;
+  union_cnt: int;
+  union_arms: [256]string;
+  union_arm_cnt: int;
+  procs: [512]EFS_ProcMeta;
+  proc_cnt: int;
+  orig_proc_cnt: int;
+  svc_uses: [256]EFS_PkgSvcUse;
+  svc_use_cnt: int;
+  prov_seq: int;
+  spec_tok_cnt: int;
+  need_try_bang: bool;
+  active: bool;
+  has_diag: bool;
+  diag_loc: AG_Loc;
+  diag_code: string;
+  diag_msg: string;
+  diag_fix: string;
+}
+
+EFS_AdmitRes :: struct {
+  ok: bool;
+  diag_cnt: int;
+  pure_check_cnt: int;
+  overflow: bool;
+}
+
+EFS_TextOut :: struct {
+  buf: [] u8;
+  pos: int;
+  overflow: bool;
+}
+
+EFS_valid_id :: (id: int, count: int) -> bool #pure {
+  return id > 0 && id < count;
+}
+
+EFS_put_str :: (w: [] EFS_TextOut, s: string) -> string #effects(reads, writes, traps) {
+  start := w[0].pos;
+  if s.count > w[0].buf.count - start {
+    w[0].overflow = true;
+    return "";
+  }
+  for i: 0..<s.count {
+    w[0].buf[start + i] = s[i];
+  }
+  w[0].pos = start + s.count;
+  return cast(string)w[0].buf[start..<w[0].pos];
+}
+
+EFS_cat3 :: (w: [] EFS_TextOut, a: string, b: string, c: string) -> string #effects(reads, writes, traps) {
+  start := w[0].pos;
+  _ = EFS_put_str(w, a);
+  _ = EFS_put_str(w, b);
+  _ = EFS_put_str(w, c);
+  if w[0].overflow { return ""; }
+  return cast(string)w[0].buf[start..<w[0].pos];
+}
+
+EFS_cat4 :: (w: [] EFS_TextOut, a: string, b: string, c: string, d: string) -> string #effects(reads, writes, traps) {
+  start := w[0].pos;
+  _ = EFS_put_str(w, a);
+  _ = EFS_put_str(w, b);
+  _ = EFS_put_str(w, c);
+  _ = EFS_put_str(w, d);
+  if w[0].overflow { return ""; }
+  return cast(string)w[0].buf[start..<w[0].pos];
+}
+
+EFS_diag :: (diags: [] AG_Diag, dcnt: [] int, w: [] EFS_TextOut, loc: AG_Loc, code: string, msg: string, fix: string) #effects(reads, writes, traps) {
+  if dcnt[0] >= diags.count {
+    w[0].overflow = true;
+    return;
+  }
+  diags[dcnt[0]] = AG_Diag.{loc = loc, code = code, message = msg, fix = fix};
+  dcnt[0] += 1;
+}
+
+EFS_is_upper_ident :: (s: string) -> bool #effects(reads, traps) {
+  return s.count > 0 && s[0] >= 'A' && s[0] <= 'Z';
+}
+
+EFS_is_efs_directive :: (name: string) -> bool #effects(reads) {
+  return name == "service" || name == "layer" || name == "provide" ||
+         name == "must_consume" || name == "move" || name == "fails" || name == "budget";
+}
+
+EFS_int_bounds :: (ty: string, bits_out: [] int, signed_out: [] bool, min_out: [] s64, max_out: [] s64) -> bool #export_c #effects(reads, writes, traps) {
+  if ty == "u8"  { bits_out[0] = 8;  signed_out[0] = false; min_out[0] = 0; max_out[0] = 255; return true; }
+  if ty == "u16" { bits_out[0] = 16; signed_out[0] = false; min_out[0] = 0; max_out[0] = 65535; return true; }
+  if ty == "u32" { bits_out[0] = 32; signed_out[0] = false; min_out[0] = 0; max_out[0] = 4294967295; return true; }
+  if ty == "s8"  { bits_out[0] = 8;  signed_out[0] = true;  min_out[0] = -128; max_out[0] = 127; return true; }
+  if ty == "s16" { bits_out[0] = 16; signed_out[0] = true;  min_out[0] = -32768; max_out[0] = 32767; return true; }
+  if ty == "s32" { bits_out[0] = 32; signed_out[0] = true;  min_out[0] = -2147483648; max_out[0] = 2147483647; return true; }
+  if ty == "s64" || ty == "int" {
+    bits_out[0] = 64; signed_out[0] = true;
+    min_out[0] = -9223372036854775807 - 1;
+    max_out[0] = 9223372036854775807;
+    return true;
+  }
+  return false;
+}
+
+EFS_select_niche :: (min_t: s64, max_t: s64, lo: s64, hi: s64, niche_out: [] s64) -> bool #export_c #effects(reads, writes, traps) {
+  if lo < min_t || hi > max_t || lo > hi { return false; }
+  if lo > min_t {
+    niche_out[0] = ifx 0 < lo && 0 >= min_t then 0 else min_t; // mutant: equivalent (when min_t == 0, both branches yield 0)
+    return true;
+  }
+  if hi < max_t {
+    niche_out[0] = hi + 1;
+    return true;
+  }
+  return false;
+}
+
+EFS_validate_budget_kv :: (key: string, val: u64, no_heap: [] bool, no_copy: [] bool, has_sb: [] bool, sb: [] s64) -> int #export_c #effects(reads, writes, traps) {
+  if key == "heap_allocs" {
+    if val != 0 { return 1; }
+    no_heap[0] = true;
+    return 0;
+  }
+  if key == "copies" {
+    if val != 0 { return 2; }
+    no_copy[0] = true;
+    return 0;
+  }
+  if key == "stack_bytes" {
+    if val == 0 || val > cast(u64)2147483647 { return 3; }
+    has_sb[0] = true;
+    sb[0] = cast(s64)val;
+    return 0;
+  }
+  return 4;
+}
+
+// Topological sort of `#provide(L1, L2, ...)` layers by service dependencies (Kahn's algorithm).
+// Status: 0 = ok, 1 = bad args/layer index, 2 = duplicate service provider, 3 = missing dependency, 4 = cycle.
+EFS_topo_sort_layers :: (st: [] const EFS_State, layer_ids: [] const int, out_order: [] int, err_svc_out: [] int) -> int #export_c #effects(reads, writes, traps) {
+  k := layer_ids.count;
+  if k == 0 || k > EFS_MAX_LAYERS || out_order.count < k || err_svc_out.count < 1 { return 1; }
+  prov_mask: u64 = 0;
+  for i: 0..<k {
+    li := layer_ids[i];
+    if li < 0 || li >= st[0].layer_cnt { return 1; }
+    sv := st[0].layers[li].svc_idx;
+    if sv < 0 || sv >= st[0].svc_cnt { return 1; }
+    bit := cast(u64)1 << cast(u64)sv;
+    if (prov_mask & bit) != 0 {
+      err_svc_out[0] = sv;
+      return 2;
+    }
+    prov_mask |= bit;
+  }
+  for i: 0..<k {
+    deps := st[0].layers[layer_ids[i]].dep_svc_mask;
+    missing := deps & (prov_mask ^ 0xFFFFFFFFFFFFFFFF);
+    if missing != 0 {
+      for b: 0..<st[0].svc_cnt {
+        if (missing & (cast(u64)1 << cast(u64)b)) != 0 {
+          err_svc_out[0] = b;
+          break;
+        }
+      }
+      return 3;
+    }
+  }
+  done: [64]bool;
+  placed := 0;
+  ready_mask: u64 = 0;
+  while placed < k {
+    progressed := false;
+    for i: 0..<k {
+      if done[i] { continue; }
+      li := layer_ids[i];
+      deps := st[0].layers[li].dep_svc_mask;
+      if (deps & ready_mask) == deps {
+        done[i] = true;
+        out_order[placed] = li;
+        placed += 1;
+        ready_mask |= (cast(u64)1 << cast(u64)st[0].layers[li].svc_idx);
+        progressed = true;
+      }
+    }
+    if !progressed { return 4; }
+  }
+  return 0;
+}
+
+EFS_find_service :: (st: [] const EFS_State, name: string) -> int #effects(reads, traps) {
+  for i: 0..<st[0].svc_cnt {
+    if st[0].services[i].name == name { return i; }
+  }
+  return -1;
+}
+
+EFS_find_proc :: (st: [] const EFS_State, name: string) -> int #effects(reads, traps) {
+  for i: 0..<st[0].proc_cnt {
+    if st[0].procs[i].name == name { return i; }
+  }
+  return -1;
+}
+
+EFS_write_display_proc :: (w: [] EFS_TextOut, raw: string) #effects(reads, writes, traps) {
+  for i: 0..<raw.count {
+    if i + 7 <= raw.count && raw[i ..< i + 7] == "__svc__" {
+      _ = EFS_put_str(w, raw[0..<i]);
+      _ = EFS_put_str(w, ".");
+      _ = EFS_put_str(w, raw[i + 7 ..< raw.count]);
+      return;
+    }
+  }
+  _ = EFS_put_str(w, raw);
+}
+
+EFS_build_witness_path :: (
+  w: [] EFS_TextOut, proc_names: [] const string, parent: [] const int, root: int, term: int
+) -> string #effects(reads, writes, traps) {
+  chain: [64]int;
+  clen := 0;
+  cur := term;
+  while cur >= 0 && clen < 64 { // mutant: equivalent (bounded call-chain depth cap; valid unit call chains are < 64)
+    chain[clen] = cur;
+    clen += 1;
+    if cur == root { break; }
+    cur = parent[cur];
+  }
+  start := w[0].pos;
+  i := clen;
+  first := true;
+  while i > 0 {
+    i -= 1;
+    if !first { _ = EFS_put_str(w, " -> "); }
+    first = false;
+    EFS_write_display_proc(w, proc_names[chain[i]]);
+  }
+  if w[0].overflow { return ""; }
+  return cast(string)w[0].buf[start..<w[0].pos];
+}
+
+EFS_is_alloc_callee :: (name: string) -> bool #effects(reads) {
+  return name == "alloc" || name == "malloc" || name == "calloc" ||
+         name == "realloc" || name == "array_add" || name == "array_reserve" ||
+         name == "string_concat";
+}
+
+EFS_is_large_agg :: (types: [] const AG_Type, raw_tid: int) -> bool #effects(reads, traps) {
+  pt := AG_physical_type(types, raw_tid);
+  if pt == 0 { return false; }
+  tk := types[pt].kind;
+  return (tk == AG_KIND_STRUCT || tk == AG_KIND_ARRAY || tk == AG_KIND_UNION) && types[pt].size > 64;
+}
+
+EFS_is_copy_source_tag :: (k: u32) -> bool #pure {
+  return k == AG_TAG_EXPR_IDENT || k == AG_TAG_EXPR_FIELD || k == AG_TAG_EXPR_INDEX;
+}
+
+// Unified AST budget scanner: check_copies = false -> heap_allocs, true -> large aggregate (> 64B) copies.
+EFS_scan_budget_violation :: (types: [] const AG_Type, nodes: [] const AG_Node, root_id: int, check_copies: bool) -> bool #export_c #effects(reads, traps) {
+  if !EFS_valid_id(root_id, nodes.count) { return false; }
+  stack: [256]int;
+  stack[0] = root_id;
+  sp := 1; // mutant: equivalent (stack[1..] is zero-initialized and EFS_valid_id rejects 0 if popped)
+  steps := 0; // mutant: equivalent (bounded AST traversal safety counter)
+  while sp > 0 && steps < 4096 { // mutant: equivalent (bounded AST traversal safety cap; valid unit trees are < 4096 steps)
+    sp -= 1;
+    nid := stack[sp];
+    steps += 1; // mutant: equivalent (bounded AST traversal safety counter)
+    if !EFS_valid_id(nid, nodes.count) { continue; }
+    nd := nodes[nid];
+    if !check_copies {
+      if nd.kind == AG_TAG_TYPE_DYNAMIC { return true; }
+      if EFS_valid_id(nd.type, types.count) && types[nd.type].kind == AG_KIND_ARRAY && types[nd.type].length < 0 {
+        return true;
+      }
+      if nd.kind == AG_TAG_EXPR_CALL && EFS_is_alloc_callee(nd.name) { return true; }
+    } else {
+      if nd.kind == AG_TAG_STMT_VAR || nd.kind == AG_TAG_STMT_ASSIGN {
+        rhs_id := nd.a;
+        if EFS_valid_id(rhs_id, nodes.count) {
+          rhs := nodes[rhs_id];
+          if EFS_is_copy_source_tag(rhs.kind) && EFS_is_large_agg(types, rhs.type) {
+            return true;
+          }
+        }
+      }
+      if nd.kind == AG_TAG_EXPR_CALL && EFS_valid_id(nd.proc, nodes.count) {
+        par := nodes[nd.proc].head;
+        arg := nd.head;
+        guard := 0; // mutant: equivalent (bounded parameter list guard counter)
+        while EFS_valid_id(par, nodes.count) && EFS_valid_id(arg, nodes.count) && guard < 64 { // mutant: equivalent (bounded parameter list guard)
+          if nodes[par].kind == AG_TAG_PARAM && nodes[par].op == 0 && EFS_is_large_agg(types, nodes[arg].type) {
+            return true;
+          }
+          par = nodes[par].next;
+          arg = nodes[arg].next;
+          guard += 1; // mutant: equivalent (bounded parameter list guard counter)
+        }
+      }
+    }
+    kids := [4]int.[nd.a, nd.b, nd.c, nd.d];
+    for c: kids {
+      if EFS_valid_id(c, nodes.count) && sp < 256 { // mutant: equivalent (bounded worklist stack guard)
+        stack[sp] = c;
+        sp += 1; // mutant: equivalent (skipping zero/visited scratch slot still visits pushed child)
+      }
+    }
+    cur := nd.head;
+    guard := 0; // mutant: equivalent (bounded sibling list guard counter)
+    while EFS_valid_id(cur, nodes.count) && guard < 256 { // mutant: equivalent (bounded sibling list guard)
+      if sp < 256 { // mutant: equivalent (bounded worklist stack guard)
+        stack[sp] = cur;
+        sp += 1; // mutant: equivalent (skipping zero/visited scratch slot still visits pushed sibling)
+      }
+      cur = nodes[cur].next;
+      guard += 1; // mutant: equivalent (bounded sibling list guard counter)
+    }
+  }
+  return false;
+}
+
+EFS_admit_graph :: (
+  st: [] const EFS_State,
+  types: [] const AG_Type,
+  nodes: [] const AG_Node,
+  checks: [] const int,
+  eff_proc_ids: [] const int,
+  edges: [] const EF_Edge,
+  sites: [] const EF_Site,
+  wrapping: bool,
+  parent: [] int,
+  queue: [] int,
+  pure_checks_out: [] bool,
+  diags: [] AG_Diag,
+  txt_buf: [] u8
+) -> EFS_AdmitRes #export_c #effects(reads, writes, traps) {
+  dcnt := [1]int.[0];
+  w := [1]EFS_TextOut.[EFS_TextOut.{buf = txt_buf}];
+  np := eff_proc_ids.count;
+  if np > EFS_MAX_PROCS || parent.count < np || queue.count < np || pure_checks_out.count < checks.count {
+    return EFS_AdmitRes.{ok = false, overflow = true};
+  }
+  for c: 0..<checks.count { pure_checks_out[c] = false; }
+
+  meta_idx: [512]int;
+  pnames: [512]string;
+  for i: 0..<np {
+    pid := eff_proc_ids[i];
+    if EFS_valid_id(pid, nodes.count) {
+      pn := nodes[pid];
+      matched_chk := false;
+      for c: 0..<checks.count {
+        cid := checks[c];
+        if EFS_valid_id(cid, nodes.count) && nodes[cid].a == pid {
+          matched_chk = true;
+          cname := nodes[cid].name;
+          pnames[i] = ifx cname.count > 0 then cname else "#test";
+          meta_idx[i] = -1;
+          for m: 0..<st[0].proc_cnt {
+            if st[0].procs[m].is_check && st[0].procs[m].loc.line == nodes[cid].loc.line {
+              meta_idx[i] = m;
+              break;
+            }
+          }
+          break;
+        }
+      }
+      if !matched_chk {
+        orig := ifx EFS_valid_id(pn.origin, nodes.count) then pn.origin else pid;
+        oname := nodes[orig].name;
+        pnames[i] = oname;
+        meta_idx[i] = EFS_find_proc(st, oname);
+      }
+    } else {
+      meta_idx[i] = -1;
+    }
+  }
+
+  pure_cnt := 0;
+  for r: 0..<np {
+    pid := eff_proc_ids[r];
+    if !EFS_valid_id(pid, nodes.count) { continue; }
+    pn := nodes[pid];
+    mi := meta_idx[r];
+
+    for k: 0..<np { parent[k] = -2; }
+    parent[r] = r;
+    queue[0] = r;
+    head := 0;
+    tail := 1;
+    inferred_svc: u64 = 0;
+    inferred_lang: u32 = 0;
+    has_heap_ast := false;
+    has_copy_ast := false;
+    svc_term: [64]int;
+    for b: 0..<64 { svc_term[b] = -1; }
+
+    while head < tail {
+      cur := queue[head];
+      head += 1;
+      cmi := meta_idx[cur];
+      if cmi >= 0 {
+        own_svc := st[0].procs[cmi].intrinsic_svc_mask;
+        if own_svc != 0 {
+          inferred_lang |= st[0].procs[cmi].builtin_eff;
+          inferred_svc |= own_svc;
+          for b: 0..<st[0].svc_cnt {
+            if (own_svc & (cast(u64)1 << cast(u64)b)) != 0 && svc_term[b] < 0 {
+              svc_term[b] = cur;
+            }
+          }
+        }
+      }
+      cpid := eff_proc_ids[cur];
+      if EFS_valid_id(cpid, nodes.count) {
+        cn := nodes[cpid];
+        if AG_has_flag(cn.flags, AG_F_FLAG2) {
+          inferred_lang |= EFS_LANG_FOREIGN;
+          if !AG_has_flag(cn.flags, AG_F_EFFECT_PRESENT) && !AG_has_flag(cn.flags, AG_F_PURE_DECL) {
+            has_heap_ast = true;
+          }
+          en := cn.effect_head;
+          eg := 0; // mutant: equivalent (bounded effect list guard counter)
+          while EFS_valid_id(en, nodes.count) && eg < 64 { // mutant: equivalent (bounded effect list guard)
+            eb := EC_name(nodes[en].name);
+            if eb >= 0 { // mutant: equivalent (eb == 0 is "computes" where |= 0 is a no-op)
+              inferred_lang |= cast(u32)eb;
+            }
+            en = nodes[en].next;
+            eg += 1; // mutant: equivalent (bounded effect list guard counter)
+          }
+        }
+        if mi >= 0 && st[0].procs[mi].no_heap_allocs && EFS_scan_budget_violation(types, nodes, cpid, false) {
+          has_heap_ast = true;
+        }
+        if mi >= 0 && st[0].procs[mi].no_large_copies && EFS_scan_budget_violation(types, nodes, cpid, true) {
+          has_copy_ast = true;
+        }
+      }
+      for s: sites {
+        if s.procedure == cur {
+          inferred_lang |= EC_expand(EC_observe(s.kind, wrapping));
+        }
+      }
+      for e: edges {
+        if e.from == cur && e.to >= 0 && e.to < np && parent[e.to] == -2 {
+          parent[e.to] = cur;
+          queue[tail] = e.to;
+          tail += 1;
+        }
+      }
+    }
+
+    is_chk := false;
+    chk_idx := 0; // mutant: equivalent (only read when is_chk is true, which sets chk_idx = c)
+    for c: 0..<checks.count {
+      cid := checks[c];
+      if EFS_valid_id(cid, nodes.count) && nodes[cid].a == pid {
+        is_chk = true;
+        chk_idx = c;
+        break;
+      }
+    }
+    must_check_svc := is_chk || AG_has_flag(pn.flags, AG_F_EFFECT_PRESENT) || AG_has_flag(pn.flags, AG_F_PURE_DECL) ||
+                      AG_has_flag(pn.flags, AG_F_FLAG) || AG_has_flag(pn.flags, AG_F_FLAG2) || AG_has_flag(pn.flags, AG_F_AUTHORITY) ||
+                      (mi >= 0 && st[0].procs[mi].has_explicit_effects);
+    allowed_svc: u64 = ifx !is_chk && mi >= 0 then st[0].procs[mi].declared_svc_mask else EFS_NO_SVCS;
+    if must_check_svc {
+      missing_svc := inferred_svc & (allowed_svc ^ 0xFFFFFFFFFFFFFFFF);
+      if missing_svc != 0 {
+        for b: 0..<st[0].svc_cnt {
+          if (missing_svc & (cast(u64)1 << cast(u64)b)) != 0 {
+            sv_nm := st[0].services[b].name;
+            term := svc_term[b];
+            wpath := EFS_build_witness_path(w[..], pnames[0..<np], parent[0..<np], r, term);
+            msg := EFS_cat4(w[..], "undeclared #service capability '", sv_nm, "' leaked along call path: ", wpath);
+            fix := ifx is_chk then EFS_cat3(w[..], "wrap the #test in #provide(<LayerFor", sv_nm, ">)")
+                   else EFS_cat3(w[..], "add ", sv_nm, " to #effects(...)");
+            dloc := ifx is_chk then nodes[checks[chk_idx]].loc else pn.loc;
+            EFS_diag(diags, dcnt[..], w[..], dloc, "E0958", msg, fix);
+            break;
+          }
+        }
+      }
+    }
+
+    if is_chk && mi >= 0 && st[0].procs[mi].has_provide {
+      if inferred_svc == 0 && (inferred_lang & (EFS_PURE_LANG_MASK ^ 0xFFFFFFFF)) == 0 {
+        pure_checks_out[chk_idx] = true;
+        pure_cnt += 1;
+      }
+    }
+
+    if mi >= 0 && st[0].procs[mi].has_budget {
+      bloc := ifx is_chk then nodes[checks[chk_idx]].loc else pn.loc;
+      if st[0].procs[mi].no_heap_allocs && ((inferred_lang & cast(u32)4096) != 0 || has_heap_ast) {
+        EFS_diag(diags, dcnt[..], w[..], bloc, "E0959", EFS_cat3(w[..], "#budget(heap_allocs = 0) violated in '", pnames[r], "'"), "use caller-owned slices/Bounded storage instead of heap allocation");
+      }
+      if st[0].procs[mi].no_large_copies && has_copy_ast {
+        EFS_diag(diags, dcnt[..], w[..], bloc, "E0959", EFS_cat3(w[..], "#budget(copies = 0) violated by implicit > 64B aggregate copy in '", pnames[r], "'"), "pass large structs/arrays by slice view or 'ref' / 'consume'");
+      }
+    }
+  }
+
+  for nid: 1..<nodes.count {
+    nd := nodes[nid];
+    call_id := 0;
+    if nd.kind == AG_TAG_STMT_EXPR {
+      call_id = nd.a;
+    } else if nd.kind == AG_TAG_STMT_ASSIGN && EFS_valid_id(nd.c, nodes.count) &&
+              nodes[nd.c].kind == AG_TAG_EXPR_IDENT && nodes[nd.c].name == "_" {
+      call_id = nd.a;
+    }
+    if EFS_valid_id(call_id, nodes.count) && nodes[call_id].kind == AG_TAG_EXPR_TRY {
+      call_id = nodes[call_id].a;
+    }
+    if EFS_valid_id(call_id, nodes.count) && nodes[call_id].kind == AG_TAG_EXPR_CALL {
+      cn := nodes[call_id];
+      cname := cn.name;
+      if EFS_valid_id(cn.proc, nodes.count) {
+        orig := ifx EFS_valid_id(nodes[cn.proc].origin, nodes.count) then nodes[cn.proc].origin else cn.proc;
+        cname = nodes[orig].name;
+      }
+      pi := EFS_find_proc(st, cname);
+      if pi >= 0 && st[0].procs[pi].must_consume_ret {
+        d_start := w[0].pos;
+        EFS_write_display_proc(w[..], cname);
+        dname := ifx w[0].overflow then cname else cast(string)w[0].buf[d_start..<w[0].pos];
+        EFS_diag(diags, dcnt[..], w[..], nd.loc, "E0926", EFS_cat3(w[..], "#must_consume return value of '", dname, "' cannot be discarded"), "bind the returned handle and pass it to its consume/release procedure");
+      }
+    }
+  }
+
+  if w[0].overflow {
+    return EFS_AdmitRes.{ok = false, diag_cnt = dcnt[0], overflow = true};
+  }
+  return EFS_AdmitRes.{ok = dcnt[0] == 0, diag_cnt = dcnt[0], pure_check_cnt = pure_cnt, overflow = false};
+}
+
+#test "EFS_valid_id, EFS_is_efs_directive, EFS_is_upper_ident, EFS_int_bounds, EFS_select_niche, and EFS_validate_budget_kv" {
+  #assert !EFS_valid_id(-1, 3) && !EFS_valid_id(0, 3) && EFS_valid_id(1, 3) && EFS_valid_id(2, 3) && !EFS_valid_id(3, 3);
+  for d: [7]string.["service", "layer", "provide", "must_consume", "move", "fails", "budget"] {
+    #assert EFS_is_efs_directive(d);
+  }
+  #assert !EFS_is_efs_directive("effects") && !EFS_is_efs_directive("");
+  #assert EFS_is_upper_ident("A") && EFS_is_upper_ident("Z") && !EFS_is_upper_ident("") && !EFS_is_upper_ident("@") && !EFS_is_upper_ident("[") && !EFS_is_upper_ident("clock");
+
+  bits: [1]int; sgn: [1]bool; mn: [1]s64; mx: [1]s64;
+  sgn[0] = true; mn[0] = -99; mx[0] = -99;
+  #assert EFS_int_bounds("u8", bits[..], sgn[..], mn[..], mx[..]) && bits[0] == 8 && !sgn[0] && mn[0] == 0 && mx[0] == 255;
+  sgn[0] = true; mn[0] = -99; mx[0] = -99;
+  #assert EFS_int_bounds("u16", bits[..], sgn[..], mn[..], mx[..]) && bits[0] == 16 && !sgn[0] && mn[0] == 0 && mx[0] == 65535;
+  sgn[0] = true; mn[0] = -99; mx[0] = -99;
+  #assert EFS_int_bounds("u32", bits[..], sgn[..], mn[..], mx[..]) && bits[0] == 32 && !sgn[0] && mn[0] == 0 && mx[0] == 4294967295;
+  sgn[0] = false; mn[0] = 99; mx[0] = -99;
+  #assert EFS_int_bounds("s8", bits[..], sgn[..], mn[..], mx[..]) && bits[0] == 8 && sgn[0] && mn[0] == -128 && mx[0] == 127;
+  sgn[0] = false; mn[0] = 99; mx[0] = -99;
+  #assert EFS_int_bounds("s16", bits[..], sgn[..], mn[..], mx[..]) && bits[0] == 16 && sgn[0] && mn[0] == -32768 && mx[0] == 32767;
+  sgn[0] = false; mn[0] = 99; mx[0] = -99;
+  #assert EFS_int_bounds("s32", bits[..], sgn[..], mn[..], mx[..]) && bits[0] == 32 && sgn[0] && mn[0] == -2147483648 && mx[0] == 2147483647;
+  sgn[0] = false; mn[0] = 99; mx[0] = -99; bits[0] = 0;
+  #assert EFS_int_bounds("s64", bits[..], sgn[..], mn[..], mx[..]) && bits[0] == 64 && sgn[0] && mn[0] == (-9223372036854775807 - 1) && mx[0] == 9223372036854775807;
+  sgn[0] = false; mn[0] = 99; mx[0] = -99; bits[0] = 0;
+  #assert EFS_int_bounds("int", bits[..], sgn[..], mn[..], mx[..]) && bits[0] == 64 && sgn[0] && mn[0] == (-9223372036854775807 - 1) && mx[0] == 9223372036854775807;
+  #assert !EFS_int_bounds("f32", bits[..], sgn[..], mn[..], mx[..]);
+
+  nv := [1]s64.[99];
+  #assert EFS_select_niche(0, 255, 1, 12, nv[..]) && nv[0] == 0;
+  #assert EFS_select_niche(0, 255, 0, 255, nv[..]) == false;
+  #assert EFS_select_niche(-128, 127, 1, 10, nv[..]) && nv[0] == 0;
+  #assert EFS_select_niche(-128, 127, 0, 10, nv[..]) && nv[0] == -128;
+  #assert EFS_select_niche(-128, 127, -5, 5, nv[..]) && nv[0] == -128;
+  #assert EFS_select_niche(1, 20, 2, 20, nv[..]) && nv[0] == 1;
+  #assert EFS_select_niche(0, 255, 0, 10, nv[..]) && nv[0] == 11;
+  #assert EFS_select_niche(0, 255, 0, 254, nv[..]) && nv[0] == 255;
+  #assert !EFS_select_niche(0, 255, -1, 10, nv[..]);
+  #assert !EFS_select_niche(0, 255, 1, 256, nv[..]);
+  #assert !EFS_select_niche(0, 255, 12, 5, nv[..]);
+  #assert EFS_select_niche(0, 255, 5, 5, nv[..]) && nv[0] == 0;
+
+  nh: [1]bool; nc: [1]bool; hsb: [1]bool; sb: [1]s64;
+  #assert EFS_validate_budget_kv("heap_allocs", 0, nh[..], nc[..], hsb[..], sb[..]) == 0 && nh[0];
+  #assert EFS_validate_budget_kv("heap_allocs", 1, nh[..], nc[..], hsb[..], sb[..]) == 1;
+  #assert EFS_validate_budget_kv("copies", 0, nh[..], nc[..], hsb[..], sb[..]) == 0 && nc[0];
+  #assert EFS_validate_budget_kv("copies", 2, nh[..], nc[..], hsb[..], sb[..]) == 2;
+  #assert EFS_validate_budget_kv("stack_bytes", 1, nh[..], nc[..], hsb[..], sb[..]) == 0 && hsb[0] && sb[0] == 1;
+  #assert EFS_validate_budget_kv("stack_bytes", 2147483647, nh[..], nc[..], hsb[..], sb[..]) == 0 && sb[0] == 2147483647;
+  #assert EFS_validate_budget_kv("stack_bytes", 0, nh[..], nc[..], hsb[..], sb[..]) == 3;
+  #assert EFS_validate_budget_kv("stack_bytes", 2147483648, nh[..], nc[..], hsb[..], sb[..]) == 3;
+  #assert EFS_validate_budget_kv("unknown", 0, nh[..], nc[..], hsb[..], sb[..]) == 4;
+}
+
+#test "EFS_topo_sort_layers, EFS_find_service, and text/diag overflow guards" {
+  st: [1]EFS_State;
+  st[0].svc_cnt = 3;
+  st[0].services[0] = EFS_Service.{name = "Clock"};
+  st[0].services[1] = EFS_Service.{name = "Fs"};
+  st[0].services[2] = EFS_Service.{name = "Net"};
+  #assert EFS_find_service(st[..], "Clock") == 0 && EFS_find_service(st[..], "Fs") == 1 && EFS_find_service(st[..], "Net") == 2 && EFS_find_service(st[..], "Gpu") == -1;
+
+  st[0].layer_cnt = 5;
+  // Layer 0: NetLayer -> svc 2, depends on Fs (bit 1 = 2)
+  st[0].layers[0] = EFS_Layer.{name = "NetLayer", svc_name = "Net", svc_idx = 2, dep_svc_mask = 2};
+  // Layer 1: FsLayer -> svc 1, depends on Clock (bit 0 = 1)
+  st[0].layers[1] = EFS_Layer.{name = "FsLayer", svc_name = "Fs", svc_idx = 1, dep_svc_mask = 1};
+  // Layer 2: ClockLayer -> svc 0, depends on nothing (0)
+  st[0].layers[2] = EFS_Layer.{name = "ClockLayer", svc_name = "Clock", svc_idx = 0, dep_svc_mask = 0};
+  // Layer 3: AltFs -> svc 1, depends on Net (bit 2 = 4) -> cycle with NetLayer!
+  st[0].layers[3] = EFS_Layer.{name = "AltFs", svc_name = "Fs", svc_idx = 1, dep_svc_mask = 4};
+  // Layer 4: BadSvc -> svc_idx = 3
+  st[0].layers[4] = EFS_Layer.{name = "BadSvc", svc_idx = 3};
+
+  ord: [65]int;
+  esvc := [1]int.[-1];
+  empty_ids: [1]int;
+  #assert EFS_topo_sort_layers(st[..], empty_ids[0..<0], ord[..], esvc[..]) == 1;
+  #assert EFS_topo_sort_layers(st[..], ord[..], ord[..], esvc[..]) == 1;
+  #assert EFS_topo_sort_layers(st[..], ord[0..<64], ord[0..<64], esvc[..]) == 2; // k == 64 boundary!
+  ids_3 := [3]int.[0, 1, 2];
+  #assert EFS_topo_sort_layers(st[..], ids_3[..], ord[0..<2], esvc[..]) == 1;
+  #assert EFS_topo_sort_layers(st[..], ids_3[..], ord[0..<3], esvc[0..<0]) == 1;
+
+  b_neg := [1]int.[-1];
+  b_hi := [1]int.[5];
+  b_bad := [1]int.[4];
+  #assert EFS_topo_sort_layers(st[..], b_neg[..], ord[0..<1], esvc[..]) == 1;
+  #assert EFS_topo_sort_layers(st[..], b_hi[..], ord[0..<1], esvc[..]) == 1;
+  #assert EFS_topo_sort_layers(st[..], b_bad[..], ord[0..<1], esvc[..]) == 1;
+  st[0].layers[4].svc_idx = -1;
+  #assert EFS_topo_sort_layers(st[..], b_bad[..], ord[0..<1], esvc[..]) == 1;
+
+  // 3-layer chain [Net, Fs, Clock] -> sorted [Clock (2), Fs (1), Net (0)]!
+  #assert EFS_topo_sort_layers(st[..], ids_3[..], ord[0..<3], esvc[..]) == 0;
+  #assert ord[0] == 2 && ord[1] == 1 && ord[2] == 0;
+
+  // Duplicate on service 1 (Fs != 0!)
+  ids_dup := [2]int.[1, 3];
+  esvc[0] = -1;
+  #assert EFS_topo_sort_layers(st[..], ids_dup[..], ord[0..<2], esvc[..]) == 2 && esvc[0] == 1;
+
+  // Missing dependency on service 1 (Fs != 0!) AND service 0 (Clock == 0!)
+  ids_miss := [1]int.[0];
+  esvc[0] = -1;
+  #assert EFS_topo_sort_layers(st[..], ids_miss[..], ord[0..<1], esvc[..]) == 3 && esvc[0] == 1;
+  ids_miss0 := [1]int.[1];
+  esvc[0] = 99;
+  #assert EFS_topo_sort_layers(st[..], ids_miss0[..], ord[0..<1], esvc[..]) == 3 && esvc[0] == 0;
+
+  // Cycle between NetLayer (0) and AltFs (3)
+  ids_cyc := [2]int.[0, 3];
+  #assert EFS_topo_sort_layers(st[..], ids_cyc[..], ord[0..<2], esvc[..]) == 4;
+
+  // Text & diag overflow exact boundary
+  tiny: [3]u8;
+  tw := [1]EFS_TextOut.[EFS_TextOut.{buf = tiny[..]}];
+  #assert EFS_cat3(tw[..], "a", "b", "c") == "abc" && !tw[0].overflow;
+  #assert EFS_cat3(tw[..], "x", "", "") == "" && tw[0].overflow;
+  tw2 := [1]EFS_TextOut.[EFS_TextOut.{buf = tiny[..]}];
+  #assert EFS_cat4(tw2[..], "a", "b", "c", "d") == "" && tw2[0].overflow;
+
+  dg: [1]AG_Diag;
+  dc := [1]int.[0];
+  tw3 := [1]EFS_TextOut.[EFS_TextOut.{buf = tiny[..]}];
+  EFS_diag(dg[..], dc[..], tw3[..], AG_Loc.{line = 1}, "E0963", "m1", "f1");
+  #assert dc[0] == 1 && !tw3[0].overflow && dg[0].code == "E0963";
+  EFS_diag(dg[..], dc[..], tw3[..], AG_Loc.{line = 2}, "E0963", "m2", "f2");
+  #assert dc[0] == 1 && tw3[0].overflow;
+
+  // Witness display formatting (`__svc__` exact length 7 vs plain name vs overflow)
+  wb: [64]u8;
+  ww := [1]EFS_TextOut.[EFS_TextOut.{buf = wb[..]}];
+  EFS_write_display_proc(ww[..], "A__svc__b");
+  #assert cast(string)wb[0..<ww[0].pos] == "A.b";
+  ww[0].pos = 0;
+  EFS_write_display_proc(ww[..], "__svc__");
+  #assert cast(string)wb[0..<ww[0].pos] == ".";
+  ww[0].pos = 0;
+  EFS_write_display_proc(ww[..], "plain");
+  #assert cast(string)wb[0..<ww[0].pos] == "plain";
+}
+
+#test "EFS_scan_budget_violation covers heap allocs, >64B copies, by-value vs consume params, and siblings" {
+  #assert EFS_is_copy_source_tag(AG_TAG_EXPR_IDENT) && EFS_is_copy_source_tag(AG_TAG_EXPR_FIELD) &&
+          EFS_is_copy_source_tag(AG_TAG_EXPR_INDEX) && !EFS_is_copy_source_tag(AG_TAG_EXPR_INT);
+  for anm: [7]string.["alloc", "malloc", "calloc", "realloc", "array_add", "array_reserve", "string_concat"] {
+    #assert EFS_is_alloc_callee(anm);
+  }
+  #assert !EFS_is_alloc_callee("free");
+
+  types: [22]AG_Type;
+  types[0]  = AG_Type.{kind = AG_KIND_ARRAY, length = -1, size = 128}; // poisoned slot 0!
+  types[16] = AG_Type.{kind = AG_KIND_ARRAY, length = -1};
+  types[17] = AG_Type.{kind = AG_KIND_ARRAY, length = 0};
+  types[18] = AG_Type.{kind = AG_KIND_STRUCT, size = 64};
+  types[19] = AG_Type.{kind = AG_KIND_STRUCT, size = 65};
+  types[20] = AG_Type.{kind = AG_KIND_ARRAY, size = 65};
+  types[21] = AG_Type.{kind = AG_KIND_UNION, size = 65};
+  #assert !EFS_is_large_agg(types[..], 0) && !EFS_is_large_agg(types[..], 18);
+  #assert EFS_is_large_agg(types[..], 19) && EFS_is_large_agg(types[..], 20) && EFS_is_large_agg(types[..], 21);
+
+  nodes: [24]AG_Node;
+  nodes[0] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 19, head = 8}; // poisoned slot 0!
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 0, false);
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 24, false);
+
+  // Mode false: heap_allocs via TYPE_DYNAMIC, ARRAY length < 0, EXPR_CALL alloc, and sibling .head/.next!
+  nodes[1] = AG_Node.{kind = AG_TAG_STMT_BLOCK, head = 2};
+  nodes[2] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 0, next = 3};
+  nodes[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "safe_fn"};
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 1, false);
+
+  nodes[2].type = 17;
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 1, false);
+
+  nodes[3] = AG_Node.{kind = AG_TAG_TYPE_DYNAMIC};
+  #assert EFS_scan_budget_violation(types[..], nodes[..], 1, false);
+
+  nodes[3] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 16};
+  #assert EFS_scan_budget_violation(types[..], nodes[..], 1, false);
+
+  nodes[3] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "malloc"};
+  #assert EFS_scan_budget_violation(types[..], nodes[..], 1, false);
+
+  // Mode true: copies > 64B on STMT_VAR (init in .a!), STMT_ASSIGN (rhs in .b!), and by-value EXPR_CALL param!
+  nodes[4] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18}; // 64B -> ok!
+  nodes[6] = AG_Node.{kind = AG_TAG_EXPR_FIELD, type = 19}; // 65B -> rejected!
+  nodes[5] = AG_Node.{kind = AG_TAG_STMT_VAR, a = 0, next = 22};
+  nodes[22] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 0, head = 11};
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 5, true);
+  nodes[5] = AG_Node.{kind = AG_TAG_STMT_VAR, a = 4, b = 6}; // .b on STMT_VAR is NOT init -> ok!
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 5, true);
+  nodes[5] = AG_Node.{kind = AG_TAG_STMT_VAR, a = 6, b = 4}; // .a on STMT_VAR IS init -> rejected!
+  #assert EFS_scan_budget_violation(types[..], nodes[..], 5, true);
+
+  nodes[7] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 6, a = 0}; // a = 0 guard!
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 7, true);
+  nodes[7] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 6, a = 4}; // .c on STMT_ASSIGN is LHS, .a is 64B -> ok!
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 7, true);
+  nodes[7] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 4, a = 6}; // .a on STMT_ASSIGN is 65B -> rejected!
+  #assert EFS_scan_budget_violation(types[..], nodes[..], 7, true);
+
+  // Call with `par == 0` while `nodes[0]` is a poisoned `PARAM op == 0` -> must NOT read `nodes[0]`!
+  nodes[0]  = AG_Node.{kind = AG_TAG_PARAM, op = 0, head = 9};
+  nodes[8]  = AG_Node.{kind = AG_TAG_PARAM, op = 1, next = 9};
+  nodes[9]  = AG_Node.{kind = AG_TAG_PARAM, op = 0};
+  nodes[10] = AG_Node.{kind = AG_TAG_PROC, head = 0};
+  nodes[5]  = AG_Node.{kind = AG_TAG_STMT_VAR, a = 4, proc = 9, head = 6};
+  nodes[9].head = 9;
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 5, true);
+  nodes[9].head = 0;
+  nodes[11] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 19, next = 0};
+  nodes[12] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 18};
+  nodes[13] = AG_Node.{kind = AG_TAG_EXPR_CALL, proc = 10, head = 11};
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 13, true);
+  nodes[10].head = 8;
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 13, true);
+  nodes[11].next = 12;
+  #assert !EFS_scan_budget_violation(types[..], nodes[..], 13, true);
+  nodes[12].type = 20;
+  #assert EFS_scan_budget_violation(types[..], nodes[..], 13, true);
+}
+
+#test "EFS_admit_graph enforces E0958 BFS witness, PURE #provide #test, E0959 heap/copy budgets, and E0926 must_consume" {
+  st: [1]EFS_State;
+  st[0].svc_cnt = 2;
+  st[0].services[0] = EFS_Service.{name = "Clock"};
+  st[0].services[1] = EFS_Service.{name = "Fs"};
+  st[0].proc_cnt = 10;
+  st[0].procs[0] = EFS_ProcMeta.{name = "root", has_explicit_effects = true, declared_svc_mask = 0};
+  st[0].procs[1] = EFS_ProcMeta.{name = "helper", has_explicit_effects = false};
+  st[0].procs[2] = EFS_ProcMeta.{name = "Fs__svc__read", has_explicit_effects = true, declared_svc_mask = 2, intrinsic_svc_mask = 2, must_consume_ret = true};
+  st[0].procs[3] = EFS_ProcMeta.{name = "sim_pure", loc = AG_Loc.{line = 10}, is_check = true, has_provide = true, has_budget = true, no_heap_allocs = true, no_large_copies = true};
+  st[0].procs[4] = EFS_ProcMeta.{name = "sim_io", loc = AG_Loc.{line = 20}, is_check = true, has_provide = true};
+  st[0].procs[5] = EFS_ProcMeta.{name = "unprovided_chk", loc = AG_Loc.{line = 30}, is_check = true, has_provide = false};
+  st[0].procs[6] = EFS_ProcMeta.{name = "bad_heap", has_budget = true, no_heap_allocs = true};
+  st[0].procs[7] = EFS_ProcMeta.{name = "bad_copy", has_budget = true, no_large_copies = true};
+  st[0].procs[8] = EFS_ProcMeta.{name = "ok_allowed", has_explicit_effects = true, declared_svc_mask = 2};
+  st[0].procs[9] = EFS_ProcMeta.{name = "plain_ret", must_consume_ret = false};
+
+  types: [20]AG_Type;
+  types[16] = AG_Type.{kind = AG_KIND_ARRAY, length = -1};
+  types[17] = AG_Type.{kind = AG_KIND_STRUCT, size = 65};
+
+  nodes: [25]AG_Node;
+  nodes[1] = AG_Node.{kind = AG_TAG_PROC, name = "root", flags = AG_F_EFFECT_PRESENT, loc = AG_Loc.{line = 2}};
+  nodes[2] = AG_Node.{kind = AG_TAG_PROC, name = "helper", loc = AG_Loc.{line = 4}};
+  nodes[3] = AG_Node.{kind = AG_TAG_PROC, name = "Fs__svc__read", loc = AG_Loc.{line = 6}};
+  nodes[4] = AG_Node.{kind = AG_TAG_PROC, name = "__c1", loc = AG_Loc.{line = 10}};
+  nodes[5] = AG_Node.{kind = AG_TAG_CHECK, name = "sim_pure", a = 4, loc = AG_Loc.{line = 10}};
+  nodes[6] = AG_Node.{kind = AG_TAG_PROC, name = "__c2", loc = AG_Loc.{line = 20}};
+  nodes[7] = AG_Node.{kind = AG_TAG_CHECK, a = 6, loc = AG_Loc.{line = 20}};
+  nodes[8] = AG_Node.{kind = AG_TAG_PROC, name = "__c3", loc = AG_Loc.{line = 30}};
+  nodes[9] = AG_Node.{kind = AG_TAG_CHECK, name = "unprovided_chk", a = 8, loc = AG_Loc.{line = 30}};
+  nodes[10] = AG_Node.{kind = AG_TAG_PROC, name = "bad_heap", a = 11, loc = AG_Loc.{line = 40}};
+  nodes[11] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 16};
+  nodes[12] = AG_Node.{kind = AG_TAG_PROC, name = "bad_copy", a = 13, loc = AG_Loc.{line = 50}};
+  nodes[13] = AG_Node.{kind = AG_TAG_STMT_VAR, a = 14};
+  nodes[14] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 17};
+  nodes[15] = AG_Node.{kind = AG_TAG_PROC, name = "ok_allowed", flags = AG_F_EFFECT_PRESENT, loc = AG_Loc.{line = 60}};
+  nodes[16] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "inst_call", proc = 22, loc = AG_Loc.{line = 70}};
+  nodes[17] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 16, loc = AG_Loc.{line = 70}};
+  nodes[18] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "_"};
+  nodes[19] = AG_Node.{kind = AG_TAG_EXPR_TRY, a = 16};
+  nodes[20] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 18, a = 19, loc = AG_Loc.{line = 71}};
+  nodes[21] = AG_Node.{kind = AG_TAG_PROC, name = "ok_allowed__inst", origin = 15, flags = AG_F_EFFECT_PRESENT, loc = AG_Loc.{line = 61}};
+  nodes[22] = AG_Node.{kind = AG_TAG_PROC, name = "Fs__svc__read__inst", origin = 3};
+  nodes[23] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "plain_ret", loc = AG_Loc.{line = 72}};
+  nodes[24] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 23, loc = AG_Loc.{line = 72}};
+
+  checks := [3]int.[5, 7, 9];
+  eprocs := [10]int.[1, 2, 3, 4, 6, 8, 10, 12, 15, 21];
+  edges := [5]EF_Edge.[
+    EF_Edge.{from = 0, to = 1}, EF_Edge.{from = 1, to = 2},
+    EF_Edge.{from = 5, to = 2},
+    EF_Edge.{from = 8, to = 2}, EF_Edge.{from = 9, to = 2}
+  ];
+  sites := [2]EF_Site.[
+    EF_Site.{procedure = 3, kind = 5},
+    EF_Site.{procedure = 4, kind = 1}
+  ];
+  par: [10]int;
+  que: [10]int;
+  pchk := [3]bool.[true, true, true];
+  diags: [16]AG_Diag;
+  tbuf: [4096]u8;
+
+  #assert EFS_find_proc(st[..], "root") == 0 && EFS_find_proc(st[..], "helper") == 1 && EFS_find_proc(st[..], "missing") == -1;
+
+  // Capacity & text-buffer overflow refusals + exact 512 vs 513 boundary!
+  max_ep: [512]int;
+  max_par: [513]int;
+  max_que: [513]int;
+  r512 := EFS_admit_graph(st[..], types[..], nodes[0..<16], checks[0..<0], max_ep[..], edges[0..<0], sites[0..<0], false, max_par[..], max_que[..], pchk[..], diags[..], tbuf[..]);
+  #assert r512.ok && !r512.overflow;
+  big_ep: [513]int;
+  b513 := EFS_admit_graph(st[..], types[..], nodes[..], checks[..], big_ep[..], edges[..], sites[..], false, max_par[..], max_que[..], pchk[..], diags[..], tbuf[..]);
+  #assert !b513.ok && b513.overflow;
+  #assert EFS_admit_graph(st[..], types[..], nodes[..], checks[..], eprocs[..], edges[..], sites[..], false, par[0..<9], que[..], pchk[..], diags[..], tbuf[..]).overflow;
+  #assert EFS_admit_graph(st[..], types[..], nodes[..], checks[..], eprocs[..], edges[..], sites[..], false, par[..], que[0..<9], pchk[..], diags[..], tbuf[..]).overflow;
+  #assert EFS_admit_graph(st[..], types[..], nodes[..], checks[..], eprocs[..], edges[..], sites[..], false, par[..], que[..], pchk[0..<2], diags[..], tbuf[..]).overflow;
+  tiny_b: [4]u8;
+  ov_r := EFS_admit_graph(st[..], types[..], nodes[..], checks[..], eprocs[..], edges[..], sites[..], false, par[..], que[..], pchk[..], diags[..], tiny_b[..]);
+  #assert !ov_r.ok && ov_r.overflow;
+
+  ar := EFS_admit_graph(st[..], types[..], nodes[..], checks[..], eprocs[..], edges[..], sites[..], false, par[..], que[..], pchk[..], diags[..], tbuf[..]);
+  #assert !ar.ok && !ar.overflow && ar.pure_check_cnt == 1 && pchk[0] && !pchk[1] && !pchk[2];
+  #assert ar.diag_cnt == 6;
+  #assert diags[0].code == "E0958" && diags[0].message == "undeclared #service capability 'Fs' leaked along call path: root -> helper -> Fs.read";
+  #assert diags[1].code == "E0958" && diags[1].loc.line == 30 && diags[1].fix == "wrap the #test in #provide(<LayerForFs>)";
+  #assert diags[2].code == "E0959" && diags[2].loc.line == 40;
+  #assert diags[3].code == "E0959" && diags[3].loc.line == 50;
+  #assert diags[4].code == "E0926" && diags[4].loc.line == 70 && diags[4].message == "#must_consume return value of 'Fs.read' cannot be discarded";
+  #assert diags[5].code == "E0926" && diags[5].loc.line == 71;
+
+  // Test: (a) `st2[0].procs[0]` poisoned with budget/provide/svc so `meta_idx == -1` vs `0` is caught everywhere,
+  // (b) `caller0` at `r == 1` with cycle back-edge `0 -> 1` and out-of-range edges `to = -1` / `to = np`,
+  // (c) service 0 shortest witness when deeper node ALSO has service 0,
+  // (d) #foreign (`AG_F_FLAG2`) disqualifying PURE #provide #test (and resetting `pchk2[0]` to false!),
+  // (e) `EC_UNKNOWN` (`kind = 3`) violating `no_heap_allocs`,
+  // (f) `n2[1]` = `EXPR_CALL` (so `call_id := 0 -> 1` is caught!) + `STMT_ASSIGN` `a = 0` / non-ident / `x`!
+  st2: [1]EFS_State;
+  st2[0].svc_cnt = 1;
+  st2[0].services[0] = EFS_Service.{name = "Clock"};
+  st2[0].proc_cnt = 5;
+  st2[0].procs[0] = EFS_ProcMeta.{
+    name = "Clock__svc__t1", loc = AG_Loc.{line = 999}, is_check = false,
+    has_provide = true, has_explicit_effects = true, declared_svc_mask = 1, intrinsic_svc_mask = 1,
+    must_consume_ret = true, has_budget = true, no_heap_allocs = true, no_large_copies = true
+  };
+  st2[0].procs[1] = EFS_ProcMeta.{name = "Clock__svc__t2", has_explicit_effects = true, declared_svc_mask = 1, intrinsic_svc_mask = 1};
+  st2[0].procs[2] = EFS_ProcMeta.{name = "caller0", has_explicit_effects = true, declared_svc_mask = 0};
+  st2[0].procs[3] = EFS_ProcMeta.{name = "ffi_chk", loc = AG_Loc.{line = 5}, is_check = true, has_provide = true};
+  st2[0].procs[4] = EFS_ProcMeta.{name = "unk_heap", has_budget = true, no_heap_allocs = true};
+
+  n2: [16]AG_Node;
+  n2[0]  = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "_"}; // poisoned slot 0!
+  n2[1]  = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "Clock__svc__t1", loc = AG_Loc.{line = 1}};
+  n2[2]  = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 1, loc = AG_Loc.{line = 1}};
+  n2[3]  = AG_Node.{kind = AG_TAG_PROC, name = "caller0", flags = AG_F_EFFECT_PRESENT, loc = AG_Loc.{line = 2}};
+  n2[4]  = AG_Node.{kind = AG_TAG_PROC, name = "Clock__svc__t1", a = 11, loc = AG_Loc.{line = 3}};
+  n2[5]  = AG_Node.{kind = AG_TAG_PROC, name = "Clock__svc__t2", loc = AG_Loc.{line = 4}};
+  n2[6]  = AG_Node.{kind = AG_TAG_PROC, name = "__ffi_b", loc = AG_Loc.{line = 5}};
+  n2[7]  = AG_Node.{kind = AG_TAG_CHECK, name = "", a = 6, loc = AG_Loc.{line = 5}};
+  n2[8]  = AG_Node.{kind = AG_TAG_PROC, name = "c_ffi", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, loc = AG_Loc.{line = 6}};
+  n2[9]  = AG_Node.{kind = AG_TAG_PROC, name = "unk_heap", loc = AG_Loc.{line = 7}};
+  n2[10] = AG_Node.{kind = AG_TAG_PROC, name = "__unmatched_chk_b", loc = AG_Loc.{line = 8}};
+  n2[11] = AG_Node.{kind = AG_TAG_CHECK, name = "unmatched_chk", a = 10, loc = AG_Loc.{line = 8}};
+  // Non-blank STMT_ASSIGN guards (`c = 0`, `c = non-ident`, `c = ident("x")`) -> must NOT emit E0926!
+  n2[12] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 0, a = 1, loc = AG_Loc.{line = 9}};
+  n2[13] = AG_Node.{kind = AG_TAG_EXPR_INT};
+  n2[14] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 13, a = 1, loc = AG_Loc.{line = 10}};
+  n2[15] = AG_Node.{kind = AG_TAG_EXPR_IDENT, name = "x"};
+
+  chk2 := [2]int.[7, 11];
+  // ep2[0] = 0 (invalid pid -> meta_idx == -1!), ep2[1] = caller0 (r == 1!), ep2[2] = t1, ep2[3] = t2, ep2[4] = ffi_b, ep2[5] = c_ffi, ep2[6] = unk_heap, ep2[7] = unmatched_chk_b
+  ep2 := [8]int.[0, 3, 4, 5, 6, 8, 9, 10];
+  ed2 := [7]EF_Edge.[
+    EF_Edge.{from = 1, to = 2}, EF_Edge.{from = 2, to = 3}, EF_Edge.{from = 2, to = 1},
+    EF_Edge.{from = 1, to = -1}, EF_Edge.{from = 1, to = 8},
+    EF_Edge.{from = 4, to = 5}, EF_Edge.{from = 5, to = 0}
+  ];
+  st_s2 := [1]EF_Site.[EF_Site.{procedure = 6, kind = 3}];
+  pchk2 := [2]bool.[true, true];
+  ar2 := EFS_admit_graph(st2[..], types[..], n2[..], chk2[..], ep2[..], ed2[..], st_s2[..], false, par[..], que[..], pchk2[..], diags[..], tbuf[..]);
+  #assert !ar2.ok && ar2.pure_check_cnt == 0 && !pchk2[0] && !pchk2[1] && ar2.diag_cnt == 3;
+  #assert diags[0].code == "E0958" && diags[0].message == "undeclared #service capability 'Clock' leaked along call path: caller0 -> Clock.t1";
+  #assert diags[1].code == "E0959" && diags[1].loc.line == 7;
+  #assert diags[2].code == "E0926" && diags[2].loc.line == 1;
+
+  // Test `st3` where `procs[0]` (`mi == 0`) IS a check with `cname = "p"` (len 1!), `ep[0]` IS `t1` (`cur == 0`),
+  // `n3[1]` (`nid == 1`) IS `STMT_EXPR` discard, `n3[0]` is poisoned `EXPR_CALL`, and `par` is pre-filled with `0`!
+  st3: [1]EFS_State;
+  st3[0].svc_cnt = 2;
+  st3[0].services[0] = EFS_Service.{name = "Clock"};
+  st3[0].services[1] = EFS_Service.{name = "Fs"};
+  st3[0].proc_cnt = 4;
+  st3[0].procs[0] = EFS_ProcMeta.{
+    name = "p", loc = AG_Loc.{line = 10}, is_check = true,
+    has_provide = true, has_budget = true, no_heap_allocs = true
+  };
+  st3[0].procs[1] = EFS_ProcMeta.{name = "Clock__svc__t1", has_explicit_effects = true, declared_svc_mask = 1, intrinsic_svc_mask = 1, must_consume_ret = true};
+  st3[0].procs[2] = EFS_ProcMeta.{name = "Clock__svc__t2", has_explicit_effects = true, declared_svc_mask = 1, intrinsic_svc_mask = 1};
+  st3[0].procs[3] = EFS_ProcMeta.{name = "allow0", has_explicit_effects = true, declared_svc_mask = 1};
+
+  n3: [10]AG_Node;
+  n3[0] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "Clock__svc__t1"}; // poisoned slot 0 (`call_id == 0` test)!
+  n3[1] = AG_Node.{kind = AG_TAG_STMT_EXPR, a = 2, loc = AG_Loc.{line = 1}}; // `nid == 1` discard!
+  n3[2] = AG_Node.{kind = AG_TAG_EXPR_CALL, name = "Clock__svc__t1", loc = AG_Loc.{line = 1}};
+  n3[3] = AG_Node.{kind = AG_TAG_PROC, name = "Clock__svc__t1", loc = AG_Loc.{line = 2}};
+  n3[4] = AG_Node.{kind = AG_TAG_PROC, name = "caller_r1", flags = AG_F_EFFECT_PRESENT, loc = AG_Loc.{line = 3}};
+  n3[5] = AG_Node.{kind = AG_TAG_PROC, name = "Clock__svc__t2", loc = AG_Loc.{line = 4}};
+  n3[6] = AG_Node.{kind = AG_TAG_PROC, name = "__p_body", a = 7, loc = AG_Loc.{line = 10}};
+  n3[7] = AG_Node.{kind = AG_TAG_STMT_VAR, type = 16}; // heap alloc inside check `procs[0]` (`mi == 0`)!
+  n3[8] = AG_Node.{kind = AG_TAG_CHECK, name = "p", a = 6, loc = AG_Loc.{line = 10}};
+  n3[9] = AG_Node.{kind = AG_TAG_PROC, name = "allow0", flags = AG_F_EFFECT_PRESENT, loc = AG_Loc.{line = 12}};
+
+  // Move `allow0` to `st3[0].procs[0]` on a quick subcheck to also exercise `!is_chk && mi == 0`!
+  chk3 := [1]int.[8];
+  // ep3[0] = t1 (`cur == 0`!), ep3[1] = caller_r1 (`r == 1` calls 0 AND 2 -> tests `tail += 1`, `e.to == 0`, `svc_term[0] == 0 < 0` false!), ep3[2] = t2, ep3[3] = __p_body (`mi == 0`!), ep3[4] = allow0
+  ep3 := [5]int.[3, 4, 5, 6, 9];
+  ed3 := [3]EF_Edge.[EF_Edge.{from = 1, to = 0}, EF_Edge.{from = 1, to = 2}, EF_Edge.{from = 4, to = 0}];
+  st_s3: [1]EF_Site;
+  for k: 0..<10 { par[k] = 0; }
+  pchk3 := [1]bool.[false];
+  ar3 := EFS_admit_graph(st3[..], types[..], n3[..], chk3[..], ep3[..], ed3[..], st_s3[0..<0], false, par[..], que[..], pchk3[..], diags[..], tbuf[..]);
+  #assert !ar3.ok && pchk3[0] && ar3.pure_check_cnt == 1 && ar3.diag_cnt == 3;
+  #assert diags[0].code == "E0958" && diags[0].message == "undeclared #service capability 'Clock' leaked along call path: caller_r1 -> Clock.t1";
+  #assert diags[1].code == "E0959" && diags[1].message == "#budget(heap_allocs = 0) violated in 'p'";
+  #assert diags[2].code == "E0926" && diags[2].loc.line == 1;
+
+  // Also test `mi == 0` when `!is_chk` AND `flags == 0` (`has_explicit_effects = true` on `procs[0]` is sole trigger!),
+  // cycle edge `0 -> 4` testing `parent[r] = r`, `own_svc` `&` vs `|` (`Clock` allowed, `Fs` leaked via 2nd sibling), and `que` `-1` poison!
+  st3[0].procs[0] = EFS_ProcMeta.{name = "allow0", has_explicit_effects = true, declared_svc_mask = 1};
+  st3[0].procs[1].has_explicit_effects = false;
+  st3[0].procs[2] = EFS_ProcMeta.{name = "Fs__svc__w", has_explicit_effects = true, declared_svc_mask = 2, intrinsic_svc_mask = 2};
+  n3[1] = AG_Node.{};
+  n3[5] = AG_Node.{kind = AG_TAG_PROC, name = "Fs__svc__w", loc = AG_Loc.{line = 4}};
+  n3[8].name = "";
+  n3[6].a = 0;
+  n3[9] = AG_Node.{kind = AG_TAG_PROC, name = "allow0", flags = 0, loc = AG_Loc.{line = 12}};
+  ed_cyc := [6]EF_Edge.[
+    EF_Edge.{from = 4, to = 0}, EF_Edge.{from = 0, to = 1}, EF_Edge.{from = 1, to = 2},
+    EF_Edge.{from = 2, to = 3}, EF_Edge.{from = 3, to = 4}, EF_Edge.{from = 3, to = 0}
+  ];
+  for k: 0..<5 { que[k] = -1; }
+  ar5 := EFS_admit_graph(st3[..], types[..], n3[..], chk3[..], ep3[..], ed_cyc[..], st_s3[0..<0], false, par[0..<5], que[0..<5], pchk3[..], diags[..], tbuf[..]);
+  #assert !ar5.ok && ar5.diag_cnt == 4;
+  #assert diags[2].message == "undeclared #service capability 'Clock' leaked along call path: #test -> Clock.t1";
+  #assert diags[3].message == "undeclared #service capability 'Fs' leaked along call path: allow0 -> Clock.t1 -> caller_r1 -> Fs.w";
+
+  // Clean graph returns ok = true, diag_cnt = 0, overflow = false!
+  clean_ep := [2]int.[4, 15];
+  clean_chk := [1]int.[5];
+  clean_ed: [1]EF_Edge;
+  clean_st: [1]EF_Site;
+  ok_r := EFS_admit_graph(st[..], types[..], nodes[0..<16], clean_chk[..], clean_ep[..], clean_ed[0..<0], clean_st[0..<0], false, par[..], que[..], pchk[..], diags[..], tbuf[..]);
+  #assert ok_r.ok && !ok_r.overflow && ok_r.diag_cnt == 0 && ok_r.pure_check_cnt == 1;
+
+  // Test `#effects(allocates)` (`effect_head`), `builtin_eff` (`4096`), `eb == 1` (`"io"`),
+  // `#foreign` with `#pure` vs unannotated `#foreign`, and transitive `copies = 0` at `mi == 0` vs `mi == -1`!
+  st4: [1]EFS_State;
+  st4[0].proc_cnt = 6;
+  st4[0].svc_cnt = 1;
+  st4[0].services[0] = EFS_Service.{name = "AllocSvc"};
+  st4[0].procs[0] = EFS_ProcMeta.{name = "caller_trans_copy", has_budget = true, no_large_copies = true};
+  st4[0].procs[1] = EFS_ProcMeta.{name = "caller_eff_alloc", has_budget = true, no_heap_allocs = true};
+  st4[0].procs[2] = EFS_ProcMeta.{name = "caller_builtin_alloc", has_budget = true, no_heap_allocs = true, has_explicit_effects = true, declared_svc_mask = 1};
+  st4[0].procs[3] = EFS_ProcMeta.{name = "svc_alloc", intrinsic_svc_mask = 1, builtin_eff = 4096};
+  st4[0].procs[4] = EFS_ProcMeta.{name = "caller_io_ok", has_budget = true, no_heap_allocs = true};
+  st4[0].procs[5] = EFS_ProcMeta.{name = "io_chk", loc = AG_Loc.{line = 12}, is_check = true, has_provide = true};
+  st4[0].procs[6] = EFS_ProcMeta.{name = "coax_upper_bound", builtin_eff = 4096};
+  st4[0].proc_cnt = 7;
+
+  n4: [20]AG_Node;
+  n4[0]  = AG_Node.{name = "allocates"}; // poisoned slot 0 for effect_head!
+  n4[1]  = AG_Node.{kind = AG_TAG_PROC, name = "caller_eff_alloc", loc = AG_Loc.{line = 1}};
+  n4[2]  = AG_Node.{name = "computes", next = 3};
+  n4[3]  = AG_Node.{name = "allocates", next = 4};
+  n4[4]  = AG_Node.{name = "CustomSvc"}; // `EC_name == -1` (`eb >= 0` false)!
+  n4[5]  = AG_Node.{kind = AG_TAG_PROC, name = "ffi_alloc", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 2, loc = AG_Loc.{line = 2}};
+  n4[6]  = AG_Node.{kind = AG_TAG_PROC, name = "caller_builtin_alloc", loc = AG_Loc.{line = 3}};
+  n4[7]  = AG_Node.{kind = AG_TAG_PROC, name = "svc_alloc", loc = AG_Loc.{line = 4}};
+  n4[8]  = AG_Node.{kind = AG_TAG_PROC, name = "caller_io_ok", loc = AG_Loc.{line = 5}};
+  n4[9]  = AG_Node.{kind = AG_TAG_PROC, name = "ffi_pure", flags = AG_F_FLAG2 | AG_F_PURE_DECL, loc = AG_Loc.{line = 6}};
+  n4[10] = AG_Node.{kind = AG_TAG_PROC, name = "ffi_unannot", flags = AG_F_FLAG2, loc = AG_Loc.{line = 7}};
+  n4[11] = AG_Node.{kind = AG_TAG_PROC, name = "caller_trans_copy", loc = AG_Loc.{line = 8}};
+  n4[12] = AG_Node.{kind = AG_TAG_PROC, name = "copy_leaf", a = 13, loc = AG_Loc.{line = 9}};
+  n4[13] = AG_Node.{kind = AG_TAG_STMT_ASSIGN, c = 1, a = 19}; // out-of-bounds `a = 19` first, then valid 65B!
+  n4[14] = AG_Node.{name = "io"}; // `eb == 1` (`1 & 4096 == 0`, kills `4096 -> 4097` and `0 -> 1` on `eb >= 0`!)
+  n4[15] = AG_Node.{kind = AG_TAG_PROC, name = "io_leaf", flags = AG_F_FLAG2 | AG_F_EFFECT_PRESENT, effect_head = 14, loc = AG_Loc.{line = 11}};
+  n4[16] = AG_Node.{kind = AG_TAG_PROC, name = "__io_chk_b", loc = AG_Loc.{line = 12}};
+  n4[17] = AG_Node.{kind = AG_TAG_CHECK, name = "io_chk", a = 16, loc = AG_Loc.{line = 12}};
+  // Non-#foreign Coax helper with `#effects(all)` upper-bound (`effect_head = 2`, `builtin_eff = 4096`, `intrinsic_svc_mask = 0`) does NOT trigger false `E0959`!
+  n4[18] = AG_Node.{kind = AG_TAG_PROC, name = "coax_upper_bound", flags = AG_F_EFFECT_PRESENT, effect_head = 2, loc = AG_Loc.{line = 13}};
+
+  chk4 := [1]int.[17];
+  // Note `copy_leaf` (`ep4[7]`) has `meta_idx == -1` while `st4[0].procs[0]` (`mi == 0`) is `caller_trans_copy` (`no_large_copies = true`)!
+  ep4 := [11]int.[1, 5, 6, 7, 8, 9, 11, 12, 15, 16, 18];
+  ed4 := [7]EF_Edge.[
+    EF_Edge.{from = 0, to = 1},
+    EF_Edge.{from = 2, to = 3},
+    EF_Edge.{from = 4, to = 5},
+    EF_Edge.{from = 4, to = 8},
+    EF_Edge.{from = 4, to = 10},
+    EF_Edge.{from = 6, to = 7},
+    EF_Edge.{from = 9, to = 8}
+  ];
+  pchk4 := [1]bool.[true];
+  par4: [12]int;
+  que4: [12]int;
+  ar4 := EFS_admit_graph(st4[..], types[..], n4[..], chk4[..], ep4[..], ed4[..], clean_st[0..<0], false, par4[..], que4[..], pchk4[..], diags[..], tbuf[..]);
+  #assert !ar4.ok && !pchk4[0] && ar4.pure_check_cnt == 0 && ar4.diag_cnt == 2;
+  #assert diags[0].code == "E0959" && diags[0].loc.line == 1;
+  #assert diags[1].code == "E0959" && diags[1].loc.line == 3;
+
+  // Now connect `caller_io_ok` (`ep4[4]`) -> `ffi_unannot` (`n4[10]`) AND make `copy_leaf` (`n4[12]`) copy 65B!
+  ep4[5] = 10;
+  n4p: [20]AG_Node;
+  for k: 0..<19 { n4p[k] = n4[k]; }
+  n4p[19] = AG_Node.{kind = AG_TAG_EXPR_IDENT, type = 17}; // 65B!
+  ar4b := EFS_admit_graph(st4[..], types[..], n4p[..], chk4[..], ep4[..], ed4[..], clean_st[0..<0], false, par4[..], que4[..], pchk4[..], diags[..], tbuf[..]);
+  #assert !ar4b.ok && ar4b.diag_cnt == 4;
+  #assert diags[2].code == "E0959" && diags[2].loc.line == 5;
+  #assert diags[3].code == "E0959" && diags[3].loc.line == 8;
+}

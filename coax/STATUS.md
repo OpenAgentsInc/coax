@@ -75,6 +75,8 @@ schema. Keep signed protocol/schema identities in their own version domains.
 | `#ref_of(target_proc)` | Dual-body scalar-reference twin checked for boundary and mutation equivalence against optimized CPU, SIMD and GPU bodies (#22) | works | 0.54.0 |
 | `#stack_bound(bytes)` | Machine-checked target-ABI call-DAG stack ceiling via `coax deps --stack` (`coax.stack.v1`) and host `-fstack-usage` verification (#23) | works | 0.54.0 |
 | `struct #invariant(expr)` | Zero-cost nominal data invariants checked at construction and mutation boundaries with verified stateful endpoint patterns (E0930-E0931, #28) | works | 0.54.0 |
+| `#service` `#layer` `#provide(...)` | Signature-checked domain capability interfaces, compile-time monomorphized layer dependency graphs with reverse LIFO teardown, and shortest BFS call-path leak witnesses (E0958, E0963) | works | 0.54.2 |
+| `#fails(E)` `#budget(...)` `#must_consume` `#move` | Unboxed recoverable error channels integrated with zero-allocation `#transaction` rollback, static heap/copy/stack budgets, and move-only linear return/parameter obligations (E0925-E0927, E0959) | works | 0.54.2 |
 
 ## Intrinsics
 
@@ -143,6 +145,7 @@ schema. Keep signed protocol/schema identities in their own version domains.
 | `T?` | Interned none/some values, nested optionals, explicit some construction and none default; no implicit payload conversion | works | 0.48.0 |
 | `Result(T,E)` | Compiler-owned ok/err values with checked direct-result handling and transfer; Result containment and general async ownership remain outside the initial profile | partial | 0.48.0 |
 | `@linear` resource tickets | Move-only linear capability tickets, view-holding struct region bounds and zero-OOM `#authority` slab/arena pools (E0925-E0928, #27) | works | 0.54.0 |
+| Scalar `where` refinements | Bounded integer refinement types (`T :: u8 where self >= LO && self <= HI;`) driving range-exhaustive `switch` checking (E0904) and 1-byte `Option` niche packing | works | 0.54.2 |
 
 ## Capabilities
 
@@ -202,6 +205,7 @@ schema. Keep signed protocol/schema identities in their own version domains.
 | Typed synthesis holes (`?_` / `--goals`) and shrinking | Structured goal types and in-scope facts for agent synthesis (E0952) plus deterministic counterexample shrinking across `#forall`, `#prove` and `#ref_of` (#30) | works | 0.54.0 |
 | Deterministic `parallel_for` and lock-level DAG | Bit-deterministic parallel reductions and call-DAG lock-level deadlock-freedom verification (E0955-E0957, #31) | works | 0.54.0 |
 | Executable `CTIR`, `verify-codegen` and pure-C11 `#authority` self-hosting | Executable `CTIR` operational semantics and multi-target translation validation across LLVM IR, ARM64, x86-64, PTX and SPIR-V (`coax.tv.v1`, E0720-E0721, #33); 100% `#authority` Coax compiler over <2,000 LOC C11 host glue with `Stage 2 == Stage 3` fixed point and S1-S15 soundness gate (#34) | works | 0.54.0 |
+| Package capability `grants`, virtual-time `PURE` simulation and sealed `.coax-store` | Root-only `coax.toml` transitive `grants` hop chains (E0618), deterministic virtual-time `#layer` memoization (`SimClock`, `MemFs`, `SimDisk`, `SimGpu`), sealed `CXST01` packfile test caching, `ct1_` counterexample tokens and `COAX_COMPTIME_DIFF=1` parity | works | 0.54.2 |
 
 Annotations such as `@range` and `@unit` are lexed but not accepted yet.
 The accepted grammar and focused implementation tests remain separate evidence

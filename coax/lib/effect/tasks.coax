@@ -1,0 +1,356 @@
+// Deterministic single-threaded virtual-time priority scheduler queue (#15078).
+// Orders tasks strictly by (due_ns, seq) in a fixed-capacity binary min-heap
+// with zero heap allocations and direct SimClockState virtual-time stepping.
+#module "coax.effect.tasks";
+#authority;
+#load "../sim/sim_clock.coax";
+
+TASKS_MAX_QUEUE :: 64;
+
+TaskStatus :: enum u8 {
+  ok = 0;
+  bad_state = 1;
+  bad_delay = 2;
+  queue_full = 3;
+  empty = 4;
+  not_found = 5;
+}
+
+ScheduledTask :: struct {
+  task_id: u64;
+  due_ns: s64;
+  seq: u64;
+  payload: s64;
+}
+
+TasksDeterministic :: struct {
+  initialized: bool;
+  count: int;
+  next_seq: u64;
+  next_id: u64;
+  executed: u64;
+  heap: [TASKS_MAX_QUEUE] ScheduledTask;
+}
+
+TaskScheduleResult :: struct {
+  status: TaskStatus;
+  task_id: u64;
+  due_ns: s64;
+}
+
+TaskPopResult :: struct {
+  status: TaskStatus;
+  task: ScheduledTask;
+}
+
+Tasks :: #service {
+  schedule_at :: (due_ns: s64, payload: s64) -> TaskScheduleResult #effects(Tasks);
+  schedule_after :: (delay_ns: s64, payload: s64) -> TaskScheduleResult #effects(Tasks);
+  peek_due_ns :: () -> s64 #effects(Tasks);
+  cancel :: (task_id: u64) -> TaskStatus #effects(Tasks);
+  step_next :: () -> TaskPopResult #effects(Tasks);
+  now_ns :: () -> s64 #effects(Tasks);
+};
+
+TasksDeterministicLayer :: #layer Tasks {
+  queue: [1] TasksDeterministic;
+  clock: [1] SimClockState;
+  init :: () #effects(reads, writes, traps) {
+    _ = tasks_init(queue[..]);
+    _ = sim_clock_init(clock[..], 0);
+  }
+  schedule_at :: (due_ns: s64, payload: s64) -> TaskScheduleResult #effects(reads, writes, traps) {
+    return tasks_schedule_at(queue[..], due_ns, payload);
+  }
+  schedule_after :: (delay_ns: s64, payload: s64) -> TaskScheduleResult #effects(reads, writes, traps) {
+    return tasks_schedule_after(queue[..], clock[..], delay_ns, payload);
+  }
+  peek_due_ns :: () -> s64 #effects(reads, traps) {
+    return tasks_peek_due_ns(queue[..]);
+  }
+  cancel :: (task_id: u64) -> TaskStatus #effects(reads, writes, traps) {
+    return tasks_cancel(queue[..], task_id);
+  }
+  step_next :: () -> TaskPopResult #effects(reads, writes, traps) {
+    return tasks_step_next(queue[..], clock[..]);
+  }
+  now_ns :: () -> s64 #effects(reads, traps) {
+    return sim_clock_now_ns(clock[..]);
+  }
+};
+
+tasks_valid :: (q: [] const TasksDeterministic) -> bool #effects(reads, traps) {
+  return q.count == 1 && q[0].initialized && q[0].count >= 0 && q[0].count <= TASKS_MAX_QUEUE;
+}
+
+tasks_init :: (q: [] TasksDeterministic) -> TaskStatus #effects(writes, traps) {
+  if q.count != 1 { return TaskStatus.bad_state; }
+  q[0] = TasksDeterministic.{initialized = true, next_seq = 1, next_id = 1};
+  return TaskStatus.ok;
+}
+
+// Strict total order: earliest due_ns wins; ties break deterministically by FIFO submission seq.
+tasks_less :: (a: ScheduledTask, b: ScheduledTask) -> bool #effects(computes) {
+  if a.due_ns != b.due_ns { return a.due_ns < b.due_ns; } // mutant: equivalent (inside due_ns != b.due_ns, < and <= are identical)
+  return a.seq < b.seq;
+}
+
+tasks_sift_up :: (heap: [] ScheduledTask, idx_start: int) #effects(reads, writes, traps) {
+  idx := idx_start;
+  while idx > 0 { // mutant: equivalent (at idx == 0, parent == 0 and !tasks_less(heap[0], heap[0]) breaks immediately)
+    parent := (idx - 1) / 2;
+    if !tasks_less(heap[idx], heap[parent]) { break; }
+    tmp := heap[parent];
+    heap[parent] = heap[idx];
+    heap[idx] = tmp;
+    idx = parent;
+  }
+}
+
+tasks_sift_down :: (heap: [] ScheduledTask, count: int, idx_start: int) #effects(reads, writes, traps) {
+  idx := idx_start;
+  while true {
+    left := idx * 2 + 1;
+    if left >= count { break; }
+    best := left;
+    right := left + 1;
+    if right < count && tasks_less(heap[right], heap[left]) {
+      best = right;
+    }
+    if !tasks_less(heap[best], heap[idx]) { break; }
+    tmp := heap[idx];
+    heap[idx] = heap[best];
+    heap[best] = tmp;
+    idx = best;
+  }
+}
+
+tasks_schedule_at :: (q: [] TasksDeterministic, due_ns: s64, payload: s64) -> TaskScheduleResult #effects(reads, writes, traps) {
+  if !tasks_valid(q) { return TaskScheduleResult.{status = TaskStatus.bad_state}; }
+  if due_ns < 0 { return TaskScheduleResult.{status = TaskStatus.bad_delay}; }
+  if q[0].count >= TASKS_MAX_QUEUE { return TaskScheduleResult.{status = TaskStatus.queue_full}; }
+
+  tid := q[0].next_id;
+  seq := q[0].next_seq;
+  q[0].next_id = add_sat(tid, cast(u64) 1);
+  q[0].next_seq = add_sat(seq, cast(u64) 1);
+
+  pos := q[0].count;
+  q[0].heap[pos] = ScheduledTask.{
+    task_id = tid,
+    due_ns = due_ns,
+    seq = seq,
+    payload = payload,
+  };
+  q[0].count = pos + 1;
+  tasks_sift_up(q[0].heap[..], pos);
+  return TaskScheduleResult.{status = TaskStatus.ok, task_id = tid, due_ns = due_ns};
+}
+
+tasks_schedule_after :: (q: [] TasksDeterministic, clock: [] const SimClockState, delay_ns: s64, payload: s64) -> TaskScheduleResult #effects(reads, writes, traps) {
+  if !tasks_valid(q) || !sim_clock_valid(clock) { return TaskScheduleResult.{status = TaskStatus.bad_state}; }
+  if delay_ns < 0 || delay_ns > SIM_CLOCK_MAX_NS - clock[0].ns {
+    return TaskScheduleResult.{status = TaskStatus.bad_delay};
+  }
+  return tasks_schedule_at(q, clock[0].ns + delay_ns, payload);
+}
+
+tasks_peek_due_ns :: (q: [] const TasksDeterministic) -> s64 #effects(reads, traps) {
+  if !tasks_valid(q) || q[0].count == 0 { return -1; }
+  return q[0].heap[0].due_ns;
+}
+
+tasks_remove_at :: (q: [] TasksDeterministic, idx: int) -> ScheduledTask #effects(reads, writes, traps) {
+  removed := q[0].heap[idx];
+  last_idx := q[0].count - 1;
+  q[0].count = last_idx;
+  if idx < last_idx {
+    q[0].heap[idx] = q[0].heap[last_idx];
+    q[0].heap[last_idx] = ScheduledTask.{};
+    tasks_sift_down(q[0].heap[..], last_idx, idx);
+    tasks_sift_up(q[0].heap[..], idx);
+  } else {
+    q[0].heap[last_idx] = ScheduledTask.{};
+  }
+  return removed;
+}
+
+tasks_cancel :: (q: [] TasksDeterministic, task_id: u64) -> TaskStatus #effects(reads, writes, traps) {
+  if !tasks_valid(q) { return TaskStatus.bad_state; }
+  if task_id == 0 { return TaskStatus.not_found; }
+  for i: 0..<q[0].count {
+    if q[0].heap[i].task_id == task_id {
+      _ := tasks_remove_at(q, i);
+      return TaskStatus.ok;
+    }
+  }
+  return TaskStatus.not_found;
+}
+
+// Pops the earliest due task iff `due_ns <= now_ns` (never runs future tasks early).
+tasks_pop_due :: (q: [] TasksDeterministic, now_ns: s64) -> TaskPopResult #effects(reads, writes, traps) {
+  if !tasks_valid(q) { return TaskPopResult.{status = TaskStatus.bad_state}; }
+  if q[0].count == 0 || q[0].heap[0].due_ns > now_ns {
+    return TaskPopResult.{status = TaskStatus.empty};
+  }
+  popped := tasks_remove_at(q, 0);
+  q[0].executed = add_sat(q[0].executed, cast(u64) 1);
+  return TaskPopResult.{status = TaskStatus.ok, task = popped};
+}
+
+// Advances virtual time directly to the next scheduled task (if in the future) and pops it.
+tasks_step_next :: (q: [] TasksDeterministic, clock: [] SimClockState) -> TaskPopResult #effects(reads, writes, traps) {
+  if !tasks_valid(q) || !sim_clock_valid(clock) { return TaskPopResult.{status = TaskStatus.bad_state}; }
+  if q[0].count == 0 { return TaskPopResult.{status = TaskStatus.empty}; }
+  due := q[0].heap[0].due_ns;
+  if due > clock[0].ns { // mutant: equivalent (at due == clock.ns advancing by 0 leaves clock.ns == due)
+    rc := sim_clock_advance_to(clock, sim_at(due));
+    if rc != SimClockStatus.ok { return TaskPopResult.{status = TaskStatus.bad_state}; }
+  }
+  return tasks_pop_due(q, clock[0].ns);
+}
+
+// ---- checks
+
+#forall "min-heap pops tasks in exact (due_ns, FIFO seq) order matching linear oracle" seed: 0..<8, step_mul: 1..<5 {
+  q: [1] TasksDeterministic;
+  clk: [1] SimClockState;
+  #assert tasks_init(q[..]) == TaskStatus.ok && sim_clock_init(clk[..], 0) == SimClockStatus.ok;
+
+  // Schedule 8 tasks with deliberately colliding & out-of-order timestamps
+  dues: [8] s64;
+  for i: 0..<8 {
+    d := ((seed + i * step_mul * 3) % 5) * 100;
+    dues[i] = d;
+    sr := tasks_schedule_at(q[..], d, cast(s64) (i + 10));
+    #assert sr.status == TaskStatus.ok;
+  }
+
+  prev_due: s64 = -1;
+  prev_seq: u64 = 0;
+  for k: 0..<8 {
+    pr := tasks_step_next(q[..], clk[..]);
+    #assert pr.status == TaskStatus.ok;
+    #assert pr.task.due_ns > prev_due || (pr.task.due_ns == prev_due && pr.task.seq > prev_seq);
+    #assert pr.task.payload == cast(s64) (pr.task.seq - 1 + 10);
+    prev_due = pr.task.due_ns;
+    prev_seq = pr.task.seq;
+  }
+  #assert q[0].count == 0 && q[0].executed == 8 && clk[0].ns == prev_due;
+  #assert tasks_step_next(q[..], clk[..]).status == TaskStatus.empty;
+}
+
+#test "TasksDeterministic enforces capacities, cancellation heap repair, delay bounds, and due cutoffs" {
+  empty_b: [1] TasksDeterministic;
+  empty_q := empty_b[0..<0];
+  two_q: [2] TasksDeterministic;
+  clk: [1] SimClockState;
+  #assert tasks_init(empty_q) == TaskStatus.bad_state && tasks_init(two_q[..]) == TaskStatus.bad_state;
+  #assert tasks_schedule_at(empty_q, 0, 1).status == TaskStatus.bad_state;
+  #assert tasks_schedule_after(empty_q, clk[..], 0, 1).status == TaskStatus.bad_state;
+  #assert tasks_peek_due_ns(empty_q) == -1;
+  #assert tasks_cancel(empty_q, 1) == TaskStatus.bad_state;
+  #assert tasks_pop_due(empty_q, 0).status == TaskStatus.bad_state;
+  #assert tasks_step_next(empty_q, clk[..]).status == TaskStatus.bad_state;
+
+  q: [1] TasksDeterministic;
+  #assert tasks_schedule_at(q[..], 0, 1).status == TaskStatus.bad_state;
+  #assert tasks_init(q[..]) == TaskStatus.ok;
+  // Uninitialized clock rejected by schedule_after & step_next
+  #assert tasks_schedule_after(q[..], clk[..], 10, 1).status == TaskStatus.bad_state;
+  #assert tasks_step_next(q[..], clk[..]).status == TaskStatus.bad_state;
+  #assert sim_clock_init(clk[..], 100) == SimClockStatus.ok;
+
+  // Empty queue queries, self-irreflexive tasks_less, & 0 / 1 / negative / overflow delays
+  self_t := ScheduledTask.{task_id = 1, due_ns = 10, seq = 1};
+  #assert !tasks_less(self_t, self_t);
+  #assert tasks_peek_due_ns(q[..]) == -1 && tasks_pop_due(q[..], 100).status == TaskStatus.empty;
+  #assert tasks_schedule_at(q[..], -1, 1).status == TaskStatus.bad_delay;
+  #assert tasks_schedule_after(q[..], clk[..], -1, 1).status == TaskStatus.bad_delay;
+  #assert tasks_schedule_after(q[..], clk[..], SIM_CLOCK_MAX_NS - 99, 1).status == TaskStatus.bad_delay;
+  ok_z := tasks_schedule_after(q[..], clk[..], 0, 75);
+  ok_one := tasks_schedule_after(q[..], clk[..], 1, 76);
+  #assert ok_z.status == TaskStatus.ok && ok_z.task_id == 1 && ok_z.due_ns == 100;
+  #assert ok_one.status == TaskStatus.ok && ok_one.task_id == 2 && ok_one.due_ns == 101;
+  #assert tasks_cancel(q[..], ok_one.task_id) == TaskStatus.ok && q[0].heap[1].task_id == 0;
+  #assert tasks_cancel(q[..], ok_z.task_id) == TaskStatus.ok && q[0].heap[0].task_id == 0;
+  ok_max := tasks_schedule_after(q[..], clk[..], SIM_CLOCK_MAX_NS - 100, 77);
+  #assert ok_max.status == TaskStatus.ok && ok_max.due_ns == SIM_CLOCK_MAX_NS;
+  #assert tasks_cancel(q[..], 0) == TaskStatus.not_found && tasks_cancel(q[..], 999) == TaskStatus.not_found;
+  #assert tasks_cancel(q[..], ok_max.task_id) == TaskStatus.ok && q[0].count == 0;
+
+  // 7-node asymmetric heap cancellation requiring sift_up (last leaf in right subtree < parent in left subtree)
+  #assert tasks_init(q[..]) == TaskStatus.ok;
+  _ := tasks_schedule_at(q[..], 10, 0);
+  _ := tasks_schedule_at(q[..], 100, 1);
+  _ := tasks_schedule_at(q[..], 20, 2);
+  c_deep := tasks_schedule_at(q[..], 110, 3).task_id;
+  _ := tasks_schedule_at(q[..], 120, 4);
+  _ := tasks_schedule_at(q[..], 200, 5);
+  _ := tasks_schedule_at(q[..], 30, 6);
+  // Canceling c_deep (idx 3, parent due 100) moves heap[6] (due 30) to idx 3, which MUST sift_up above 100!
+  #assert tasks_cancel(q[..], c_deep) == TaskStatus.ok && q[0].heap[6].task_id == 0;
+  prev_d: s64 = 0;
+  for k: 0..<6 {
+    pr := tasks_pop_due(q[..], 1000);
+    #assert pr.status == TaskStatus.ok && pr.task.due_ns >= prev_d;
+    prev_d = pr.task.due_ns;
+  }
+
+  #assert tasks_init(q[..]) == TaskStatus.ok;
+  #assert sim_clock_init(clk[..], 100) == SimClockStatus.ok;
+
+  // Cancellation in middle of heap requiring both sift_down and sift_up + due_ns cutoff
+  t1 := tasks_schedule_at(q[..], 500, 1).task_id;
+  t2 := tasks_schedule_at(q[..], 200, 2).task_id;
+  t3 := tasks_schedule_at(q[..], 300, 3).task_id;
+  t4 := tasks_schedule_at(q[..], 150, 4).task_id;
+  t5 := tasks_schedule_at(q[..], 50, 5).task_id;
+  #assert tasks_peek_due_ns(q[..]) == 50;
+  // Pop cutoff: at now_ns == 49, nothing is due; at now_ns == 50, t5 runs!
+  #assert tasks_pop_due(q[..], 49).status == TaskStatus.empty;
+  p5 := tasks_pop_due(q[..], 50);
+  #assert p5.status == TaskStatus.ok && p5.task.task_id == t5 && p5.task.payload == 5;
+  // Cancel middle item t2 (200) while last item may be smaller/larger
+  _ := tasks_schedule_at(q[..], 120, 6);
+  #assert tasks_cancel(q[..], t2) == TaskStatus.ok;
+  // Already-past task (due 120 when clock is advanced to 200) steps without moving clock backward
+  #assert sim_clock_advance_to(clk[..], sim_at(200)) == SimClockStatus.ok;
+  p_past := tasks_step_next(q[..], clk[..]);
+  #assert p_past.status == TaskStatus.ok && p_past.task.due_ns == 120 && clk[0].ns == 200;
+  p4 := tasks_step_next(q[..], clk[..]);
+  #assert p4.status == TaskStatus.ok && p4.task.task_id == t4 && clk[0].ns == 200;
+  p3 := tasks_step_next(q[..], clk[..]);
+  #assert p3.status == TaskStatus.ok && p3.task.task_id == t3 && clk[0].ns == 300;
+  p1 := tasks_step_next(q[..], clk[..]);
+  #assert p1.status == TaskStatus.ok && p1.task.task_id == t1 && clk[0].ns == 500;
+
+  // Fill queue to TASKS_MAX_QUEUE (64) and verify queue_full
+  #assert tasks_init(q[..]) == TaskStatus.ok;
+  for i: 0..<TASKS_MAX_QUEUE {
+    #assert tasks_schedule_at(q[..], cast(s64) (TASKS_MAX_QUEUE - i), cast(s64) i).status == TaskStatus.ok;
+  }
+  #assert tasks_schedule_at(q[..], 1, 99).status == TaskStatus.queue_full;
+  // Corrupted count > TASKS_MAX_QUEUE rejected by tasks_valid
+  q[0].count = TASKS_MAX_QUEUE + 1;
+  #assert !tasks_valid(q[..]);
+}
+
+#test "Tasks #service + TasksDeterministicLayer #provide executes single-threaded virtual-time schedule" #provide(TasksDeterministicLayer) #budget(heap_allocs = 0, copies = 0) {
+  #assert Tasks.now_ns() == 0 && Tasks.peek_due_ns() == -1;
+  s_late := Tasks.schedule_at(250, 90);
+  s_canc := Tasks.schedule_after(100, 99);
+  s_early := Tasks.schedule_after(40, 12);
+  #assert s_late.status == TaskStatus.ok && s_late.due_ns == 250;
+  #assert s_canc.status == TaskStatus.ok && s_canc.due_ns == 100;
+  #assert s_early.status == TaskStatus.ok && s_early.due_ns == 40;
+  #assert Tasks.peek_due_ns() == 40;
+  #assert Tasks.cancel(s_canc.task_id) == TaskStatus.ok;
+  #assert Tasks.cancel(s_canc.task_id) == TaskStatus.not_found;
+  p1 := Tasks.step_next();
+  p2 := Tasks.step_next();
+  p3 := Tasks.step_next();
+  #assert p1.status == TaskStatus.ok && p1.task.payload == 12 && p1.task.due_ns == 40;
+  #assert p2.status == TaskStatus.ok && p2.task.payload == 90 && p2.task.due_ns == 250;
+  #assert p3.status == TaskStatus.empty && Tasks.now_ns() == 250;
+}

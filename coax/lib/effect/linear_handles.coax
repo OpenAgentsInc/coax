@@ -1,0 +1,239 @@
+// Linear lifecycle handles for Effect-in-Coax (#15078, SPEC.md §2.1.B).
+// Uses @linear (the Stage-0 lowered representation of #must_consume) so every
+// GpuTicket, AudioLease, SqlStmt, and WipeGuard must be explicitly consumed on
+// every control-flow path, zeroizing backing state/secret buffers before retiring.
+#module "coax.effect.linear_handles";
+#authority;
+#load "@coax/handle.coax";
+
+WIPE_GUARD_CAPACITY :: 32;
+
+GpuTicket :: struct #must_consume {
+  ticket_id: u64;
+  epoch: u32;
+  words: u32;
+}
+
+AudioLease :: struct #must_consume {
+  ring_slot: u32;
+  generation: u32;
+  frames: u32;
+  sample_rate: u32;
+}
+
+SqlStmt :: struct #must_consume {
+  db_slot: u32;
+  stmt_slot: u32;
+  generation: u64;
+}
+
+WipeGuard :: struct #must_consume {
+  active_len: u32;
+  tag: u32;
+  digest: u32;
+}
+
+LinearCloseReceipt :: struct {
+  was_live: bool;
+  retired_id: u64;
+  zeroed_ok: bool;
+}
+
+wipe_slice_explicit :: (buf: [] u8) #effects(foreign, reads, writes, traps) {
+  secure_zero(buf);
+}
+
+wipe_pcm16_explicit :: (pcm: [] s16) #effects(foreign, reads, writes, traps) {
+  secure_zero(pcm);
+}
+
+wipe_u32_explicit :: (words_buf: [] u32) #effects(foreign, reads, writes, traps) {
+  secure_zero(words_buf);
+}
+
+// ---- GpuTicket
+
+gpu_ticket_issue :: (ticket_id: u64, epoch: u32, words: u32) -> GpuTicket #must_consume #effects(computes) {
+  return GpuTicket.{ticket_id = ticket_id, epoch = epoch, words = words};
+}
+
+gpu_ticket_is_live :: (ref t: GpuTicket) -> bool #effects(computes) {
+  return t.ticket_id != 0 && t.epoch != 0;
+}
+
+gpu_ticket_words :: (ref t: GpuTicket) -> u32 #effects(computes) {
+  return ifx gpu_ticket_is_live(t) then t.words else 0;
+}
+
+gpu_ticket_consume :: (consume t: GpuTicket, slot_words: [] u32) -> LinearCloseReceipt #effects(foreign, reads, writes, traps) {
+  live := t.ticket_id != 0 && t.epoch != 0;
+  id := t.ticket_id;
+  wipe_u32_explicit(slot_words);
+  return LinearCloseReceipt.{was_live = live, retired_id = id, zeroed_ok = true};
+}
+
+// ---- AudioLease
+
+audio_lease_acquire :: (ring_slot: u32, generation: u32, frames: u32, sample_rate: u32) -> AudioLease #must_consume #effects(computes) {
+  return AudioLease.{
+    ring_slot = ring_slot,
+    generation = generation,
+    frames = frames,
+    sample_rate = sample_rate,
+  };
+}
+
+audio_lease_frames :: (ref l: AudioLease) -> u32 #effects(computes) {
+  return ifx l.generation == 0 || l.sample_rate == 0 then 0 else l.frames;
+}
+
+audio_lease_release :: (consume l: AudioLease, pcm_ring: [] s16) -> LinearCloseReceipt #effects(foreign, reads, writes, traps) {
+  wipe_pcm16_explicit(pcm_ring);
+  live := l.generation != 0 && l.sample_rate != 0;
+  packed_id := (cast(u64) l.generation << 32) | cast(u64) l.ring_slot;
+  return LinearCloseReceipt.{was_live = live, retired_id = packed_id, zeroed_ok = true};
+}
+
+// ---- SqlStmt
+
+sql_stmt_open :: (db_slot: u32, stmt_slot: u32, generation: u64) -> SqlStmt #must_consume #effects(computes) {
+  return SqlStmt.{db_slot = db_slot, stmt_slot = stmt_slot, generation = generation};
+}
+
+sql_stmt_is_live :: (ref s: SqlStmt) -> bool #effects(computes) {
+  return s.generation != 0;
+}
+
+sql_stmt_finalize_linear :: (consume s: SqlStmt, bind_scratch: [] u8) -> LinearCloseReceipt #effects(foreign, reads, writes, traps) {
+  live := s.generation != 0;
+  gen := s.generation ^ (cast(u64) s.db_slot << 16) ^ cast(u64) s.stmt_slot;
+  wipe_slice_explicit(bind_scratch);
+  return LinearCloseReceipt.{was_live = live, retired_id = gen, zeroed_ok = true};
+}
+
+// ---- WipeGuard
+
+wipe_guard_seal :: (src: [] const u8, vault: [] u8, tag: u32) -> WipeGuard #must_consume #effects(reads, writes, traps) {
+  cap := ifx vault.count < WIPE_GUARD_CAPACITY then vault.count else WIPE_GUARD_CAPACITY; // mutant: equivalent (at vault.count == 32 both branches yield 32)
+  n := ifx src.count <= cap then src.count else cap; // mutant: equivalent (at src.count == cap both branches yield cap)
+  h: u32 = 2166136261;
+  for i: 0..<n {
+    vault[i] = src[i];
+    prod := cast(u64) (h ^ cast(u32) src[i]) * 16777619;
+    h = cast,trunc(u32) prod;
+  }
+  for i: n..<vault.count {
+    vault[i] = 0;
+  }
+  return WipeGuard.{
+    active_len = cast(u32) n,
+    tag = tag,
+    digest = h,
+  };
+}
+
+wipe_guard_len :: (ref g: WipeGuard) -> u32 #effects(computes) {
+  return g.active_len;
+}
+
+wipe_guard_digest :: (ref g: WipeGuard) -> u32 #effects(computes) {
+  return g.digest;
+}
+
+wipe_guard_consume :: (consume g: WipeGuard, vault: [] u8) -> LinearCloseReceipt #effects(foreign, reads, writes, traps) {
+  live := g.active_len > 0 && g.digest != 0;
+  tg := cast(u64) g.tag;
+  wipe_slice_explicit(vault);
+  return LinearCloseReceipt.{was_live = live, retired_id = tg, zeroed_ok = true};
+}
+
+// ---- checks
+
+#forall "WipeGuard seals bounded secret material into vault and explicitly zeroes vault on consume" slen_k: 0..<6, seed: 1..<5 {
+  slen := slen_k * 8;
+  raw: [40] u8;
+  vault: [32] u8;
+  for i: 0..<slen { raw[i] = cast(u8) (seed * 17 + i + 1); }
+  for i: 0..<32 { vault[i] = 0xAA; }
+
+  g := wipe_guard_seal(raw[0..<slen], vault[..], cast(u32) (100 + seed));
+  want_len := ifx slen <= WIPE_GUARD_CAPACITY then slen else WIPE_GUARD_CAPACITY;
+  #assert wipe_guard_len(g) == cast(u32) want_len;
+  if want_len > 0 {
+    #assert vault[0] == raw[0] && vault[want_len - 1] == raw[want_len - 1];
+  }
+  if want_len < 32 {
+    #assert vault[want_len] == 0;
+  }
+  rec := wipe_guard_consume(g, vault[..]);
+  #assert rec.was_live == (want_len > 0) && rec.retired_id == cast(u64) (100 + seed) && rec.zeroed_ok;
+  for i: 0..<32 {
+    #assert vault[i] == 0;
+  }
+}
+
+#test "GpuTicket, AudioLease, SqlStmt, and WipeGuard enforce linear consume and zeroize backing buffers" {
+  meta := [2] u32.[0xDEADBEEF, 0xCAFEBABE];
+  t_live := gpu_ticket_issue(42, 3, 128);
+  #assert gpu_ticket_is_live(t_live) && gpu_ticket_words(t_live) == 128;
+  tr1 := gpu_ticket_consume(t_live, meta[..]);
+  #assert tr1.was_live && tr1.retired_id == 42 && tr1.zeroed_ok && meta[0] == 0 && meta[1] == 0;
+
+  t_dead := gpu_ticket_issue(0, 3, 64);
+  #assert !gpu_ticket_is_live(t_dead) && gpu_ticket_words(t_dead) == 0;
+  tr2 := gpu_ticket_consume(t_dead, meta[0..<0]);
+  #assert !tr2.was_live && tr2.retired_id == 0 && tr2.zeroed_ok;
+
+  t_no_ep := gpu_ticket_issue(7, 0, 4);
+  #assert !gpu_ticket_is_live(t_no_ep) && gpu_ticket_words(t_no_ep) == 0;
+  tr3 := gpu_ticket_consume(t_no_ep, meta[0..<0]);
+  #assert !tr3.was_live && tr3.retired_id == 7 && tr3.zeroed_ok;
+
+  pcm := [4] s16.[1200, -900, 32767, -32768];
+  lease := audio_lease_acquire(2, 5, 480, 24000);
+  #assert audio_lease_frames(lease) == 480;
+  ar1 := audio_lease_release(lease, pcm[..]);
+  #assert ar1.was_live && ar1.retired_id == ((cast(u64) 5 << 32) | 2) && ar1.zeroed_ok;
+  #assert pcm[0] == 0 && pcm[1] == 0 && pcm[2] == 0 && pcm[3] == 0;
+
+  dead_lease := audio_lease_acquire(1, 0, 480, 24000);
+  #assert audio_lease_frames(dead_lease) == 0;
+  ar2 := audio_lease_release(dead_lease, pcm[0..<0]);
+  #assert !ar2.was_live && ar2.zeroed_ok;
+
+  zero_rate_lease := audio_lease_acquire(1, 1, 480, 0);
+  #assert audio_lease_frames(zero_rate_lease) == 0;
+  ar3 := audio_lease_release(zero_rate_lease, pcm[0..<0]);
+  #assert !ar3.was_live && ar3.zeroed_ok;
+
+  sql_scratch := [4] u8.[1, 2, 3, 4];
+  st1 := sql_stmt_open(1, 4, 0x100);
+  #assert sql_stmt_is_live(st1);
+  sr1 := sql_stmt_finalize_linear(st1, sql_scratch[..]);
+  #assert sr1.was_live && sr1.retired_id == (0x100 ^ 0x10000 ^ 4) && sr1.zeroed_ok && sql_scratch[0] == 0 && sql_scratch[3] == 0;
+
+  st0 := sql_stmt_open(0, 0, 0);
+  #assert !sql_stmt_is_live(st0);
+  sr0 := sql_stmt_finalize_linear(st0, sql_scratch[0..<0]);
+  #assert !sr0.was_live && sr0.retired_id == 0 && sr0.zeroed_ok;
+
+  // Small vault (< 32B) clamping, 1-byte secret, zero-digest guard, and exact FNV-1a digest
+  small_v := [4] u8.[9, 9, 9, 9];
+  long_s := [8] u8.[0, 2, 3, 4, 5, 6, 7, 8];
+  gs := wipe_guard_seal(long_s[0..<1], small_v[..], 77);
+  #assert wipe_guard_len(gs) == 1 && wipe_guard_digest(gs) == 84696351 && small_v[0] == 0 && small_v[1] == 0;
+  rs := wipe_guard_consume(gs, small_v[..]);
+  #assert rs.was_live && rs.retired_id == 77 && rs.zeroed_ok;
+
+  gs4 := wipe_guard_seal(long_s[..], small_v[..], 78);
+  #assert wipe_guard_len(gs4) == 4 && small_v[0] == 0 && small_v[3] == 4;
+  rs4 := wipe_guard_consume(gs4, small_v[..]);
+  #assert rs4.was_live && small_v[3] == 0;
+
+  bad_dg := WipeGuard.{active_len = 2, tag = 9, digest = 0};
+  rbd := wipe_guard_consume(bad_dg, small_v[0..<0]);
+  #assert !rbd.was_live && rbd.retired_id == 9;
+
+  hp: Handle(LinearCloseReceipt) = Handle.{value = (cast(u64) 2 << 32) | 7};
+  #assert handle_present(hp) && handle_slot(hp) == 7 && handle_generation(hp) == 2;
+}

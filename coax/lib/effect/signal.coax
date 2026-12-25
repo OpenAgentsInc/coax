@@ -1,0 +1,160 @@
+// Zero-allocation generic reactive cell Signal(T) with monotonic generation
+// and subscriber cursor dirty tracking for Effect-in-Coax (#15078).
+#module "coax.effect.signal";
+#authority;
+
+Signal :: struct($T: copyable) {
+  value: $T;
+  generation: u64;
+  dirty: bool;
+  initialized: bool;
+}
+
+SignalSub :: struct {
+  seen_generation: u64;
+}
+
+SignalPoll :: struct($T: copyable) {
+  ok: bool;
+  changed: bool;
+  value: $T;
+  generation: u64;
+}
+
+signal_valid :: (sig: [] const Signal($T: copyable)) -> bool #effects(reads, traps) {
+  return sig.count == 1 && sig[0].initialized && sig[0].generation >= 1;
+}
+
+signal_init :: (sig: [] Signal($T: copyable), initial: $T) -> bool #effects(writes, traps) {
+  if sig.count != 1 { return false; }
+  sig[0] = Signal.{
+    value = initial,
+    generation = 1,
+    dirty = true,
+    initialized = true,
+  };
+  return true;
+}
+
+signal_get :: (sig: [] const Signal($T: copyable), fallback: $T) -> $T #effects(reads, traps) {
+  if !signal_valid(sig) { return fallback; }
+  return sig[0].value;
+}
+
+signal_generation :: (sig: [] const Signal($T: copyable)) -> u64 #effects(reads, traps) {
+  if !signal_valid(sig) { return 0; }
+  return sig[0].generation;
+}
+
+signal_is_dirty :: (sig: [] const Signal($T: copyable)) -> bool #effects(reads, traps) {
+  if !signal_valid(sig) { return false; }
+  return sig[0].dirty;
+}
+
+signal_clear_dirty :: (sig: [] Signal($T: copyable)) -> bool #effects(reads, writes, traps) {
+  if !signal_valid(sig) { return false; }
+  was_dirty := sig[0].dirty;
+  sig[0].dirty = false;
+  return was_dirty;
+}
+
+// Unconditionally publishes `next`, advancing `generation` monotonically and marking `dirty = true`.
+signal_set :: (sig: [] Signal($T: copyable), next: $T) -> u64 #effects(reads, writes, traps) {
+  if !signal_valid(sig) { return 0; }
+  sig[0].value = next;
+  sig[0].generation = add_sat(sig[0].generation, cast(u64) 1);
+  sig[0].dirty = true;
+  return sig[0].generation;
+}
+
+// Publishes `next` only when `changed` is true (preserving generation & clean state on equal writes).
+signal_set_cond :: (sig: [] Signal($T: copyable), next: $T, changed: bool) -> u64 #effects(reads, writes, traps) {
+  if !signal_valid(sig) { return 0; }
+  if !changed { return sig[0].generation; }
+  return signal_set(sig, next);
+}
+
+signal_subscribe :: (sig: [] const Signal($T: copyable)) -> SignalSub #effects(reads, traps) {
+  if !signal_valid(sig) { return SignalSub.{seen_generation = 0}; }
+  return SignalSub.{seen_generation = sig[0].generation};
+}
+
+// Polls `sig` against subscriber cursor `sub`, coalescing intermediate writes in O(1) with 0 allocations.
+signal_poll :: (sig: [] const Signal($T: copyable), sub: [] SignalSub, fallback: $T) -> SignalPoll($T) #effects(reads, writes, traps) {
+  if !signal_valid(sig) || sub.count != 1 {
+    return SignalPoll.{ok = false, value = fallback};
+  }
+  cur_gen := sig[0].generation;
+  changed := sub[0].seen_generation != cur_gen;
+  sub[0].seen_generation = cur_gen;
+  return SignalPoll.{
+    ok = true,
+    changed = changed,
+    value = sig[0].value,
+    generation = cur_gen,
+  };
+}
+
+// ---- checks
+
+#forall "Signal coalesces bursts of updates into latest value and monotonic generation" writes_n: 0..<6, step_v: 1..<4 {
+  s: [1] Signal(s64);
+  #assert signal_init(s[..], 10);
+  sub: [1] SignalSub;
+  sub[0] = signal_subscribe(s[..]);
+  #assert sub[0].seen_generation == 1;
+
+  // Initial poll right after subscribe sees changed == false
+  p0 := signal_poll(s[..], sub[..], -1);
+  #assert p0.ok && !p0.changed && p0.value == 10 && p0.generation == 1;
+
+  for k: 0..<writes_n {
+    g := signal_set(s[..], 10 + (k + 1) * step_v);
+    #assert g == cast(u64) (2 + k);
+  }
+  p1 := signal_poll(s[..], sub[..], -1);
+  if writes_n == 0 {
+    #assert p1.ok && !p1.changed && p1.value == 10 && p1.generation == 1;
+  } else {
+    #assert p1.ok && p1.changed && p1.value == 10 + writes_n * step_v && p1.generation == cast(u64) (1 + writes_n);
+  }
+  // Subsequent poll without writes sees changed == false
+  p2 := signal_poll(s[..], sub[..], -1);
+  #assert p2.ok && !p2.changed && p2.generation == p1.generation;
+}
+
+#test "Signal validates state, dirty flags, conditional dedup, and u64 generation saturation" {
+  empty_b: [1] Signal(s64);
+  empty_s := empty_b[0..<0];
+  two_s: [2] Signal(s64);
+  sub: [1] SignalSub;
+  empty_sub_b: [1] SignalSub;
+  empty_sub := empty_sub_b[0..<0];
+
+  #assert !signal_init(empty_s, 5) && !signal_init(two_s[..], 5);
+  #assert signal_get(empty_s, -9) == -9 && signal_generation(empty_s) == 0 && !signal_is_dirty(empty_s);
+  #assert !signal_clear_dirty(empty_s) && signal_set(empty_s, 1) == 0 && signal_set_cond(empty_s, 1, true) == 0;
+  #assert signal_subscribe(empty_s).seen_generation == 0;
+  #assert !signal_poll(empty_s, sub[..], -9).ok;
+
+  s: [1] Signal(s64);
+  // Uninitialized single-slot signal is rejected
+  #assert signal_get(s[..], -9) == -9 && !signal_poll(s[..], sub[..], -9).ok;
+  #assert signal_init(s[..], 42);
+  #assert !signal_poll(s[..], empty_sub, -9).ok;
+  two_sub: [2] SignalSub;
+  #assert !signal_poll(s[..], two_sub[..], -9).ok;
+
+  #assert signal_get(s[..], 0) == 42 && signal_generation(s[..]) == 1 && signal_is_dirty(s[..]);
+  #assert signal_clear_dirty(s[..]) && !signal_is_dirty(s[..]) && !signal_clear_dirty(s[..]);
+
+  // Conditional set: unchanged keeps clean state & generation; changed bumps generation & marks dirty
+  #assert signal_set_cond(s[..], 42, false) == 1 && !signal_is_dirty(s[..]) && signal_get(s[..], 0) == 42;
+  #assert signal_set_cond(s[..], 99, true) == 2 && signal_is_dirty(s[..]) && signal_get(s[..], 0) == 99;
+
+  // Corrupted generation == 0 rejected by signal_valid; MAX_U64 saturates cleanly via add_sat
+  s[0].generation = 0;
+  #assert !signal_valid(s[..]);
+  s[0].generation = 18446744073709551615;
+  #assert signal_set(s[..], 7) == 18446744073709551615 && signal_get(s[..], 0) == 7;
+}

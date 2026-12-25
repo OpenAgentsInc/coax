@@ -7,6 +7,9 @@
 
 DMF_MAX_PACKAGES        :: 256;
 DMF_MAX_FOREIGN_SYMBOLS :: 4096;
+DMF_MAX_SERVICES        :: 64;
+DMF_MAX_GRANTS          :: 128;
+DMF_MAX_GRANT_HOPS      :: 16;
 DMF_MAX_TOML_DEPTH      :: 32;
 
 DMF_SEC_OTHER :: cast(u8)0;
@@ -58,6 +61,26 @@ DMF_PkgEntry :: struct {
   has_foreign_symbols: bool;
   sym_offset: int;
   sym_count: int;
+  has_services: bool;
+  svc_offset: int;
+  svc_count: int;
+}
+
+DMF_GrantEntry :: struct {
+  via_offset: int;
+  via_count: int;
+  svc_offset: int;
+  svc_count: int;
+  allow_foreign: bool;
+}
+
+DMF_GrantsResult :: struct {
+  ok: bool;
+  overflow: bool;
+  grant_count: int;
+  item_count: int;
+  err_line: int;
+  err_msg: string;
 }
 
 DMF_TomlResult :: struct {
@@ -185,6 +208,12 @@ DMF_source_point :: (
 
 DMF_path_is_abs :: (p: string) -> bool #export_c #effects(reads, traps) {
   return p.count > 0 && p[0] == 47;
+}
+
+DMF_trim_dir_slash :: (s: string) -> string #export_c #effects(reads, traps) {
+  end := s.count;
+  while end > 1 && s[end - 1] == 47 { end -= 1; }
+  return s[0..<end];
 }
 
 DMF_path_parent :: (p: string) -> string #export_c #effects(reads, traps) {
@@ -549,6 +578,8 @@ DMF_PendingPkg :: struct {
   allow_foreign: bool;
   has_syms: bool;
   raw_count: int;
+  has_svcs: bool;
+  raw_svc_count: int;
 }
 
 DMF_c_byte :: (ctx: []DMF_Ctx, c: u8) #effects(reads, writes, traps) {
@@ -794,6 +825,7 @@ DMF_commit_pkg :: (
   p: DMF_PendingPkg,
   ln: int,
   raw_syms: [] const string,
+  raw_svcs: [] const string,
   segs: []string,
   join_scratch: []u8,
   pkgs_out: []DMF_PkgEntry,
@@ -825,7 +857,7 @@ DMF_commit_pkg :: (
     return false;
   }
   ctx[0].ar.at += nr.written;
-  dir_str := cast(string)ctx[0].ar.buf[dstart..<ctx[0].ar.at];
+  dir_str := DMF_trim_dir_slash(cast(string)ctx[0].ar.buf[dstart..<ctx[0].ar.at]);
 
   soff := sym_count[0];
   scnt: int;
@@ -843,6 +875,22 @@ DMF_commit_pkg :: (
     sym_count[0] += nn;
   }
 
+  voff := sym_count[0];
+  vcnt: int;
+  if p.has_svcs {
+    vn := DMF_normalize_symbols(raw_svcs[0..<p.raw_svc_count], syms_out[voff..<syms_out.count]);
+    if vn == -2 {
+      ctx[0].ar.overflow = true;
+      return false;
+    }
+    if vn < 0 {
+      msg := [3]string.["invalid service name in services for package '", p.name, "'"];
+      return DMF_fail(ctx, ln, msg[..]);
+    }
+    vcnt = vn;
+    sym_count[0] += vn;
+  }
+
   eff_allow := ifx p.has_allow then p.allow_foreign else p.name == "coax";
   DMF_insert_pkg(pkgs_out, pkg_count[0], DMF_PkgEntry.{
     name = p.name,
@@ -850,16 +898,62 @@ DMF_commit_pkg :: (
     allow_foreign = eff_allow,
     has_foreign_symbols = p.has_syms,
     sym_offset = soff,
-    sym_count = scnt
+    sym_count = scnt,
+    has_services = p.has_svcs,
+    svc_offset = voff,
+    svc_count = vcnt
   });
   pkg_count[0] += 1;
+  return true;
+}
+
+DMF_parse_str_list :: (
+  ctx: []DMF_Ctx,
+  fline: int,
+  label: string,
+  max_items: int,
+  limit_msg: string,
+  out_items: []string,
+  out_cnt: []int
+) -> bool #effects(reads, writes, traps) {
+  if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 91 {
+    msg := [3]string.["'", label, "' must be a string array [...]"];
+    return DMF_fail(ctx, fline, msg[..]);
+  }
+  ctx[0].pos += 1;
+  while true {
+    DMF_skip_ws(ctx, true);
+    if ctx[0].pos >= ctx[0].text.count {
+      msg := [3]string.["unclosed '", label, "' array"];
+      return DMF_fail(ctx, ctx[0].line, msg[..]);
+    }
+    if ctx[0].text[ctx[0].pos] == 93 { ctx[0].pos += 1; break; }
+    sline := ctx[0].line;
+    sv: [1]string;
+    if !DMF_parse_string(ctx, false, sv[..]) {
+      msg := [3]string.["entries in '", label, "' must be non-empty strings"];
+      return DMF_fail(ctx, sline, msg[..]);
+    }
+    if out_cnt[0] >= max_items {
+      msg := [1]string.[limit_msg];
+      return DMF_fail(ctx, sline, msg[..]);
+    }
+    out_items[out_cnt[0]] = sv[0];
+    out_cnt[0] += 1;
+    DMF_skip_ws(ctx, true);
+    if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 44 { ctx[0].pos += 1; continue; }
+    if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 93 { ctx[0].pos += 1; break; }
+    msg := [3]string.["expected ',' or ']' in '", label, "'"];
+    return DMF_fail(ctx, ctx[0].line, msg[..]);
+  }
   return true;
 }
 
 DMF_parse_pkg_field :: (
   ctx: []DMF_Ctx,
   p: []DMF_PendingPkg,
-  raw_syms: []string
+  raw_syms: []string,
+  raw_svcs: []string
 ) -> bool #effects(reads, writes, traps) {
   fline := ctx[0].line;
   f_s: [1]string;
@@ -875,7 +969,7 @@ DMF_parse_pkg_field :: (
   }
   ctx[0].pos += 1;
   DMF_skip_ws(ctx, false);
-  if field == "path" {
+  if field == "path" || field == "root" {
     if p[0].has_path {
       msg := [3]string.["duplicate 'path' key for package '", p[0].name, "'"];
       return DMF_fail(ctx, fline, msg[..]);
@@ -946,7 +1040,20 @@ DMF_parse_pkg_field :: (
     p[0].has_syms = true;
     return true;
   }
-  msg := [5]string.["unknown key '", field, "' for package '", p[0].name, "' (expected path, allow_foreign, or foreign_symbols)"];
+  if field == "services" {
+    if p[0].has_svcs {
+      msg := [3]string.["duplicate 'services' key for package '", p[0].name, "'"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    cnt := [1]int.[0];
+    if !DMF_parse_str_list(ctx, fline, "services", DMF_MAX_SERVICES, "too many services for package (limit 64)", raw_svcs, cnt[..]) {
+      return false;
+    }
+    p[0].raw_svc_count = cnt[0];
+    p[0].has_svcs = true;
+    return true;
+  }
+  msg := [5]string.["unknown key '", field, "' for package '", p[0].name, "' (expected path, allow_foreign, foreign_symbols, or services)"];
   return DMF_fail(ctx, fline, msg[..]);
 }
 
@@ -972,6 +1079,7 @@ DMF_parse_coax_toml :: (
   }];
   pkg_count := [1]int.[0];
   sym_count := [1]int.[0];
+  raw_svcs: [64]string;
 
   if has_toml {
     mode := DMF_SEC_OTHER;
@@ -984,7 +1092,7 @@ DMF_parse_coax_toml :: (
       stmt_line := ctx[0].line;
       if ctx[0].text[ctx[0].pos] == 91 {
         if mode == DMF_SEC_NAMED {
-          if !DMF_commit_pkg(ctx[..], active[0], active[0].header_line, raw_syms, segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
+          if !DMF_commit_pkg(ctx[..], active[0], active[0].header_line, raw_syms, raw_svcs[..], segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
             return DMF_finish_err(ctx[..]);
           }
         }
@@ -1088,7 +1196,7 @@ DMF_parse_coax_toml :: (
             return DMF_toml_err(ctx[..], stmt_line, msg[..]);
           }
           sp := DMF_PendingPkg.{name = key, header_line = stmt_line, has_path = true, path = pv[0]};
-          if !DMF_commit_pkg(ctx[..], sp, stmt_line, raw_syms, segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
+          if !DMF_commit_pkg(ctx[..], sp, stmt_line, raw_syms, raw_svcs[..], segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
             return DMF_finish_err(ctx[..]);
           }
         } else if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 123 {
@@ -1101,7 +1209,7 @@ DMF_parse_coax_toml :: (
               return DMF_toml_err(ctx[..], ctx[0].line, msg[..]);
             }
             if ctx[0].text[ctx[0].pos] == 125 { ctx[0].pos += 1; break; }
-            if !DMF_parse_pkg_field(ctx[..], ip[..], raw_syms) {
+            if !DMF_parse_pkg_field(ctx[..], ip[..], raw_syms, raw_svcs[..]) {
               return DMF_finish_err(ctx[..]);
             }
             DMF_skip_ws(ctx[..], true);
@@ -1114,7 +1222,7 @@ DMF_parse_coax_toml :: (
             msg := [3]string.["unexpected trailing tokens after inline table for package '", key, "'"];
             return DMF_toml_err(ctx[..], ctx[0].line, msg[..]);
           }
-          if !DMF_commit_pkg(ctx[..], ip[0], stmt_line, raw_syms, segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
+          if !DMF_commit_pkg(ctx[..], ip[0], stmt_line, raw_syms, raw_svcs[..], segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
             return DMF_finish_err(ctx[..]);
           }
         } else {
@@ -1124,7 +1232,7 @@ DMF_parse_coax_toml :: (
         continue;
       }
 
-      if !DMF_parse_pkg_field(ctx[..], active[..], raw_syms) {
+      if !DMF_parse_pkg_field(ctx[..], active[..], raw_syms, raw_svcs[..]) {
         return DMF_finish_err(ctx[..]);
       }
       if !DMF_at_eol(ctx[..]) {
@@ -1133,16 +1241,17 @@ DMF_parse_coax_toml :: (
       }
     }
     if mode == DMF_SEC_NAMED {
-      if !DMF_commit_pkg(ctx[..], active[0], active[0].header_line, raw_syms, segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
+      if !DMF_commit_pkg(ctx[..], active[0], active[0].header_line, raw_syms, raw_svcs[..], segs, join_scratch, pkgs_out, pkg_count[..], syms_out, sym_count[..]) {
         return DMF_finish_err(ctx[..]);
       }
     }
   }
 
   for cp: cli_pkgs {
+    cdir := DMF_trim_dir_slash(cp.dir);
     ex := DMF_find_pkg(pkgs_out, pkg_count[0], cp.name);
     if ex >= 0 {
-      pkgs_out[ex].dir = cp.dir;
+      pkgs_out[ex].dir = cdir;
     } else {
       if pkg_count[0] >= DMF_MAX_PACKAGES {
         return DMF_TomlResult.{err_line = 1, err_msg = "too many configured packages (limit 256)"};
@@ -1152,7 +1261,7 @@ DMF_parse_coax_toml :: (
       }
       DMF_insert_pkg(pkgs_out, pkg_count[0], DMF_PkgEntry.{
         name = cp.name,
-        dir = cp.dir,
+        dir = cdir,
         allow_foreign = cp.name == "coax"
       });
       pkg_count[0] += 1;
@@ -1165,6 +1274,414 @@ DMF_parse_coax_toml :: (
     sym_count = sym_count[0],
     arena_used = ctx[0].ar.at
   };
+}
+
+DMF_PendingGrant :: struct {
+  header_line: int = 1;
+  has_via: bool;
+  via_count: int;
+  has_svcs: bool;
+  svc_count: int;
+  has_allow: bool;
+  allow_foreign: bool;
+}
+
+DMF_commit_grant :: (
+  ctx: []DMF_Ctx,
+  g: DMF_PendingGrant,
+  ln: int,
+  raw_via: [] const string,
+  raw_svcs: [] const string,
+  grants_out: []DMF_GrantEntry,
+  grant_count: []int,
+  items_out: []string,
+  item_count: []int
+) -> bool #effects(reads, writes, traps) {
+  if !g.has_via || g.via_count == 0 {
+    msg := [1]string.["grant entry is missing required non-empty 'via = [...]'"];
+    return DMF_fail(ctx, ln, msg[..]);
+  }
+  if grant_count[0] >= DMF_MAX_GRANTS {
+    msg := [1]string.["too many grants (limit 128)"];
+    return DMF_fail(ctx, ln, msg[..]);
+  }
+  if grant_count[0] >= grants_out.count || item_count[0] + g.via_count > items_out.count {
+    ctx[0].ar.overflow = true;
+    return false;
+  }
+  voff := item_count[0];
+  for i: 0..<g.via_count {
+    items_out[voff + i] = raw_via[i];
+  }
+  item_count[0] += g.via_count;
+
+  soff := item_count[0];
+  scnt := 0;
+  if g.has_svcs {
+    sn := DMF_normalize_symbols(raw_svcs[0..<g.svc_count], items_out[soff..<items_out.count]);
+    if sn == -2 {
+      ctx[0].ar.overflow = true;
+      return false;
+    }
+    if sn < 0 {
+      msg := [1]string.["invalid service name in grant 'services'"];
+      return DMF_fail(ctx, ln, msg[..]);
+    }
+    scnt = sn;
+    item_count[0] += sn;
+  }
+
+  grants_out[grant_count[0]] = DMF_GrantEntry.{
+    via_offset = voff,
+    via_count = g.via_count,
+    svc_offset = soff,
+    svc_count = scnt,
+    allow_foreign = g.allow_foreign
+  };
+  grant_count[0] += 1;
+  return true;
+}
+
+DMF_parse_grant_field :: (
+  ctx: []DMF_Ctx,
+  g: []DMF_PendingGrant,
+  raw_via: []string,
+  raw_svcs: []string
+) -> bool #effects(reads, writes, traps) {
+  fline := ctx[0].line;
+  ks: [1]string;
+  if !DMF_parse_key_seg(ctx, ks[..]) {
+    msg := [1]string.["expected key in grant entry"];
+    return DMF_fail(ctx, fline, msg[..]);
+  }
+  field := ks[0];
+  DMF_skip_ws(ctx, false);
+  if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 61 {
+    msg := [3]string.["expected '=' after '", field, "' in grant entry"];
+    return DMF_fail(ctx, fline, msg[..]);
+  }
+  ctx[0].pos += 1;
+  DMF_skip_ws(ctx, false);
+  if field == "via" {
+    if g[0].has_via {
+      msg := [1]string.["duplicate 'via' key in grant entry"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    cnt := [1]int.[0];
+    if !DMF_parse_str_list(ctx, fline, "via", DMF_MAX_GRANT_HOPS, "too many hops in grant 'via' (limit 16)", raw_via, cnt[..]) {
+      return false;
+    }
+    for i: 0..<cnt[0] {
+      if !DMF_pkg_name_valid(raw_via[i]) {
+        msg := [1]string.["entries in grant 'via' must be valid package names"];
+        return DMF_fail(ctx, fline, msg[..]);
+      }
+    }
+    g[0].via_count = cnt[0];
+    g[0].has_via = true;
+    return true;
+  }
+  if field == "services" {
+    if g[0].has_svcs {
+      msg := [1]string.["duplicate 'services' key in grant entry"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    cnt := [1]int.[0];
+    if !DMF_parse_str_list(ctx, fline, "services", DMF_MAX_SERVICES, "too many services in grant entry (limit 64)", raw_svcs, cnt[..]) {
+      return false;
+    }
+    g[0].svc_count = cnt[0];
+    g[0].has_svcs = true;
+    return true;
+  }
+  if field == "allow_foreign" {
+    if g[0].has_allow {
+      msg := [1]string.["duplicate 'allow_foreign' key in grant entry"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    bv: [1]string;
+    is_quote := ctx[0].pos < ctx[0].text.count && (ctx[0].text[ctx[0].pos] == 34 || ctx[0].text[ctx[0].pos] == 39);
+    if is_quote || !DMF_parse_key_seg(ctx, bv[..]) || (bv[0] != "true" && bv[0] != "false") {
+      msg := [1]string.["'allow_foreign' in grant entry must be true or false"];
+      return DMF_fail(ctx, fline, msg[..]);
+    }
+    g[0].allow_foreign = bv[0] == "true";
+    g[0].has_allow = true;
+    return true;
+  }
+  msg := [3]string.["unknown key '", field, "' in grant entry (expected via, services, or allow_foreign)"];
+  return DMF_fail(ctx, fline, msg[..]);
+}
+
+DMF_finish_grants_err :: (ctx: []DMF_Ctx) -> DMF_GrantsResult #effects(reads, traps) {
+  if ctx[0].ar.overflow { return DMF_GrantsResult.{overflow = true}; }
+  return DMF_GrantsResult.{err_line = ctx[0].err_line, err_msg = ctx[0].err_msg};
+}
+
+DMF_grants_err :: (ctx: []DMF_Ctx, ln: int, parts: [] const string) -> DMF_GrantsResult #effects(reads, writes, traps) {
+  _ = DMF_fail(ctx, ln, parts);
+  return DMF_finish_grants_err(ctx);
+}
+
+DMF_parse_grants :: (
+  is_root_toml: bool,
+  toml_text: string,
+  toml_path: string,
+  segs: []string,
+  arena: []u8,
+  grants_out: []DMF_GrantEntry,
+  items_out: []string
+) -> DMF_GrantsResult #export_c #effects(reads, writes, traps) {
+  ctx := [1]DMF_Ctx.[DMF_Ctx.{
+    text = toml_text,
+    toml_path = toml_path,
+    ar = DMF_Buf.{buf = arena}
+  }];
+  grant_count := [1]int.[0];
+  item_count := [1]int.[0];
+  raw_via: [16]string;
+  raw_svcs: [64]string;
+
+  in_root := true;
+  in_grant_sec := false;
+  seen_inline_grants := false;
+  active := [1]DMF_PendingGrant.[DMF_PendingGrant.{}];
+
+  while true {
+    DMF_skip_ws(ctx[..], true);
+    if ctx[0].pos >= ctx[0].text.count { break; }
+    stmt_line := ctx[0].line;
+    if ctx[0].text[ctx[0].pos] == 91 {
+      if in_grant_sec {
+        if !DMF_commit_grant(ctx[..], active[0], active[0].header_line, raw_via[..], raw_svcs[..], grants_out, grant_count[..], items_out, item_count[..]) {
+          return DMF_finish_grants_err(ctx[..]);
+        }
+        in_grant_sec = false;
+      }
+      in_root = false;
+      ctx[0].pos += 1;
+      arr_table := ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 91;
+      if arr_table { ctx[0].pos += 1; }
+      sn := DMF_parse_dotted_key(ctx[..], segs);
+      if sn == 0 {
+        msg := [1]string.["malformed section header"];
+        return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+      }
+      if arr_table {
+        if ctx[0].pos + 1 >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 93 || ctx[0].text[ctx[0].pos + 1] != 93 {
+          msg := [1]string.["malformed section header"];
+          return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+        }
+        ctx[0].pos += 2;
+      } else {
+        if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 93 {
+          msg := [1]string.["malformed section header"];
+          return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+        }
+        ctx[0].pos += 1;
+      }
+      if !DMF_at_eol(ctx[..]) {
+        msg := [1]string.["malformed section header"];
+        return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+      }
+      if segs[0] == "grants" {
+        if !is_root_toml {
+          msg := [1]string.["package manifest cannot declare root-only 'grants'"];
+          return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+        }
+        if !arr_table || sn != 1 {
+          msg := [1]string.["'grants' must be grants = [...] or [[grants]]"];
+          return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+        }
+        in_grant_sec = true;
+        active[0] = DMF_PendingGrant.{header_line = stmt_line};
+      }
+      continue;
+    }
+
+    if in_grant_sec {
+      if !DMF_parse_grant_field(ctx[..], active[..], raw_via[..], raw_svcs[..]) {
+        return DMF_finish_grants_err(ctx[..]);
+      }
+      if !DMF_at_eol(ctx[..]) {
+        msg := [1]string.["unexpected trailing tokens in [[grants]]"];
+        return DMF_grants_err(ctx[..], ctx[0].line, msg[..]);
+      }
+      continue;
+    }
+
+    kn := DMF_parse_dotted_key(ctx[..], segs);
+    if kn == 0 {
+      msg := [1]string.["malformed key"];
+      return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+    }
+    if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 61 {
+      msg := [1]string.["expected '='"];
+      return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+    }
+    ctx[0].pos += 1;
+    if in_root && segs[0] == "grants" {
+      if !is_root_toml {
+        msg := [1]string.["package manifest cannot declare root-only 'grants'"];
+        return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+      }
+      if kn != 1 || seen_inline_grants {
+        msg := [1]string.["duplicate or dotted 'grants' key"];
+        return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+      }
+      seen_inline_grants = true;
+      DMF_skip_ws(ctx[..], false);
+      if ctx[0].pos >= ctx[0].text.count || ctx[0].text[ctx[0].pos] != 91 {
+        msg := [1]string.["'grants' must be an array of inline tables [{ via = [...], services = [...] }]"];
+        return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+      }
+      ctx[0].pos += 1;
+      while true {
+        DMF_skip_ws(ctx[..], true);
+        if ctx[0].pos >= ctx[0].text.count {
+          msg := [1]string.["unclosed 'grants' array"];
+          return DMF_grants_err(ctx[..], ctx[0].line, msg[..]);
+        }
+        if ctx[0].text[ctx[0].pos] == 93 { ctx[0].pos += 1; break; }
+        gline := ctx[0].line;
+        if ctx[0].text[ctx[0].pos] != 123 {
+          msg := [1]string.["each entry in 'grants' must be an inline table { via = [...], services = [...] }"];
+          return DMF_grants_err(ctx[..], gline, msg[..]);
+        }
+        ctx[0].pos += 1;
+        ig := [1]DMF_PendingGrant.[DMF_PendingGrant.{header_line = gline}];
+        while true {
+          DMF_skip_ws(ctx[..], true);
+          if ctx[0].pos >= ctx[0].text.count {
+            msg := [1]string.["unclosed inline table in 'grants'"];
+            return DMF_grants_err(ctx[..], ctx[0].line, msg[..]);
+          }
+          if ctx[0].text[ctx[0].pos] == 125 { ctx[0].pos += 1; break; }
+          if !DMF_parse_grant_field(ctx[..], ig[..], raw_via[..], raw_svcs[..]) {
+            return DMF_finish_grants_err(ctx[..]);
+          }
+          DMF_skip_ws(ctx[..], true);
+          if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 44 { ctx[0].pos += 1; continue; }
+          if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 125 { ctx[0].pos += 1; break; }
+          msg := [1]string.["expected ',' or '}' in 'grants' inline table"];
+          return DMF_grants_err(ctx[..], ctx[0].line, msg[..]);
+        }
+        if !DMF_commit_grant(ctx[..], ig[0], gline, raw_via[..], raw_svcs[..], grants_out, grant_count[..], items_out, item_count[..]) {
+          return DMF_finish_grants_err(ctx[..]);
+        }
+        DMF_skip_ws(ctx[..], true);
+        if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 44 { ctx[0].pos += 1; continue; }
+        if ctx[0].pos < ctx[0].text.count && ctx[0].text[ctx[0].pos] == 93 { ctx[0].pos += 1; break; }
+        msg := [1]string.["expected ',' or ']' in 'grants' array"];
+        return DMF_grants_err(ctx[..], ctx[0].line, msg[..]);
+      }
+      if !DMF_at_eol(ctx[..]) {
+        msg := [1]string.["unexpected trailing tokens after 'grants'"];
+        return DMF_grants_err(ctx[..], ctx[0].line, msg[..]);
+      }
+      continue;
+    }
+
+    if !DMF_skip_other_value(ctx[..], segs, 0) || !DMF_at_eol(ctx[..]) {
+      msg := [1]string.["malformed value"];
+      return DMF_grants_err(ctx[..], stmt_line, msg[..]);
+    }
+  }
+
+  if in_grant_sec {
+    if !DMF_commit_grant(ctx[..], active[0], active[0].header_line, raw_via[..], raw_svcs[..], grants_out, grant_count[..], items_out, item_count[..]) {
+      return DMF_finish_grants_err(ctx[..]);
+    }
+  }
+  return DMF_GrantsResult.{
+    ok = true,
+    grant_count = grant_count[0],
+    item_count = item_count[0]
+  };
+}
+
+DMF_admit_pkg_capability :: (
+  pkgs: [] const DMF_PkgEntry,
+  pkg_syms: [] const string,
+  grants: [] const DMF_GrantEntry,
+  grant_items: [] const string,
+  hop_chain: [] const string,
+  capability: string,
+  is_foreign: bool
+) -> bool #export_c #effects(reads, traps) {
+  if hop_chain.count == 0 { return true; }
+  leaf := hop_chain[hop_chain.count - 1];
+  if leaf == "coax" { return true; }
+  for g: grants {
+    if g.via_count != hop_chain.count { continue; }
+    same := true;
+    for i: 0..<g.via_count {
+      if grant_items[g.via_offset + i] != hop_chain[i] { same = false; break; }
+    }
+    if !same { continue; }
+    if is_foreign {
+      if g.allow_foreign { return true; }
+    } else {
+      for k: 0..<g.svc_count {
+        if grant_items[g.svc_offset + k] == capability { return true; }
+      }
+    }
+  }
+  if hop_chain.count == 1 {
+    pi := DMF_find_pkg(pkgs, pkgs.count, leaf);
+    if pi >= 0 {
+      pe := pkgs[pi];
+      if is_foreign { return pe.allow_foreign; }
+      for k: 0..<pe.svc_count {
+        if pkg_syms[pe.svc_offset + k] == capability { return true; }
+      }
+    }
+  }
+  return false;
+}
+
+DMF_format_e0618 :: (
+  hop_chain: [] const string,
+  capability: string,
+  is_foreign: bool,
+  msg_buf: []u8,
+  fix_buf: []u8
+) -> DMF_E0617Text #export_c #effects(reads, writes, traps) {
+  mw := [1]DMF_Buf.[DMF_Buf.{buf = msg_buf}];
+  fw := [1]DMF_Buf.[DMF_Buf.{buf = fix_buf}];
+  DMF_b_str(mw[..], "package hop chain via = [");
+  for i: 0..<hop_chain.count {
+    if i > 0 { DMF_b_str(mw[..], ", "); }
+    DMF_b_byte(mw[..], 34);
+    DMF_b_str(mw[..], hop_chain[i]);
+    DMF_b_byte(mw[..], 34);
+  }
+  if is_foreign {
+    DMF_b_str(mw[..], "] is not granted #foreign capability by root coax.toml");
+  } else {
+    DMF_b_str(mw[..], "] is not granted #service capability '");
+    DMF_b_str(mw[..], capability);
+    DMF_b_str(mw[..], "' by root coax.toml");
+  }
+
+  DMF_b_str(fw[..], "add { via = [");
+  for i: 0..<hop_chain.count {
+    if i > 0 { DMF_b_str(fw[..], ", "); }
+    DMF_b_byte(fw[..], 34);
+    DMF_b_str(fw[..], hop_chain[i]);
+    DMF_b_byte(fw[..], 34);
+  }
+  if is_foreign {
+    DMF_b_str(fw[..], "], allow_foreign = true } to grants = [...] in workspace root coax.toml");
+  } else {
+    DMF_b_str(fw[..], "], services = [\"");
+    DMF_b_str(fw[..], capability);
+    DMF_b_str(fw[..], "\"] } to grants = [...] in workspace root coax.toml");
+  }
+  if mw[0].overflow || fw[0].overflow {
+    return DMF_E0617Text.{overflow = true};
+  }
+  return DMF_E0617Text.{msg_len = mw[0].at, fix_len = fw[0].at};
 }
 
 
@@ -1536,7 +2053,13 @@ DMF_toml_fails :: (txt: string, want_line: int, want_msg: string) -> bool #effec
   #assert syms[pkgs[5].sym_offset] == "abs" && syms[pkgs[5].sym_offset + 1] == "puts";
   #assert pkgs[6].name == "zeta" && pkgs[6].dir == "/repo/deps/zeta" && !pkgs[6].allow_foreign;
 
-  // has_toml = false (CLI-only mode including default allow_foreign on 'coax' and duplicate CLI override)
+  // flush [packages.name] at EOF + root = "..." alias + trailing slash stripping
+  #assert DMF_trim_dir_slash("") == "" && DMF_trim_dir_slash("/") == "/" && DMF_trim_dir_slash("///") == "/" && DMF_trim_dir_slash("/a/b///") == "/a/b" && DMF_trim_dir_slash("/a/b0") == "/a/b0";
+  r_slash := DMF_parse_coax_toml(true, "[packages.pkg_a]\nroot = \"pkg_a/\"\n", "/repo/coax.toml", "/repo", cli[0..<0], segs[..], rsyms[..], jscr[..], arena[..], pkgs[..], syms[..]);
+  #assert r_slash.ok && r_slash.pkg_count == 1 && pkgs[0].dir == "/repo/pkg_a";
+  cli_sl := [2]DMF_CliPkg.[DMF_CliPkg.{name = "pkg_a", dir = "/ovr/a/"}, DMF_CliPkg.{name = "pkg_b", dir = "/ovr/b///"}];
+  r_csl := DMF_parse_coax_toml(true, "[packages.pkg_a]\npath = \"pkg_a/\"\n", "/repo/coax.toml", "/repo", cli_sl[..], segs[..], rsyms[..], jscr[..], arena[..], pkgs[..], syms[..]);
+  #assert r_csl.ok && r_csl.pkg_count == 2 && pkgs[0].dir == "/ovr/a" && pkgs[1].dir == "/ovr/b";
   cli2 := [3]DMF_CliPkg.[
     DMF_CliPkg.{name = "coax", dir = "/std/coax"},
     DMF_CliPkg.{name = "app", dir = "/app1"},
@@ -1619,7 +2142,7 @@ DMF_toml_fails :: (txt: string, want_line: int, want_msg: string) -> bool #effec
   #assert DMF_toml_fails("[packages.a]\nforeign_symbols = [123]", 2, "entries in 'foreign_symbols' for package 'a' must be strings in 'coax.toml' at line 2");
   #assert DMF_toml_fails("[packages.a]\nforeign_symbols = [\"x\" \"y\"]", 2, "expected ',' or ']' in 'foreign_symbols' for package 'a' in 'coax.toml' at line 2");
   #assert DMF_toml_fails("[packages.a]\npath = \"x\"\nforeign_symbols = [\"\"]", 1, "invalid C symbol in foreign_symbols for package 'a' in 'coax.toml' at line 1");
-  #assert DMF_toml_fails("[packages.a]\nbogus = 1", 2, "unknown key 'bogus' for package 'a' (expected path, allow_foreign, or foreign_symbols) in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nbogus = 1", 2, "unknown key 'bogus' for package 'a' (expected path, allow_foreign, foreign_symbols, or services) in 'coax.toml' at line 2");
   #assert DMF_toml_fails("[packages.a]\npath = \"x\" extra", 2, "unexpected trailing tokens in [packages.a] in 'coax.toml' at line 2");
 }
 
@@ -1892,4 +2415,274 @@ DMF_toml_fails :: (txt: string, want_line: int, want_msg: string) -> bool #effec
   DMF_b_byte(wt33[..], 49);
   for _: 0..<33 { DMF_b_byte(wt33[..], 125); }
   #assert DMF_toml_fails(cast(string)t33[0..<wt33[0].at], 1, "malformed value in 'coax.toml' at line 1");
+}
+
+DMF_grants_ok :: (is_root: bool, txt: string) -> bool #effects(reads, writes, traps) {
+  segs: [64]string;
+  arena: [4096]u8;
+  grants: [16]DMF_GrantEntry;
+  items: [64]string;
+  r := DMF_parse_grants(is_root, txt, "coax.toml", segs[..], arena[..], grants[..], items[..]);
+  return r.ok && !r.overflow;
+}
+
+DMF_grants_fails :: (is_root: bool, txt: string, want_line: int, want_msg: string) -> bool #effects(reads, writes, traps) {
+  segs: [64]string;
+  arena: [4096]u8;
+  grants: [16]DMF_GrantEntry;
+  items: [64]string;
+  r := DMF_parse_grants(is_root, txt, "coax.toml", segs[..], arena[..], grants[..], items[..]);
+  return !r.ok && !r.overflow && r.err_line == want_line && r.err_msg == want_msg;
+}
+
+#test "dmf_services_and_root_grants_admit" {
+  cli0: []DMF_CliPkg;
+  segs: [64]string;
+  rsyms: [64]string;
+  jscr: [256]u8;
+  arena: [4096]u8;
+  pkgs: [16]DMF_PkgEntry;
+  syms: [64]string;
+
+  // Package services parsing, empty services=[], multiline whitespace, deduplication, and error branches
+  stxt := "[packages]\nalpha = { path = \"deps/alpha\", services = [\n\"Net\"\n,\n\"Clock\"\n,\n\"Net\"\n] }\ngamma = { path = \"deps/gamma\", services = [] }\n[packages.beta]\npath = \"deps/beta\"\nservices = [\"AudioInput\"]\n";
+  sr := DMF_parse_coax_toml(true, stxt, "coax.toml", "/r", cli0, segs[..], rsyms[..], jscr[..], arena[..], pkgs[..], syms[..]);
+  #assert sr.ok && sr.pkg_count == 3 && sr.sym_count == 3;
+  #assert pkgs[0].name == "alpha" && pkgs[0].has_services && pkgs[0].svc_count == 2;
+  #assert syms[pkgs[0].svc_offset] == "Clock" && syms[pkgs[0].svc_offset + 1] == "Net";
+  #assert pkgs[1].name == "beta" && pkgs[1].has_services && pkgs[1].svc_count == 1;
+  #assert syms[pkgs[1].svc_offset] == "AudioInput";
+  #assert pkgs[2].name == "gamma" && pkgs[2].has_services && pkgs[2].svc_count == 0;
+
+  #assert DMF_toml_fails("[packages.a]\nservices = []\nservices = []", 3, "duplicate 'services' key for package 'a' in 'coax.toml' at line 3");
+  #assert DMF_toml_fails("[packages.a]\nservices = \"Clock\"", 2, "'services' must be a string array [...] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nservices =", 2, "'services' must be a string array [...] in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nservices = [\"Clock\",", 2, "unclosed 'services' array in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nservices = [\"Clock\"", 2, "expected ',' or ']' in 'services' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nservices = [123]", 2, "entries in 'services' must be non-empty strings in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nservices = [\"\"]", 2, "entries in 'services' must be non-empty strings in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\nservices = [\"Clock\" \"Net\"]", 2, "expected ',' or ']' in 'services' in 'coax.toml' at line 2");
+  #assert DMF_toml_fails("[packages.a]\npath = \"x\"\nservices = [\"9bad\"]", 1, "invalid service name in services for package 'a' in 'coax.toml' at line 1");
+  sym0: []string;
+  pkgs_tmp: [4]DMF_PkgEntry;
+  #assert DMF_parse_coax_toml(true, "[packages.a]\npath = \"x\"\nservices = [\"Clock\"]", "coax.toml", "/r", cli0, segs[..], rsyms[..], jscr[..], arena[..], pkgs_tmp[..], sym0).overflow;
+  // 64 services ok, 65th fails
+  svbuf: [2048]u8;
+  svw := [1]DMF_Buf.[DMF_Buf.{buf = svbuf[..]}];
+  DMF_b_str(svw[..], "[packages.a]\npath = \"x\"\nservices = [");
+  for i: 0..<64 {
+    if i > 0 { DMF_b_byte(svw[..], 44); }
+    DMF_b_str(svw[..], "\"Clock\"");
+  }
+  sv_close := svw[0].at;
+  DMF_b_str(svw[..], "]\n");
+  #assert DMF_toml_ok(cast(string)svbuf[0..<svw[0].at]);
+  svw[0].at = sv_close;
+  DMF_b_str(svw[..], ",\"Net\"]\n");
+  #assert DMF_toml_fails(cast(string)svbuf[0..<svw[0].at], 3, "too many services for package (limit 64) in 'coax.toml' at line 3");
+
+  // Root grants = [...] and [[grants]] + multiline + trailing comma + non-root rejection + capability admission + E0618 formatting
+  gtxt := "#c\nx=1\ngrants = [\n  {\n    via = [\"alpha\", \"beta\"],\n    services = [\"GpuSurface\", \"AudioInput\", \"GpuSurface\"],\n    allow_foreign = false,\n  },\n  {via=[\"alpha\",\"gamma\"],allow_foreign=true\n}\n]\n[packages]\nalpha = \"deps/alpha\"\n[[grants]]\nvia = [\"zeta\"]\nservices = [\"HostLink\"]\n[[grants]]\nvia = [\"omega\"]\nservices = []";
+  grants: [16]DMF_GrantEntry;
+  gitems: [64]string;
+  garena: [4096]u8;
+  gr := DMF_parse_grants(true, gtxt, "coax.toml", segs[..], garena[..], grants[..], gitems[..]);
+  #assert gr.ok && !gr.overflow && gr.grant_count == 4 && gr.item_count == 9;
+  #assert grants[0].via_count == 2 && grants[0].svc_count == 2 && !grants[0].allow_foreign;
+  #assert gitems[grants[0].via_offset] == "alpha" && gitems[grants[0].via_offset + 1] == "beta";
+  #assert gitems[grants[0].svc_offset] == "AudioInput" && gitems[grants[0].svc_offset + 1] == "GpuSurface";
+  #assert grants[1].via_count == 2 && grants[1].svc_count == 0 && grants[1].allow_foreign;
+  #assert grants[2].via_count == 1 && grants[2].svc_count == 1 && gitems[grants[2].via_offset] == "zeta";
+  #assert grants[3].via_count == 1 && grants[3].svc_count == 0 && gitems[grants[3].via_offset] == "omega";
+
+  // Flush [[grants]] before another section
+  #assert DMF_grants_ok(true, "[[grants]]\nvia = [\"a\"]\nservices = []\n[other]\nx = 1\n");
+  // Non-root coax.toml with no grants is ok, with grants or [[grants]] fails closed!
+  #assert DMF_grants_ok(false, "[packages]\na = \"deps/a\"\n");
+  #assert !DMF_grants_ok(true, "[]");
+  #assert !DMF_grants_fails(true, "[a]\nx = 1", 0, "");
+  #assert !DMF_grants_fails(true, "[]", 9, "malformed section header in 'coax.toml' at line 1");
+  #assert !DMF_grants_fails(true, "[]", 1, "wrong");
+  #assert DMF_grants_fails(false, "grants = [{ via = [\"a\"], services = [\"Clock\"] }]", 1, "package manifest cannot declare root-only 'grants' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(false, "[[grants]]\nvia = [\"a\"]", 1, "package manifest cannot declare root-only 'grants' in 'coax.toml' at line 1");
+
+  // Admission matrix: empty hop, @coax leaf, 1-hop package services, 1-hop root grant, 2-hop granted vs ungranted!
+  gs := grants[0..<gr.grant_count];
+  gi := gitems[0..<gr.item_count];
+  ps := pkgs[0..<sr.pkg_count];
+  psym := syms[0..<sr.sym_count];
+  hop0: []string;
+  #assert DMF_admit_pkg_capability(ps, psym, gs, gi, hop0, "Clock", false);
+  hop_coax := [2]string.["alpha", "coax"];
+  #assert DMF_admit_pkg_capability(ps, psym, gs, gi, hop_coax[..], "Clock", true);
+  hop_a := [1]string.["alpha"];
+  #assert DMF_admit_pkg_capability(ps, psym, gs, gi, hop_a[..], "Clock", false);
+  #assert !DMF_admit_pkg_capability(ps, psym, gs, gi, hop_a[..], "GpuSurface", false);
+  #assert !DMF_admit_pkg_capability(ps, psym, gs, gi, hop_a[..], "", true);
+  hop_z := [1]string.["zeta"];
+  #assert DMF_admit_pkg_capability(ps, psym, gs, gi, hop_z[..], "HostLink", false);
+  #assert !DMF_admit_pkg_capability(ps, psym, gs, gi, hop_z[..], "Clock", false);
+  // Transitive 2-hop alpha -> beta: Beta has direct AudioInput in [packages.beta], AND root grant via=["alpha","beta"] grants AudioInput & GpuSurface, NOT Clock!
+  hop_ab := [2]string.["alpha", "beta"];
+  #assert DMF_admit_pkg_capability(ps, psym, gs, gi, hop_ab[..], "AudioInput", false);
+  #assert DMF_admit_pkg_capability(ps, psym, gs, gi, hop_ab[..], "GpuSurface", false);
+  #assert !DMF_admit_pkg_capability(ps, psym, gs, gi, hop_ab[..], "Clock", false);
+  #assert !DMF_admit_pkg_capability(ps, psym, gs, gi, hop_ab[..], "", true);
+  // Unlisted 2-hop beta -> alpha and zeta -> beta (where hop[1]=="beta" matches grants[0][1]!)
+  hop_ba := [2]string.["beta", "alpha"];
+  #assert !DMF_admit_pkg_capability(ps, psym, gs, gi, hop_ba[..], "Clock", false);
+  hop_zb := [2]string.["zeta", "beta"];
+  #assert !DMF_admit_pkg_capability(ps, psym, gs, gi, hop_zb[..], "AudioInput", false);
+  // 2-hop foreign grant via=["alpha", "gamma"]
+  hop_ag := [2]string.["alpha", "gamma"];
+  #assert DMF_admit_pkg_capability(ps, psym, gs, gi, hop_ag[..], "", true);
+  // 1-hop allow_foreign on pkg
+  pkgs_fg := [1]DMF_PkgEntry.[DMF_PkgEntry.{name = "cwrap", dir = "/c", allow_foreign = true}];
+  hop_cw := [1]string.["cwrap"];
+  #assert DMF_admit_pkg_capability(pkgs_fg[..], psym, gs, gi, hop_cw[..], "", true);
+
+  // E0618 formatting & overflow
+  mb: [256]u8;
+  fb: [256]u8;
+  tiny: [4]u8;
+  f_svc := DMF_format_e0618(hop_ba[..], "Clock", false, mb[..], fb[..]);
+  #assert !f_svc.overflow;
+  #assert cast(string)mb[0..<f_svc.msg_len] == "package hop chain via = [\"beta\", \"alpha\"] is not granted #service capability 'Clock' by root coax.toml";
+  #assert cast(string)fb[0..<f_svc.fix_len] == "add { via = [\"beta\", \"alpha\"], services = [\"Clock\"] } to grants = [...] in workspace root coax.toml";
+  f_for := DMF_format_e0618(hop_ab[..], "", true, mb[..], fb[..]);
+  #assert !f_for.overflow;
+  #assert cast(string)mb[0..<f_for.msg_len] == "package hop chain via = [\"alpha\", \"beta\"] is not granted #foreign capability by root coax.toml";
+  #assert cast(string)fb[0..<f_for.fix_len] == "add { via = [\"alpha\", \"beta\"], allow_foreign = true } to grants = [...] in workspace root coax.toml";
+  #assert DMF_format_e0618(hop_ab[..], "Clock", false, tiny[..], fb[..]).overflow;
+  #assert DMF_format_e0618(hop_ab[..], "Clock", false, mb[..], tiny[..]).overflow;
+}
+
+#test "dmf_grants_error_and_limit_branches" {
+  #assert DMF_grants_fails(true, "[", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[]", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[[grants]", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[[grants", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[grants", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[[grants]] extra", 1, "malformed section header in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[grants]", 1, "'grants' must be grants = [...] or [[grants]] in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[[grants.sub]]", 1, "'grants' must be grants = [...] or [[grants]] in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[[grants]]\nservices = [\"Clock\"]", 1, "grant entry is missing required non-empty 'via = [...]' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[[grants]]\nservices = [\"Clock\"]\n[other]\nx = 1", 1, "grant entry is missing required non-empty 'via = [...]' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = []", 1, "grant entry is missing required non-empty 'via = [...]' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = [\"a\"] extra", 2, "unexpected trailing tokens in [[grants]] in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "= 1", 1, "malformed key in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "k", 1, "expected '=' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "k 1", 1, "expected '=' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "k = [1", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "k = 1 2", 1, "malformed value in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants.sub = []", 1, "duplicate or dotted 'grants' key in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = []\ngrants = []", 2, "duplicate or dotted 'grants' key in 'coax.toml' at line 2");
+  // grants key inside [other] section is ignored (not treated as root grants)
+  #assert DMF_grants_ok(true, "[other]\ngrants = \"ignored\"\n");
+  #assert DMF_grants_fails(true, "grants = {}", 1, "'grants' must be an array of inline tables [{ via = [...], services = [...] }] in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants =\n[]", 1, "'grants' must be an array of inline tables [{ via = [...], services = [...] }] in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants =", 1, "'grants' must be an array of inline tables [{ via = [...], services = [...] }] in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [", 1, "unclosed 'grants' array in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [123]", 1, "each entry in 'grants' must be an inline table { via = [...], services = [...] } in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [{ via = [\"a\"],", 1, "unclosed inline table in 'grants' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [{ via = [\"a\"]", 1, "expected ',' or '}' in 'grants' inline table in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [{ via = [\"a\"] services = [] }]", 1, "expected ',' or '}' in 'grants' inline table in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [{}]", 1, "grant entry is missing required non-empty 'via = [...]' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [{ services = [] }]", 1, "grant entry is missing required non-empty 'via = [...]' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [{ via = [\"a\"] }", 1, "expected ',' or ']' in 'grants' array in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [{ via = [\"a\"] } { via = [\"b\"] }]", 1, "expected ',' or ']' in 'grants' array in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "grants = [] extra", 1, "unexpected trailing tokens after 'grants' in 'coax.toml' at line 1");
+
+  // Field-level errors inside grant entry
+  #assert DMF_grants_fails(true, "[[grants]]\n= 1", 2, "expected key in grant entry in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia\n= [\"a\"]", 2, "expected '=' after 'via' in grant entry in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia =\n[\"a\"]", 2, "'via' must be a string array [...] in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia [\"a\"]", 2, "expected '=' after 'via' in grant entry in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia", 2, "expected '=' after 'via' in grant entry in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = [\"a\"]\nvia = [\"b\"]", 3, "duplicate 'via' key in grant entry in 'coax.toml' at line 3");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = \"a\"", 2, "'via' must be a string array [...] in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia =", 2, "'via' must be a string array [...] in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = [\"a\",", 2, "unclosed 'via' array in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = [123]", 2, "entries in 'via' must be non-empty strings in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = [\"\"]", 2, "entries in 'via' must be non-empty strings in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = [\"Bad\"]", 2, "entries in grant 'via' must be valid package names in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = [\"a\" \"b\"]", 2, "expected ',' or ']' in 'via' in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = [\"a\"]\nservices = []\nservices = []", 4, "duplicate 'services' key in grant entry in 'coax.toml' at line 4");
+  #assert DMF_grants_fails(true, "[[grants]]\nservices = \"Clock\"", 2, "'services' must be a string array [...] in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nservices =", 2, "'services' must be a string array [...] in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nservices = [\"Clock\",", 2, "unclosed 'services' array in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nservices = [1]", 2, "entries in 'services' must be non-empty strings in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nservices = [\"Clock\" \"Net\"]", 2, "expected ',' or ']' in 'services' in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nvia = [\"a\"]\nservices = [\"9bad\"]", 1, "invalid service name in grant 'services' in 'coax.toml' at line 1");
+  #assert DMF_grants_fails(true, "[[grants]]\nallow_foreign = true\nallow_foreign = false", 3, "duplicate 'allow_foreign' key in grant entry in 'coax.toml' at line 3");
+  #assert DMF_grants_fails(true, "[[grants]]\nallow_foreign = \"true\"", 2, "'allow_foreign' in grant entry must be true or false in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nallow_foreign = 'true'", 2, "'allow_foreign' in grant entry must be true or false in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nallow_foreign = maybe", 2, "'allow_foreign' in grant entry must be true or false in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nallow_foreign =", 2, "'allow_foreign' in grant entry must be true or false in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "[[grants]]\nbogus = 1", 2, "unknown key 'bogus' in grant entry (expected via, services, or allow_foreign) in 'coax.toml' at line 2");
+  #assert DMF_grants_fails(true, "grants = [{ bogus = 1 }]", 1, "unknown key 'bogus' in grant entry (expected via, services, or allow_foreign) in 'coax.toml' at line 1");
+  // Depth 32 vs 33 (with inner comma so return-true mutant fails!) in DMF_parse_grants
+  gd32: [128]u8;
+  gw32 := [1]DMF_Buf.[DMF_Buf.{buf = gd32[..]}];
+  DMF_b_str(gw32[..], "x = ");
+  for _: 0..<32 { DMF_b_byte(gw32[..], 91); }
+  DMF_b_byte(gw32[..], 49);
+  for _: 0..<32 { DMF_b_byte(gw32[..], 93); }
+  #assert DMF_grants_ok(true, cast(string)gd32[0..<gw32[0].at]);
+  gd33: [128]u8;
+  gw33 := [1]DMF_Buf.[DMF_Buf.{buf = gd33[..]}];
+  DMF_b_str(gw33[..], "x = ");
+  for _: 0..<33 { DMF_b_byte(gw33[..], 91); }
+  DMF_b_byte(gw33[..], 44);
+  for _: 0..<33 { DMF_b_byte(gw33[..], 93); }
+  #assert DMF_grants_fails(true, cast(string)gd33[0..<gw33[0].at], 1, "malformed value in 'coax.toml' at line 1");
+
+  // Limits & overflows: 16 vs 17 hops, 64 vs 65 services, 128 vs 129 grants, and slice capacities
+  hbuf: [512]u8;
+  hw := [1]DMF_Buf.[DMF_Buf.{buf = hbuf[..]}];
+  DMF_b_str(hw[..], "[[grants]]\nvia = [");
+  for i: 0..<16 { if i > 0 { DMF_b_byte(hw[..], 44); } DMF_b_str(hw[..], "\"a\""); }
+  hc := hw[0].at;
+  DMF_b_str(hw[..], "]\n");
+  #assert DMF_grants_ok(true, cast(string)hbuf[0..<hw[0].at]);
+  hw[0].at = hc;
+  DMF_b_str(hw[..], ",\"b\"]\n");
+  #assert DMF_grants_fails(true, cast(string)hbuf[0..<hw[0].at], 2, "too many hops in grant 'via' (limit 16) in 'coax.toml' at line 2");
+
+  gsbuf: [1024]u8;
+  gsw := [1]DMF_Buf.[DMF_Buf.{buf = gsbuf[..]}];
+  DMF_b_str(gsw[..], "[[grants]]\nvia = [\"a\"]\nservices = [");
+  for i: 0..<64 { if i > 0 { DMF_b_byte(gsw[..], 44); } DMF_b_str(gsw[..], "\"S\""); }
+  gsc := gsw[0].at;
+  DMF_b_str(gsw[..], "]\n");
+  #assert DMF_grants_ok(true, cast(string)gsbuf[0..<gsw[0].at]);
+  gsw[0].at = gsc;
+  DMF_b_str(gsw[..], ",\"T\"]\n");
+  #assert DMF_grants_fails(true, cast(string)gsbuf[0..<gsw[0].at], 3, "too many services in grant entry (limit 64) in 'coax.toml' at line 3");
+
+  g128: [4096]u8;
+  gw := [1]DMF_Buf.[DMF_Buf.{buf = g128[..]}];
+  DMF_b_str(gw[..], "grants = [");
+  for i: 0..<128 { if i > 0 { DMF_b_byte(gw[..], 44); } DMF_b_str(gw[..], "{via=[\"a\"]}"); }
+  gc := gw[0].at;
+  DMF_b_str(gw[..], "]\n");
+  segs: [64]string;
+  arena: [4096]u8;
+  grants200: [200]DMF_GrantEntry;
+  items200: [200]string;
+  #assert DMF_parse_grants(true, cast(string)g128[0..<gw[0].at], "coax.toml", segs[..], arena[..], grants200[..], items200[..]).grant_count == 128;
+  gw[0].at = gc;
+  DMF_b_str(gw[..], ",{via=[\"a\"]}]\n");
+  r129 := DMF_parse_grants(true, cast(string)g128[0..<gw[0].at], "coax.toml", segs[..], arena[..], grants200[..], items200[..]);
+  #assert !r129.ok && r129.err_msg == "too many grants (limit 128) in 'coax.toml' at line 1";
+
+  g0: []DMF_GrantEntry;
+  it0: []string;
+  it1: [1]string;
+  ar4: [4]u8;
+  #assert DMF_parse_grants(true, "[a] bad", "coax.toml", segs[..], ar4[..], grants200[..], items200[..]).overflow;
+  #assert DMF_parse_grants(true, "grants = [{via=[\"a\"]}]", "coax.toml", segs[..], arena[..], g0, items200[..]).overflow;
+  #assert DMF_parse_grants(true, "grants = [{via=[\"a\"]}]", "coax.toml", segs[..], arena[..], grants200[..], it0).overflow;
+  #assert DMF_parse_grants(true, "grants = [{via=[\"a\"]}]", "coax.toml", segs[..], arena[..], grants200[..], it1[..]).ok;
+  #assert DMF_parse_grants(true, "grants = [{via=[\"a\"],services=[\"Clock\"]}]", "coax.toml", segs[..], arena[..], grants200[..], it1[..]).overflow;
 }

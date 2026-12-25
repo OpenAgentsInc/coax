@@ -1,0 +1,3913 @@
+// Host token-stream lowering for Effect-in-Coax (#15078).
+// Lowers #service, #layer, #provide, #must_consume, #move, #fails, ok/err/?/try!,
+// scalar `where` refinements + 1-byte Option niches, and #budget(...) into baseline
+// Stage-0 PS_Token streams while recording EFS_State for #authority EFS_admit_graph.
+
+EFL_TK_EOF      :: cast(u32)0;
+EFL_TK_IDENT    :: cast(u32)1;
+EFL_TK_KW       :: cast(u32)2;
+EFL_TK_INT      :: cast(u32)3;
+EFL_TK_STR      :: cast(u32)5;
+EFL_TK_DIR      :: cast(u32)6;
+EFL_TK_ANN      :: cast(u32)7;
+EFL_TK_LPAREN   :: cast(u32)8;
+EFL_TK_RPAREN   :: cast(u32)9;
+EFL_TK_LBRACE   :: cast(u32)10;
+EFL_TK_RBRACE   :: cast(u32)11;
+EFL_TK_LBRACK   :: cast(u32)12;
+EFL_TK_RBRACK   :: cast(u32)13;
+EFL_TK_COMMA    :: cast(u32)14;
+EFL_TK_SEMI     :: cast(u32)15;
+EFL_TK_COLON    :: cast(u32)16;
+EFL_TK_COLON2   :: cast(u32)17;
+EFL_TK_COLONEQ  :: cast(u32)18;
+EFL_TK_ARROW    :: cast(u32)19;
+EFL_TK_DOT      :: cast(u32)20;
+EFL_TK_DOTDOT   :: cast(u32)21;
+EFL_TK_EQ       :: cast(u32)23;
+EFL_TK_MINUS    :: cast(u32)35;
+EFL_TK_PIPE     :: cast(u32)40;
+EFL_TK_EQEQ     :: cast(u32)44;
+EFL_TK_NOTEQ    :: cast(u32)45;
+EFL_TK_LT       :: cast(u32)46;
+EFL_TK_LE       :: cast(u32)47;
+EFL_TK_GT       :: cast(u32)48;
+EFL_TK_GE       :: cast(u32)49;
+EFL_TK_ANDAND   :: cast(u32)50;
+EFL_TK_BANG     :: cast(u32)52;
+EFL_TK_DOLLAR   :: cast(u32)53;
+EFL_TK_QUESTION :: cast(u32)54;
+
+EFL_LocalBind :: struct {
+  name: string;
+  ty: string;
+}
+
+EFL_StructField :: struct {
+  sname: string;
+  fname: string;
+  ftype: string;
+}
+
+EFL_ProcParam :: struct {
+  pname: string;
+  pidx: int;
+  ptype: string;
+}
+
+EFL_ScopeCtx :: struct {
+  in_proc: bool;
+  proc_idx: int = -1;
+  spec_depth: int;
+  ret_type: string;
+  ret_tok_s: int = -1;
+  ret_tok_e: int = -1;
+  ret_is_void: bool;
+  has_fails: bool;
+  fails_type: string;
+  fails_union_idx: int = -1;
+  prov_active: bool;
+  prov_tag: string;
+  prov_cnt: int;
+  prov_svc: [16]int;
+  prov_layer: [16]int;
+  prov_inh: [16]bool;
+  prov_var: [68]string;
+  layer_self_active: bool;
+  layer_idx: int = -1;
+  locals: [68]EFL_LocalBind;
+  local_cnt: int;
+  spec_procs: [128]int;
+  spec_proc_cnt: int;
+}
+
+EFL_PendingSpec :: struct {
+  is_layer_meth: bool;
+  li: int;
+  lmi: int;
+  pi: int;
+  is_synth: bool;
+  ctx: EFL_ScopeCtx;
+}
+
+EFL_TypeEnv :: struct {
+  sfields: [192]EFL_StructField;
+  sf_cnt: int;
+  pparams: [384]EFL_ProcParam;
+  pp_cnt: int;
+  pend: [96]EFL_PendingSpec;
+  pend_head: int;
+  pend_tail: int;
+  in_spec_drain: bool;
+  sw_seq: int;
+}
+
+EFL_LowerRes :: struct {
+  ok: bool;
+  tok_cnt: int;
+  diag_cnt: int;
+  overflow: bool;
+}
+
+EFL_err :: (st: [] EFS_State, loc: AG_Loc, code: string, msg: string, fix: string) #effects(reads, writes, traps) {
+  if !st[0].has_diag {
+    st[0].has_diag = true;
+    st[0].diag_loc = loc;
+    st[0].diag_code = code;
+    st[0].diag_msg = msg;
+    st[0].diag_fix = fix;
+  }
+}
+
+EFL_ag_loc :: (l: PS_Loc) -> AG_Loc #pure {
+  return AG_Loc.{line = l.line, column = l.column, offset = l.offset};
+}
+
+EFL_tok :: (kind: u32, text: string, loc: PS_Loc) -> PS_Token #pure {
+  return PS_Token.{kind = kind, text = text, loc = loc, raw_count = text.count};
+}
+
+EFL_int_tok :: (val: u64, text: string, loc: PS_Loc) -> PS_Token #pure {
+  return PS_Token.{kind = EFL_TK_INT, text = text, loc = loc, value = val, raw_count = text.count};
+}
+
+EFL_strip_spec_suffix :: (cname: string) -> string #effects(reads, traps) {
+  n := cname.count;
+  if n < 4 { return cname; }
+  d := n;
+  while d > 0 && cname[d - 1] >= '0' && cname[d - 1] <= '9' {
+    d -= 1;
+  }
+  if d < n && d >= 3 && cname[d - 1] == 'p' && cname[d - 2] == '_' && cname[d - 3] == '_' {
+    return cname[0 ..< d - 3];
+  }
+  return cname;
+}
+
+EFL_is_type_prefix_kw :: (txt: string) -> bool #effects(reads) {
+  return txt == "cast" || txt == "size_of" || txt == "align_of" || txt == "type_of";
+}
+
+// Returns true when `toks[q_idx]` (`?`) is an optional type suffix `T?` rather than postfix `expr?`.
+EFL_is_type_question :: (toks: [] const PS_Token, q_idx: int) -> bool #effects(reads, traps) {
+  if q_idx <= 0 || q_idx >= toks.count { return true; }
+  if q_idx + 1 < toks.count && toks[q_idx + 1].kind == EFL_TK_EQ { return true; }
+  p := q_idx - 1;
+  guard := 0;
+  while p >= 0 && guard < 128 {
+    guard += 1;
+    k := toks[p].kind;
+    if k == EFL_TK_RPAREN || k == EFL_TK_RBRACK {
+      open_k := ifx k == EFL_TK_RPAREN then EFL_TK_LPAREN else EFL_TK_LBRACK;
+      depth := 1;
+      p -= 1;
+      while p >= 0 && depth > 0 {
+        if toks[p].kind == k { depth += 1; }
+        else if toks[p].kind == open_k { depth -= 1; }
+        p -= 1;
+      }
+      continue;
+    }
+    if k == EFL_TK_IDENT || k == EFL_TK_DOT || k == EFL_TK_DOLLAR || k == cast(u32)36 ||
+       (k == EFL_TK_KW && toks[p].text == "const") {
+      p -= 1;
+      continue;
+    }
+    break;
+  }
+  if p < 0 { return true; }
+  pk := toks[p].kind;
+  if pk == EFL_TK_COLON || pk == EFL_TK_ARROW || pk == EFL_TK_COLON2 || pk == EFL_TK_PIPE {
+    return true;
+  }
+  if pk == EFL_TK_LPAREN || pk == EFL_TK_COMMA {
+    // Find enclosing '(' to see if this is `size_of(T?)` / `cast(T?)` / `UpperGeneric(T?)` vs `fn(call()?)`
+    lp := p;
+    if pk == EFL_TK_COMMA {
+      dp := 0;
+      while lp >= 0 {
+        if toks[lp].kind == EFL_TK_RPAREN { dp += 1; }
+        else if toks[lp].kind == EFL_TK_LPAREN {
+          if dp == 0 { break; }
+          dp -= 1;
+        }
+        lp -= 1;
+      }
+    }
+    if lp > 0 {
+      hk := toks[lp - 1].kind;
+      ht := toks[lp - 1].text;
+      if EFL_is_type_prefix_kw(ht) || (hk == EFL_TK_IDENT && EFS_is_upper_ident(ht)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+EFL_has_syntax :: (toks: [] const PS_Token) -> bool #effects(reads, traps) {
+  n := toks.count;
+  for i: 0..<n {
+    t := toks[i];
+    if t.kind == EFL_TK_DIR {
+      if EFS_is_efs_directive(t.text) { return true; }
+      if t.text == "effects" && i + 2 < n && toks[i + 1].kind == EFL_TK_LPAREN {
+        j := i + 2;
+        while j < n && toks[j].kind != EFL_TK_RPAREN && toks[j].kind != EFL_TK_EOF {
+          if toks[j].kind == EFL_TK_IDENT && EFS_is_upper_ident(toks[j].text) { return true; }
+          j += 1;
+        }
+      }
+    } else if t.kind == EFL_TK_IDENT && t.text == "where" && i >= 3 &&
+              toks[i - 2].kind == EFL_TK_COLON2 && toks[i - 3].kind == EFL_TK_IDENT {
+      return true;
+    } else if t.kind == EFL_TK_KW && t.text == "try" && i + 1 < n && toks[i + 1].kind == EFL_TK_BANG {
+      return true;
+    } else if t.kind == EFL_TK_QUESTION && i >= 1 &&
+              (toks[i - 1].kind == EFL_TK_RPAREN || toks[i - 1].kind == EFL_TK_RBRACK) &&
+              !EFL_is_type_question(toks, i) {
+      return true;
+    }
+  }
+  return false;
+}
+
+EFL_TextBuf :: struct {
+  buf: [] u8;
+  st:  [] int;
+}
+
+EFL_put_str :: (w: EFL_TextBuf, s: string) -> string #effects(reads, writes, traps) {
+  start := w.st[0];
+  if s.count > w.buf.count - start {
+    w.st[1] = 1;
+    return "";
+  }
+  for i: 0..<s.count { w.buf[start + i] = s[i]; }
+  w.st[0] = start + s.count;
+  return cast(string)w.buf[start..<w.st[0]];
+}
+
+EFL_cat2 :: (w: EFL_TextBuf, a: string, b: string) -> string #effects(reads, writes, traps) {
+  start := w.st[0];
+  _ = EFL_put_str(w, a);
+  _ = EFL_put_str(w, b);
+  if w.st[1] != 0 { return ""; }
+  return cast(string)w.buf[start..<w.st[0]];
+}
+
+EFL_cat3 :: (w: EFL_TextBuf, a: string, b: string, c: string) -> string #effects(reads, writes, traps) {
+  start := w.st[0];
+  _ = EFL_put_str(w, a);
+  _ = EFL_put_str(w, b);
+  _ = EFL_put_str(w, c);
+  if w.st[1] != 0 { return ""; }
+  return cast(string)w.buf[start..<w.st[0]];
+}
+
+EFL_cat4 :: (w: EFL_TextBuf, a: string, b: string, c: string, d: string) -> string #effects(reads, writes, traps) {
+  start := w.st[0];
+  _ = EFL_put_str(w, a);
+  _ = EFL_put_str(w, b);
+  _ = EFL_put_str(w, c);
+  _ = EFL_put_str(w, d);
+  if w.st[1] != 0 { return ""; }
+  return cast(string)w.buf[start..<w.st[0]];
+}
+
+EFL_u64_str :: (w: EFL_TextBuf, val: u64) -> string #effects(reads, writes, traps) {
+  tmp: [24]u8;
+  if val == 0 { return EFL_put_str(w, "0"); }
+  v := val;
+  n := 0;
+  while v > 0 {
+    tmp[n] = cast(u8)(48 + cast(int)(v % 10));
+    v /= 10;
+    n += 1;
+  }
+  start := w.st[0];
+  if n > w.buf.count - start {
+    w.st[1] = 1;
+    return "";
+  }
+  for i: 0..<n { w.buf[start + i] = tmp[n - 1 - i]; }
+  w.st[0] = start + n;
+  return cast(string)w.buf[start..<w.st[0]];
+}
+
+EFL_EmitBuf :: struct {
+  ints:    [] int;
+  buf:     [] u8;
+  pos:     [] int;
+  tok_cap: int;
+}
+
+EFL_put_raw_tok :: (out: EFL_EmitBuf, slot: int, ovf: [] bool, t: PS_Token) #effects(reads, writes, traps) {
+  if slot < 0 || slot >= out.tok_cap || (slot + 1) * 9 > out.ints.count {
+    ovf[0] = true;
+    return;
+  }
+  toff := out.pos[0];
+  tlen := t.text.count;
+  if tlen > out.buf.count - toff {
+    ovf[0] = true;
+    return;
+  }
+  for k: 0..<tlen { out.buf[toff + k] = t.text[k]; }
+  out.pos[0] = toff + tlen;
+  b := slot * 9;
+  out.ints[b + 0] = cast(int)t.kind;
+  out.ints[b + 1] = toff;
+  out.ints[b + 2] = tlen;
+  out.ints[b + 3] = cast,trunc(int)t.value;
+  out.ints[b + 4] = t.loc.line;
+  out.ints[b + 5] = t.loc.column;
+  out.ints[b + 6] = t.loc.offset;
+  out.ints[b + 7] = cast,trunc(int)f64_bits(t.floating);
+  out.ints[b + 8] = t.width;
+}
+
+EFL_out_kind :: (out: EFL_EmitBuf, slot: int) -> u32 #effects(reads, traps) {
+  return cast(u32)out.ints[slot * 9 + 0];
+}
+
+EFL_out_text :: (out: EFL_EmitBuf, slot: int) -> string #effects(reads, traps) {
+  toff := out.ints[slot * 9 + 1];
+  tlen := out.ints[slot * 9 + 2];
+  return cast(string)out.buf[toff ..< toff + tlen];
+}
+
+EFL_copy_raw_slot :: (out: EFL_EmitBuf, dst_slot: int, src_slot: int) #effects(reads, writes, traps) {
+  db := dst_slot * 9;
+  sb := src_slot * 9;
+  for k: 0..<9 { out.ints[db + k] = out.ints[sb + k]; }
+}
+
+EFL_emit_tok :: (out: EFL_EmitBuf, cnt: [] int, ovf: [] bool, t: PS_Token) #effects(reads, writes, traps) {
+  if cnt[0] >= out.tok_cap { ovf[0] = true; return; }
+  EFL_put_raw_tok(out, cnt[0], ovf, t);
+  cnt[0] += 1;
+}
+
+EFL_emit_kt :: (out: EFL_EmitBuf, cnt: [] int, ovf: [] bool, kind: u32, text: string, loc: PS_Loc) #effects(reads, writes, traps) {
+  if cnt[0] >= out.tok_cap { ovf[0] = true; return; }
+  EFL_put_raw_tok(out, cnt[0], ovf, PS_Token.{kind = kind, text = text, loc = loc, raw_count = text.count});
+  cnt[0] += 1;
+}
+
+EFL_emit_kt2 :: (out: EFL_EmitBuf, cnt: [] int, ovf: [] bool, k0: u32, t0: string, k1: u32, t1: string, loc: PS_Loc) #effects(reads, writes, traps) {
+  ks := [2]u32.[k0, k1];
+  ts := [2]string.[t0, t1];
+  for m: 0..<2 {
+    if cnt[0] >= out.tok_cap { ovf[0] = true; return; }
+    EFL_put_raw_tok(out, cnt[0], ovf, PS_Token.{kind = ks[m], text = ts[m], loc = loc, raw_count = ts[m].count});
+    cnt[0] += 1;
+  }
+}
+
+EFL_emit_kt4 :: (out: EFL_EmitBuf, cnt: [] int, ovf: [] bool, k0: u32, t0: string, k1: u32, t1: string, k2: u32, t2: string, k3: u32, t3: string, loc: PS_Loc) #effects(reads, writes, traps) {
+  ks := [4]u32.[k0, k1, k2, k3];
+  ts := [4]string.[t0, t1, t2, t3];
+  for m: 0..<4 {
+    if cnt[0] >= out.tok_cap { ovf[0] = true; return; }
+    EFL_put_raw_tok(out, cnt[0], ovf, PS_Token.{kind = ks[m], text = ts[m], loc = loc, raw_count = ts[m].count});
+    cnt[0] += 1;
+  }
+}
+
+EFL_emit_signed_int :: (out: EFL_EmitBuf, cnt: [] int, ovf: [] bool, w: EFL_TextBuf, val: s64, loc: PS_Loc) #effects(reads, writes, traps) {
+  if val == (-9223372036854775807 - 1) {
+    EFL_emit_kt2(out, cnt, ovf, EFL_TK_LPAREN, "(", EFL_TK_MINUS, "-", loc);
+    EFL_emit_tok(out, cnt, ovf, EFL_int_tok(9223372036854775807, "9223372036854775807", loc));
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_MINUS, "-", loc);
+    EFL_emit_tok(out, cnt, ovf, EFL_int_tok(1, "1", loc));
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_RPAREN, ")", loc);
+  } else if val < 0 {
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_MINUS, "-", loc);
+    mag := cast(u64)(-val);
+    EFL_emit_tok(out, cnt, ovf, EFL_int_tok(mag, EFL_u64_str(w, mag), loc));
+  } else {
+    mag := cast(u64)val;
+    EFL_emit_tok(out, cnt, ovf, EFL_int_tok(mag, EFL_u64_str(w, mag), loc));
+  }
+}
+
+EFL_match_delim :: (toks: [] const PS_Token, open_at: int, open_k: u32, close_k: u32) -> int #effects(reads, traps) {
+  depth := 0;
+  i := open_at;
+  while i < toks.count && toks[i].kind != EFL_TK_EOF {
+    if toks[i].kind == open_k { depth += 1; }
+    else if toks[i].kind == close_k {
+      depth -= 1;
+      if depth == 0 { return i; }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+EFL_parse_signed_lit :: (toks: [] const PS_Token, pos: int, next_out: [] int, val_out: [] s64) -> bool #effects(reads, writes, traps) {
+  if pos + 1 < toks.count && toks[pos].kind == EFL_TK_MINUS && toks[pos + 1].kind == EFL_TK_INT {
+    v := toks[pos + 1].value;
+    if v > cast(u64)9223372036854775808 { return false; }
+    val_out[0] = ifx v == cast(u64)9223372036854775808 then (-9223372036854775807 - 1) else -cast(s64)v;
+    next_out[0] = pos + 2;
+    return true;
+  }
+  if pos < toks.count && toks[pos].kind == EFL_TK_INT {
+    v := toks[pos].value;
+    if v > cast(u64)9223372036854775807 { return false; }
+    val_out[0] = cast(s64)v;
+    next_out[0] = pos + 1;
+    return true;
+  }
+  return false;
+}
+
+EFL_parse_where_bounds :: (toks: [] const PS_Token, from: int, to: int, min_t: s64, max_t: s64, lo_out: [] s64, hi_out: [] s64) -> bool #effects(reads, writes, traps) {
+  lo := min_t;
+  hi := max_t;
+  seen := false;
+  i := from;
+  while i < to {
+    if i + 2 >= to || toks[i].kind != EFL_TK_IDENT || toks[i].text != "self" { return false; }
+    op := toks[i + 1].kind;
+    nx: [1]int; val: [1]s64;
+    if !EFL_parse_signed_lit(toks, i + 2, nx[..], val[..]) || nx[0] > to { return false; }
+    v := val[0];
+    if op == EFL_TK_GE { if v > lo { lo = v; } }
+    else if op == EFL_TK_GT { if v == max_t { return false; } if v + 1 > lo { lo = v + 1; } }
+    else if op == EFL_TK_LE { if v < hi { hi = v; } }
+    else if op == EFL_TK_LT { if v == min_t { return false; } if v - 1 < hi { hi = v - 1; } }
+    else { return false; }
+    seen = true;
+    i = nx[0];
+    if i < to {
+      if toks[i].kind != EFL_TK_ANDAND { return false; }
+      i += 1;
+      if i >= to { return false; }
+    }
+  }
+  if !seen || lo < min_t || hi > max_t || lo > hi { return false; }
+  lo_out[0] = lo;
+  hi_out[0] = hi;
+  return true;
+}
+
+EFL_find_svc_method :: (st: [] const EFS_State, svc_idx: int, mname: string) -> int #effects(reads, traps) {
+  sv := st[0].services[svc_idx];
+  for i: 0..<sv.method_cnt {
+    mi := sv.method_off + i;
+    if st[0].methods[mi].name == mname { return mi; }
+  }
+  return -1;
+}
+
+EFL_find_layer :: (st: [] const EFS_State, name: string) -> int #effects(reads, traps) {
+  for i: 0..<st[0].layer_cnt {
+    if st[0].layers[i].name == name { return i; }
+  }
+  return -1;
+}
+
+EFL_find_refine :: (st: [] const EFS_State, name: string) -> int #effects(reads, traps) {
+  for i: 0..<st[0].ref_cnt {
+    if st[0].refines[i].name == name { return i; }
+  }
+  return -1;
+}
+
+EFL_record_svc_use :: (st: [] EFS_State, loc: AG_Loc, svc_name: string) #effects(reads, writes, traps) {
+  if st[0].svc_use_cnt < 256 {
+    st[0].svc_uses[st[0].svc_use_cnt] = EFS_PkgSvcUse.{loc = loc, svc_name = svc_name};
+    st[0].svc_use_cnt += 1;
+  }
+}
+
+EFL_intern_fails_union :: (st: [] EFS_State, w: EFL_TextBuf, arms: [] const string) -> int #effects(reads, writes, traps) {
+  for i: 0..<st[0].union_cnt {
+    u := st[0].unions[i];
+    if u.arm_cnt == arms.count {
+      same := true;
+      for k: 0..<arms.count { if st[0].union_arms[u.arm_off + k] != arms[k] { same = false; break; } }
+      if same { return i; }
+    }
+  }
+  if st[0].union_cnt >= EFS_MAX_UNIONS || st[0].union_arm_cnt + arms.count > 256 { w.st[1] = 1; return -1; }
+  start := w.st[0];
+  _ = EFL_put_str(w, "__Fails");
+  for k: 0..<arms.count { _ = EFL_put_str(w, "_"); _ = EFL_put_str(w, arms[k]); }
+  if w.st[1] != 0 { return -1; }
+  uname := cast(string)w.buf[start..<w.st[0]];
+  idx := st[0].union_cnt;
+  aoff := st[0].union_arm_cnt;
+  for k: 0..<arms.count { st[0].union_arms[aoff + k] = arms[k]; }
+  st[0].union_arm_cnt = aoff + arms.count;
+  st[0].unions[idx] = EFS_FailsUnion.{name = uname, arm_off = aoff, arm_cnt = arms.count};
+  st[0].union_cnt += 1;
+  return idx;
+}
+
+EFL_parse_effects_clause :: (
+  st: [] EFS_State, toks: [] const PS_Token, lparen: int, rparen: int,
+  w: EFL_TextBuf,
+  builtin_out: [] u32, svc_out: [] u64
+) -> bool #effects(reads, writes, traps) {
+  bm: u32 = 0;
+  sm: u64 = 0;
+  i := lparen + 1;
+  while i < rparen {
+    t := toks[i];
+    if t.kind != EFL_TK_IDENT && !(t.kind == EFL_TK_KW && t.text == "pure") {
+      EFL_err(st, EFL_ag_loc(t.loc), "E0963", "expected effect or #service capability name in #effects(...)", "");
+      return false;
+    }
+    eb := EC_name(t.text);
+    if eb >= 0 {
+      bm |= cast(u32)eb;
+    } else {
+      si := EFS_find_service(st, t.text);
+      if si < 0 {
+        EFL_err(st, EFL_ag_loc(t.loc), "E0963", EFL_cat3(w, "unknown capability '", t.text, "' in #effects(...)"), "declare a #service or use a built-in language effect");
+        return false;
+      }
+      sm |= (cast(u64)1 << cast(u64)si);
+    }
+    i += 1;
+    if i < rparen {
+      if toks[i].kind != EFL_TK_COMMA {
+        EFL_err(st, EFL_ag_loc(toks[i].loc), "E0963", "expected ',' between capability names in #effects(...)", "");
+        return false;
+      }
+      i += 1;
+    }
+  }
+  builtin_out[0] = bm;
+  svc_out[0] = sm;
+  return true;
+}
+
+EFL_parse_fails_clause :: (
+  st: [] EFS_State, toks: [] const PS_Token, lparen: int, rparen: int,
+  w: EFL_TextBuf,
+  type_out: [] string, union_idx_out: [] int
+) -> bool #effects(reads, writes, traps) {
+  arms: [8]string;
+  acnt := 0;
+  i := lparen + 1;
+  while i < rparen {
+    if toks[i].kind != EFL_TK_IDENT || acnt >= EFS_MAX_ARMS {
+      EFL_err(st, EFL_ag_loc(toks[i].loc), "E0963", "expected error type name in #fails(...)", "write #fails(ErrA) or #fails(ErrA | ErrB)");
+      return false;
+    }
+    arms[acnt] = toks[i].text;
+    acnt += 1;
+    i += 1;
+    if i < rparen {
+      if toks[i].kind != EFL_TK_PIPE {
+        EFL_err(st, EFL_ag_loc(toks[i].loc), "E0963", "expected '|' between error types in #fails(...)", "");
+        return false;
+      }
+      i += 1;
+      if i >= rparen {
+        EFL_err(st, EFL_ag_loc(toks[lparen].loc), "E0963", "trailing '|' in #fails(...)", "");
+        return false;
+      }
+    }
+  }
+  if acnt == 0 {
+    EFL_err(st, EFL_ag_loc(toks[lparen].loc), "E0963", "#fails(...) requires at least one error type", "");
+    return false;
+  }
+  if acnt == 1 {
+    type_out[0] = arms[0];
+    union_idx_out[0] = -1;
+    return true;
+  }
+  ui := EFL_intern_fails_union(st, w, arms[0..<acnt]);
+  if ui < 0 { return false; }
+  type_out[0] = st[0].unions[ui].name;
+  union_idx_out[0] = ui;
+  return true;
+}
+
+EFL_parse_budget_clause :: (
+  st: [] EFS_State, toks: [] const PS_Token, dir_loc: AG_Loc, lparen: int, rparen: int,
+  w: EFL_TextBuf,
+  no_heap_out: [] bool, no_copy_out: [] bool, has_sb_out: [] bool, sb_out: [] s64
+) -> bool #effects(reads, writes, traps) {
+  if rparen <= lparen + 1 {
+    EFL_err(st, dir_loc, "E0959", "#budget(...) requires at least one constraint", "use heap_allocs = 0, copies = 0, or stack_bytes = N");
+    return false;
+  }
+  i := lparen + 1;
+  while i < rparen {
+    if i + 2 >= rparen || toks[i].kind != EFL_TK_IDENT || toks[i + 1].kind != EFL_TK_EQ || toks[i + 2].kind != EFL_TK_INT {
+      EFL_err(st, EFL_ag_loc(toks[i].loc), "E0959", "malformed #budget(...) entry (expected key = integer)", "use heap_allocs = 0, copies = 0, or stack_bytes = N");
+      return false;
+    }
+    rc := EFS_validate_budget_kv(toks[i].text, toks[i + 2].value, no_heap_out, no_copy_out, has_sb_out, sb_out);
+    if rc == 1 { EFL_err(st, EFL_ag_loc(toks[i + 2].loc), "E0959", "#budget(heap_allocs = ...) only supports heap_allocs = 0", ""); return false; }
+    if rc == 2 { EFL_err(st, EFL_ag_loc(toks[i + 2].loc), "E0959", "#budget(copies = ...) only supports copies = 0", ""); return false; }
+    if rc == 3 { EFL_err(st, EFL_ag_loc(toks[i + 2].loc), "E0959", "#budget(stack_bytes = N) requires 1 <= N <= 2147483647", ""); return false; }
+    if rc != 0 { EFL_err(st, EFL_ag_loc(toks[i].loc), "E0959", EFL_cat3(w, "unknown #budget key '", toks[i].text, "'"), "use heap_allocs, copies, or stack_bytes"); return false; }
+    i += 3;
+    if i < rparen {
+      if toks[i].kind != EFL_TK_COMMA {
+        EFL_err(st, EFL_ag_loc(toks[i].loc), "E0959", "expected ',' between #budget(...) constraints", "");
+        return false;
+      }
+      i += 1;
+    }
+  }
+  return true;
+}
+
+EFL_in_skipped_decl :: (st: [] const EFS_State, idx: int) -> int #effects(reads, traps) {
+  for s: 0..<st[0].svc_cnt {
+    if idx >= st[0].services[s].decl_start && idx < st[0].services[s].decl_end { return st[0].services[s].decl_end; }
+  }
+  for r: 0..<st[0].ref_cnt {
+    if idx >= st[0].refines[r].decl_start && idx < st[0].refines[r].decl_end { return st[0].refines[r].decl_end; }
+  }
+  for l: 0..<st[0].layer_cnt {
+    if idx >= st[0].layers[l].decl_start && idx < st[0].layers[l].decl_end { return st[0].layers[l].decl_end; }
+  }
+  return -1;
+}
+
+EFL_scan_services_and_refines :: (
+  st: [] EFS_State, toks: [] const PS_Token,
+  w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  n := toks.count;
+  i := 0;
+  while i < n && toks[i].kind != EFL_TK_EOF {
+    is_svc_a := i + 3 < n && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLON2 &&
+                toks[i + 2].kind == EFL_TK_DIR && toks[i + 2].text == "service";
+    is_svc_b := i + 2 < n && toks[i].kind == EFL_TK_DIR && toks[i].text == "service" &&
+                toks[i + 1].kind == EFL_TK_IDENT;
+    if is_svc_a || is_svc_b {
+      sname := ifx is_svc_a then toks[i].text else toks[i + 1].text;
+      sloc := EFL_ag_loc(toks[i].loc);
+      lb := ifx is_svc_a then i + 3 else i + 2;
+      if lb >= n || toks[lb].kind != EFL_TK_LBRACE {
+        EFL_err(st, sloc, "E0963", EFL_cat3(w, "expected '{' in #service '", sname, "'"), "");
+        return false;
+      }
+      rb := EFL_match_delim(toks, lb, EFL_TK_LBRACE, EFL_TK_RBRACE);
+      if rb < 0 {
+        EFL_err(st, sloc, "E0963", EFL_cat3(w, "unclosed '{' in #service '", sname, "'"), "");
+        return false;
+      }
+      if EFS_find_service(st, sname) >= 0 {
+        EFL_err(st, sloc, "E0963", EFL_cat3(w, "duplicate #service '", sname, "'"), "");
+        return false;
+      }
+      if st[0].svc_cnt >= EFS_MAX_SERVICES {
+        EFL_err(st, sloc, "E0963", "unit exceeds 64 interned #service capabilities", "");
+        return false;
+      }
+      dend := ifx rb + 1 < n && toks[rb + 1].kind == EFL_TK_SEMI then rb + 2 else rb + 1;
+      st[0].services[st[0].svc_cnt] = EFS_Service.{
+        name = sname, loc = sloc, decl_start = i, decl_end = dend,
+        method_off = st[0].meth_cnt, method_cnt = 0
+      };
+      st[0].svc_cnt += 1;
+      i = dend;
+      continue;
+    }
+
+    if i + 4 < n && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLON2 &&
+       toks[i + 2].kind == EFL_TK_IDENT && toks[i + 3].kind == EFL_TK_IDENT && toks[i + 3].text == "where" {
+      rname := toks[i].text;
+      btype := toks[i + 2].text;
+      rloc := EFL_ag_loc(toks[i].loc);
+      semi := i + 4;
+      while semi < n && toks[semi].kind != EFL_TK_SEMI && toks[semi].kind != EFL_TK_EOF { semi += 1; }
+      if semi >= n || toks[semi].kind != EFL_TK_SEMI {
+        EFL_err(st, rloc, "E0963", EFL_cat3(w, "expected ';' after scalar where refinement '", rname, "'"), "");
+        return false;
+      }
+      bits: [1]int; sgn: [1]bool; mn: [1]s64; mx: [1]s64;
+      if !EFS_int_bounds(btype, bits[..], sgn[..], mn[..], mx[..]) {
+        EFL_err(st, EFL_ag_loc(toks[i + 2].loc), "E0963", EFL_cat3(w, "scalar where refinement requires integer base type, found '", btype, "'"), "");
+        return false;
+      }
+      lo: [1]s64; hi: [1]s64;
+      if !EFL_parse_where_bounds(toks, i + 4, semi, mn[0], mx[0], lo[..], hi[..]) {
+        EFL_err(st, EFL_ag_loc(toks[i + 3].loc), "E0963", EFL_cat3(w, "invalid or empty scalar where bounds on '", rname, "'"), "write e.g. self >= 1 && self <= 12");
+        return false;
+      }
+      if st[0].ref_cnt >= EFS_MAX_REFINES { w.st[1] = 1; return false; }
+      niche: [1]s64;
+      has_niche := EFS_select_niche(mn[0], mx[0], lo[0], hi[0], niche[..]);
+      st[0].refines[st[0].ref_cnt] = EFS_Refine.{
+        name = rname, base_type = btype, opt_name = EFL_cat2(w, "__Opt_", rname),
+        loc = rloc, decl_start = i, decl_end = semi + 1,
+        lo = lo[0], hi = hi[0], niche_val = niche[0], has_niche = has_niche,
+        bits = bits[0], is_signed = sgn[0]
+      };
+      st[0].ref_cnt += 1;
+      i = semi + 1;
+      continue;
+    }
+    i += 1;
+  }
+
+  for s: 0..<st[0].svc_cnt {
+    st[0].services[s].method_off = st[0].meth_cnt;
+    sv := st[0].services[s];
+    lb := sv.decl_start + (ifx toks[sv.decl_start].kind == EFL_TK_IDENT then 3 else 2);
+    rb := EFL_match_delim(toks, lb, EFL_TK_LBRACE, EFL_TK_RBRACE);
+    pos := lb + 1;
+    mcnt := 0;
+    while pos < rb {
+      if toks[pos].kind == EFL_TK_SEMI { pos += 1; continue; }
+      if pos + 2 >= rb || toks[pos].kind != EFL_TK_IDENT || toks[pos + 1].kind != EFL_TK_COLON2 || toks[pos + 2].kind != EFL_TK_LPAREN {
+        EFL_err(st, EFL_ag_loc(toks[pos].loc), "E0963", EFL_cat3(w, "invalid method declaration in #service '", sv.name, "'"), "");
+        return false;
+      }
+      mname := toks[pos].text;
+      rp := EFL_match_delim(toks, pos + 2, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if rp < 0 || rp >= rb {
+        EFL_err(st, EFL_ag_loc(toks[pos].loc), "E0963", "unclosed '(' in #service method", "");
+        return false;
+      }
+      semi := rp + 1;
+      while semi < rb && toks[semi].kind != EFL_TK_SEMI { semi += 1; }
+      if semi >= rb {
+        EFL_err(st, EFL_ag_loc(toks[pos].loc), "E0963", "expected ';' after #service method signature", "");
+        return false;
+      }
+      ret_s := rp + 1;
+      ret_e := rp + 1;
+      ret_void := true;
+      mc_ret := false;
+      has_fl := false;
+      fl_ty := "";
+      beff: u32 = 0;
+      smask: u64 = cast(u64)1 << cast(u64)s;
+      cur := rp + 1;
+      if cur < semi && toks[cur].kind == EFL_TK_ARROW {
+        cur += 1;
+        ret_s = cur;
+        while cur < semi && toks[cur].kind != EFL_TK_DIR { cur += 1; }
+        ret_e = cur;
+        ret_void = (ret_e == ret_s + 1 && toks[ret_s].text == "void");
+      }
+      while cur < semi {
+        if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "must_consume" {
+          mc_ret = true;
+          cur += 1;
+        } else if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "fails" {
+          if cur + 1 >= semi || toks[cur + 1].kind != EFL_TK_LPAREN {
+            EFL_err(st, EFL_ag_loc(toks[cur].loc), "E0963", "expected '(' after #fails", "");
+            return false;
+          }
+          frp := EFL_match_delim(toks, cur + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+          if frp < 0 || frp >= semi { return false; }
+          ft: [1]string; fui: [1]int;
+          if !EFL_parse_fails_clause(st, toks, cur + 1, frp, w, ft[..], fui[..]) { return false; }
+          has_fl = true;
+          fl_ty = ft[0];
+          cur = frp + 1;
+        } else if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "effects" {
+          if cur + 1 >= semi || toks[cur + 1].kind != EFL_TK_LPAREN {
+            EFL_err(st, EFL_ag_loc(toks[cur].loc), "E0963", "expected '(' after #effects", "");
+            return false;
+          }
+          erp := EFL_match_delim(toks, cur + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+          if erp < 0 || erp >= semi { return false; }
+          be: [1]u32; sm: [1]u64;
+          if !EFL_parse_effects_clause(st, toks, cur + 1, erp, w, be[..], sm[..]) { return false; }
+          beff = be[0];
+          smask = sm[0] | (cast(u64)1 << cast(u64)s);
+          cur = erp + 1;
+        } else {
+          cur += 1;
+        }
+      }
+      if st[0].meth_cnt >= 256 { w.st[1] = 1; return false; }
+      st[0].methods[st[0].meth_cnt] = EFS_SvcMethod.{
+        name = mname, sig_start = pos + 2, sig_end = rp + 1,
+        ret_start = ret_s, ret_end = ret_e, ret_is_void = ret_void,
+        must_consume_ret = mc_ret, has_fails = has_fl, fails_type = fl_ty,
+        builtin_eff = beff, svc_mask = smask
+      };
+      st[0].meth_cnt += 1;
+      mcnt += 1;
+      if st[0].proc_cnt >= EFS_MAX_PROCS { w.st[1] = 1; return false; }
+      st[0].procs[st[0].proc_cnt] = EFS_ProcMeta.{
+        name = EFL_cat3(w, sv.name, "__svc__", mname),
+        loc = EFL_ag_loc(toks[pos].loc),
+        decl_start = -1,
+        decl_end = -1,
+        ret_tok_s = ret_s,
+        ret_tok_e = ret_e,
+        ret_is_void = ret_void,
+        must_consume_ret = mc_ret,
+        has_fails = has_fl,
+        fails_type = fl_ty,
+        has_explicit_effects = true,
+        builtin_eff = beff,
+        declared_svc_mask = smask,
+        intrinsic_svc_mask = smask
+      };
+      st[0].proc_cnt += 1;
+      pos = semi + 1;
+    }
+    if mcnt == 0 {
+      EFL_err(st, sv.loc, "E0963", EFL_cat3(w, "#service '", sv.name, "' must declare at least one method"), "");
+      return false;
+    }
+    st[0].services[s].method_cnt = mcnt;
+  }
+  return true;
+}
+
+EFL_type_span_str :: (st: [] const EFS_State, toks: [] const PS_Token, ts: int, te: int, w: EFL_TextBuf) -> string #effects(reads, writes, traps) {
+  if te <= ts { return "void"; }
+  if ts + 2 == te && toks[ts].kind == EFL_TK_IDENT && toks[te - 1].kind == EFL_TK_QUESTION {
+    ri := EFL_find_refine(st, toks[ts].text);
+    if ri >= 0 && st[0].refines[ri].has_niche { return st[0].refines[ri].opt_name; }
+  }
+  s0 := w.st[0];
+  for k: ts..<te {
+    if k > ts && (toks[k - 1].kind == EFL_TK_KW || (toks[k - 1].kind == EFL_TK_IDENT && toks[k].kind == EFL_TK_IDENT)) {
+      _ = EFL_put_str(w, " ");
+    }
+    _ = EFL_put_str(w, toks[k].text);
+  }
+  return cast(string)w.buf[s0..<w.st[0]];
+}
+
+EFL_record_struct_field :: (tenv: [] EFL_TypeEnv, sname: string, fname: string, ftype: string) #effects(reads, writes, traps) {
+  if tenv[0].sf_cnt < 192 && sname.count > 0 && fname.count > 0 && ftype.count > 0 {
+    tenv[0].sfields[tenv[0].sf_cnt] = EFL_StructField.{sname = sname, fname = fname, ftype = ftype};
+    tenv[0].sf_cnt += 1;
+  }
+}
+
+EFL_lookup_struct_field :: (tenv: [] const EFL_TypeEnv, sname: string, fname: string) -> string #effects(reads, traps) {
+  for i: 0..<tenv[0].sf_cnt {
+    sf := tenv[0].sfields[i];
+    if sf.sname == sname && sf.fname == fname { return sf.ftype; }
+  }
+  return "";
+}
+
+EFL_record_proc_params :: (st: [] const EFS_State, tenv: [] EFL_TypeEnv, toks: [] const PS_Token, pname: string, lp: int, rp: int, w: EFL_TextBuf) #effects(reads, writes, traps) {
+  pidx := 0;
+  k := lp + 1;
+  while k < rp {
+    // Parameter may begin with `ref`, `consume`, or `#move`
+    if (toks[k].kind == EFL_TK_KW || toks[k].kind == EFL_TK_IDENT) && (toks[k].text == "ref" || toks[k].text == "consume") {
+      k += 1;
+    } else if toks[k].kind == EFL_TK_DIR && toks[k].text == "move" {
+      k += 1;
+    }
+    if k + 1 < rp && toks[k].kind == EFL_TK_IDENT && toks[k + 1].kind == EFL_TK_COLON {
+      ts := k + 2;
+      te := ts;
+      dp := 0; db := 0;
+      while te < rp {
+        tk := toks[te].kind;
+        if tk == EFL_TK_LPAREN { dp += 1; }
+        else if tk == EFL_TK_RPAREN { if dp == 0 { break; } dp -= 1; }
+        else if tk == EFL_TK_LBRACK { db += 1; }
+        else if tk == EFL_TK_RBRACK { if db == 0 { break; } db -= 1; }
+        else if dp == 0 && db == 0 && (tk == EFL_TK_COMMA || tk == EFL_TK_EQ) { break; }
+        te += 1;
+      }
+      pty := EFL_type_span_str(st, toks, ts, te, w);
+      if tenv[0].pp_cnt < 384 {
+        tenv[0].pparams[tenv[0].pp_cnt] = EFL_ProcParam.{pname = pname, pidx = pidx, ptype = pty};
+        tenv[0].pp_cnt += 1;
+      }
+      pidx += 1;
+      // Advance past next top-level comma
+      while te < rp {
+        tk := toks[te].kind;
+        if tk == EFL_TK_LPAREN { dp += 1; }
+        else if tk == EFL_TK_RPAREN { dp -= 1; }
+        else if tk == EFL_TK_LBRACK { db += 1; }
+        else if tk == EFL_TK_RBRACK { db -= 1; }
+        else if dp == 0 && db == 0 && tk == EFL_TK_COMMA { te += 1; break; }
+        te += 1;
+      }
+      k = te;
+    } else {
+      k += 1;
+    }
+  }
+}
+
+EFL_lookup_proc_param :: (tenv: [] const EFL_TypeEnv, pname: string, pidx: int) -> string #effects(reads, traps) {
+  base := EFL_strip_spec_suffix(pname);
+  for i: 0..<tenv[0].pp_cnt {
+    pp := tenv[0].pparams[i];
+    if (pp.pname == pname || pp.pname == base) && pp.pidx == pidx { return pp.ptype; }
+  }
+  return "";
+}
+
+EFL_parse_sig_params :: (
+  st: [] const EFS_State, toks: [] const PS_Token, lp: int, rp: int,
+  modes_out: [] int, types_out: [] string, w: EFL_TextBuf
+) -> int #effects(reads, writes, traps) {
+  cnt := 0;
+  k := lp + 1;
+  while k < rp {
+    mode := 0;
+    if (toks[k].kind == EFL_TK_KW || toks[k].kind == EFL_TK_IDENT) && toks[k].text == "ref" {
+      mode = 1; k += 1;
+    } else if ((toks[k].kind == EFL_TK_KW || toks[k].kind == EFL_TK_IDENT) && toks[k].text == "consume") ||
+              (toks[k].kind == EFL_TK_DIR && toks[k].text == "move") {
+      mode = 2; k += 1;
+    }
+    if k + 1 >= rp || toks[k].kind != EFL_TK_IDENT || toks[k + 1].kind != EFL_TK_COLON { return -1; }
+    ts := k + 2;
+    te := ts;
+    dp := 0; db := 0;
+    while te < rp {
+      tk := toks[te].kind;
+      if tk == EFL_TK_LPAREN { dp += 1; }
+      else if tk == EFL_TK_RPAREN { if dp == 0 { break; } dp -= 1; }
+      else if tk == EFL_TK_LBRACK { db += 1; }
+      else if tk == EFL_TK_RBRACK { if db == 0 { break; } db -= 1; }
+      else if dp == 0 && db == 0 && tk == EFL_TK_COMMA { break; }
+      te += 1;
+    }
+    if cnt >= modes_out.count { return -1; }
+    modes_out[cnt] = mode;
+    types_out[cnt] = EFL_type_span_str(st, toks, ts, te, w);
+    cnt += 1;
+    k = ifx te < rp && toks[te].kind == EFL_TK_COMMA then te + 1 else te;
+  }
+  return cnt;
+}
+
+EFL_verify_layer_method_sig :: (
+  st: [] EFS_State, toks: [] const PS_Token, lname: string, sname: string,
+  sm: EFS_SvcMethod, lm: EFS_LayerMethod, lm_mrp: int, w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  sm_modes: [32]int; sm_tys: [32]string;
+  lm_modes: [32]int; lm_tys: [32]string;
+  sc := EFL_parse_sig_params(st, toks, sm.sig_start, sm.sig_end - 1, sm_modes[..], sm_tys[..], w);
+  lc := EFL_parse_sig_params(st, toks, lm.sig_start, lm_mrp, lm_modes[..], lm_tys[..], w);
+  mismatch := (sc < 0 || lc < 0 || sc != lc);
+  if !mismatch {
+    for p: 0..<sc {
+      if sm_modes[p] != lm_modes[p] || sm_tys[p] != lm_tys[p] { mismatch = true; break; }
+    }
+  }
+  sm_ret := ifx sm.ret_is_void then "void" else EFL_type_span_str(st, toks, sm.ret_start, sm.ret_end, w);
+  lm_ret := ifx lm.ret_is_void then "void" else EFL_type_span_str(st, toks, lm.ret_start, lm.ret_end, w);
+  if sm_ret != lm_ret { mismatch = true; }
+  if sm.has_fails != lm.has_fails || sm.fails_type != lm.fails_type { mismatch = true; }
+  if sm.must_consume_ret != lm.must_consume_ret { mismatch = true; }
+  if mismatch {
+    m1 := EFL_cat4(w, "#layer method '", lname, ".", lm.name);
+    m2 := EFL_cat4(w, "' signature does not match #service '", sname, ".", EFL_cat2(w, lm.name, "'"));
+    EFL_err(st, lm.loc, "E0963", EFL_cat2(w, m1, m2), "match parameter types/modes, return type, #fails(...), and #must_consume");
+    return false;
+  }
+  return true;
+}
+
+EFL_scan_layers_and_procs :: (
+  st: [] EFS_State, tenv: [] EFL_TypeEnv, toks: [] const PS_Token,
+  w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  n := toks.count;
+  i := 0;
+  while i < n && toks[i].kind != EFL_TK_EOF {
+    skip_to := EFL_in_skipped_decl(st, i);
+    if skip_to >= 0 { i = skip_to; continue; }
+
+    // Top-level `Name :: struct { ... }` field types for 1-byte Option niche inference:
+    if i + 3 < n && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLON2 &&
+       toks[i + 2].kind == EFL_TK_KW && toks[i + 2].text == "struct" {
+      st_name := toks[i].text;
+      slb := i + 3;
+      if slb < n && toks[slb].kind == EFL_TK_DIR && toks[slb].text == "must_consume" { slb += 1; }
+      if slb < n && toks[slb].kind == EFL_TK_ANN { slb += 1; }
+      if slb < n && toks[slb].kind == EFL_TK_LBRACE {
+        srb := EFL_match_delim(toks, slb, EFL_TK_LBRACE, EFL_TK_RBRACE);
+        if srb > slb {
+          fp := slb + 1;
+          while fp < srb {
+            if toks[fp].kind == EFL_TK_DIR {
+              while fp < srb && toks[fp].kind != EFL_TK_SEMI { fp += 1; }
+              fp += 1; continue;
+            }
+            if fp + 2 < srb && toks[fp].kind == EFL_TK_IDENT && toks[fp + 1].kind == EFL_TK_COLON {
+              fnm := toks[fp].text;
+              fts := fp + 2;
+              fte := fts;
+              while fte < srb && toks[fte].kind != EFL_TK_SEMI && toks[fte].kind != EFL_TK_EQ { fte += 1; }
+              EFL_record_struct_field(tenv, st_name, fnm, EFL_type_span_str(st, toks, fts, fte, w));
+              while fte < srb && toks[fte].kind != EFL_TK_SEMI { fte += 1; }
+              fp = fte + 1;
+              continue;
+            }
+            fp += 1;
+          }
+          i = ifx srb + 1 < n && toks[srb + 1].kind == EFL_TK_SEMI then srb + 2 else srb + 1;
+          continue;
+        }
+      }
+    }
+
+    is_lay_a := i + 4 < n && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLON2 &&
+                toks[i + 2].kind == EFL_TK_DIR && toks[i + 2].text == "layer" && toks[i + 3].kind == EFL_TK_IDENT;
+    is_lay_b := i + 4 < n && toks[i].kind == EFL_TK_DIR && toks[i].text == "layer" &&
+                toks[i + 1].kind == EFL_TK_IDENT && toks[i + 2].kind == EFL_TK_COLON && toks[i + 3].kind == EFL_TK_IDENT;
+    if is_lay_a || is_lay_b {
+      lname := ifx is_lay_a then toks[i].text else toks[i + 1].text;
+      sname := toks[i + 3].text;
+      lloc := EFL_ag_loc(toks[i].loc);
+      lb := i + 4;
+      if lb >= n || toks[lb].kind != EFL_TK_LBRACE {
+        EFL_err(st, lloc, "E0963", EFL_cat3(w, "expected '{' in #layer '", lname, "'"), "");
+        return false;
+      }
+      rb := EFL_match_delim(toks, lb, EFL_TK_LBRACE, EFL_TK_RBRACE);
+      if rb < 0 {
+        EFL_err(st, lloc, "E0963", EFL_cat3(w, "unclosed '{' in #layer '", lname, "'"), "");
+        return false;
+      }
+      sidx := EFS_find_service(st, sname);
+      if sidx < 0 {
+        EFL_err(st, EFL_ag_loc(toks[i + 3].loc), "E0963", EFL_cat3(w, "#layer '", lname, "' targets unknown #service"), "");
+        return false;
+      }
+      if EFL_find_layer(st, lname) >= 0 {
+        EFL_err(st, lloc, "E0963", EFL_cat3(w, "duplicate #layer '", lname, "'"), "");
+        return false;
+      }
+      if st[0].layer_cnt >= EFS_MAX_LAYERS { w.st[1] = 1; return false; }
+      dend := ifx rb + 1 < n && toks[rb + 1].kind == EFL_TK_SEMI then rb + 2 else rb + 1;
+      foff := st[0].lf_cnt;
+      moff := st[0].lm_cnt;
+      has_init := false; init_i := -1;
+      has_deinit := false; deinit_i := -1;
+      pos := lb + 1;
+      while pos < rb {
+        if toks[pos].kind == EFL_TK_SEMI { pos += 1; continue; }
+        if pos + 2 < rb && toks[pos].kind == EFL_TK_IDENT && toks[pos + 1].kind == EFL_TK_COLON {
+          fsemi := pos + 2;
+          while fsemi < rb && toks[fsemi].kind != EFL_TK_SEMI { fsemi += 1; }
+          if fsemi >= rb {
+            EFL_err(st, EFL_ag_loc(toks[pos].loc), "E0963", "expected ';' after #layer field", "");
+            return false;
+          }
+          if st[0].lf_cnt >= 128 { w.st[1] = 1; return false; }
+          fte := pos + 2;
+          while fte < fsemi && toks[fte].kind != EFL_TK_EQ { fte += 1; }
+          EFL_record_struct_field(tenv, lname, toks[pos].text, EFL_type_span_str(st, toks, pos + 2, fte, w));
+          st[0].lfields[st[0].lf_cnt] = EFS_LayerField.{name = toks[pos].text, tok_start = pos, tok_end = fsemi + 1};
+          st[0].lf_cnt += 1;
+          pos = fsemi + 1;
+          continue;
+        }
+        if pos + 2 < rb && toks[pos].kind == EFL_TK_IDENT && toks[pos + 1].kind == EFL_TK_COLON2 && toks[pos + 2].kind == EFL_TK_LPAREN {
+          mname := toks[pos].text;
+          mloc := EFL_ag_loc(toks[pos].loc);
+          mrp := EFL_match_delim(toks, pos + 2, EFL_TK_LPAREN, EFL_TK_RPAREN);
+          if mrp < 0 || mrp >= rb { return false; }
+          mlb := mrp + 1;
+          while mlb < rb && toks[mlb].kind != EFL_TK_LBRACE {
+            if toks[mlb].kind == EFL_TK_LPAREN {
+              np := EFL_match_delim(toks, mlb, EFL_TK_LPAREN, EFL_TK_RPAREN);
+              if np > mlb { mlb = np + 1; continue; }
+            }
+            mlb += 1;
+          }
+          if mlb >= rb {
+            EFL_err(st, mloc, "E0963", EFL_cat3(w, "missing body '{' on #layer method '", mname, "'"), "");
+            return false;
+          }
+          mrb := EFL_match_delim(toks, mlb, EFL_TK_LBRACE, EFL_TK_RBRACE);
+          if mrb < 0 || mrb >= rb { return false; }
+          smi := EFL_find_svc_method(st, sidx, mname);
+          if mname != "init" && mname != "deinit" && smi < 0 {
+            EFL_err(st, mloc, "E0963", EFL_cat4(w, "method '", mname, "' is not part of #service '", sname), "");
+            return false;
+          }
+          lm_ret_s := mrp + 1; lm_ret_e := mrp + 1; lm_ret_void := true;
+          lm_mc := false; lm_fl := false; lm_fl_ty := "";
+          lm_exp_eff := false; lm_pure := false; lm_beff: u32 = 0; lm_smask: u64 = 0;
+          lm_bud := false; lm_nh: [1]bool; lm_nc: [1]bool; lm_hsb: [1]bool; lm_sb: [1]s64;
+          mc := mrp + 1;
+          if mc < mlb && toks[mc].kind == EFL_TK_ARROW {
+            mc += 1;
+            lm_ret_s = mc;
+            while mc < mlb && toks[mc].kind != EFL_TK_DIR {
+              if toks[mc].kind == EFL_TK_LPAREN {
+                np := EFL_match_delim(toks, mc, EFL_TK_LPAREN, EFL_TK_RPAREN);
+                if np > mc { mc = np + 1; continue; }
+              }
+              mc += 1;
+            }
+            lm_ret_e = mc;
+            lm_ret_void = (lm_ret_e == lm_ret_s + 1 && toks[lm_ret_s].text == "void");
+          }
+          while mc < mlb {
+            if toks[mc].kind == EFL_TK_DIR && toks[mc].text == "must_consume" {
+              lm_mc = true; mc += 1;
+            } else if toks[mc].kind == EFL_TK_DIR && toks[mc].text == "fails" {
+              if mc + 1 >= mlb || toks[mc + 1].kind != EFL_TK_LPAREN {
+                EFL_err(st, EFL_ag_loc(toks[mc].loc), "E0963", "expected '(' after #fails", ""); return false;
+              }
+              frp := EFL_match_delim(toks, mc + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+              if frp < 0 || frp >= mlb { return false; }
+              ft: [1]string; fui: [1]int;
+              if !EFL_parse_fails_clause(st, toks, mc + 1, frp, w, ft[..], fui[..]) { return false; }
+              lm_fl = true; lm_fl_ty = ft[0]; mc = frp + 1;
+            } else if toks[mc].kind == EFL_TK_DIR && toks[mc].text == "effects" {
+              if mc + 1 >= mlb || toks[mc + 1].kind != EFL_TK_LPAREN {
+                EFL_err(st, EFL_ag_loc(toks[mc].loc), "E0963", "expected '(' after #effects", ""); return false;
+              }
+              erp := EFL_match_delim(toks, mc + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+              if erp < 0 || erp >= mlb { return false; }
+              be: [1]u32; sm: [1]u64;
+              if !EFL_parse_effects_clause(st, toks, mc + 1, erp, w, be[..], sm[..]) { return false; }
+              lm_exp_eff = true; lm_beff = be[0]; lm_smask = sm[0]; mc = erp + 1;
+            } else if toks[mc].kind == EFL_TK_DIR && toks[mc].text == "pure" {
+              lm_exp_eff = true; lm_pure = true; mc += 1;
+            } else if toks[mc].kind == EFL_TK_DIR && toks[mc].text == "budget" {
+              if mc + 1 >= mlb || toks[mc + 1].kind != EFL_TK_LPAREN {
+                EFL_err(st, EFL_ag_loc(toks[mc].loc), "E0959", "expected '(' after #budget", ""); return false;
+              }
+              brp := EFL_match_delim(toks, mc + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+              if brp < 0 || brp >= mlb { return false; }
+              if !EFL_parse_budget_clause(st, toks, EFL_ag_loc(toks[mc].loc), mc + 1, brp, w, lm_nh[..], lm_nc[..], lm_hsb[..], lm_sb[..]) { return false; }
+              lm_bud = true; mc = brp + 1;
+            } else {
+              mc += 1;
+            }
+          }
+          lm_rec := EFS_LayerMethod.{
+            name = mname, loc = mloc, sig_start = pos + 2, sig_end = mlb,
+            ret_start = lm_ret_s, ret_end = lm_ret_e, ret_is_void = lm_ret_void,
+            must_consume_ret = lm_mc, has_fails = lm_fl, fails_type = lm_fl_ty,
+            is_pure_decl = lm_pure, has_explicit_effects = lm_exp_eff,
+            body_start = mlb, body_end = mrb + 1
+          };
+          if mname == "init" || mname == "deinit" {
+            if mrp != pos + 3 || !lm_ret_void || lm_fl {
+              EFL_err(st, mloc, "E0963", EFL_cat3(w, "#layer ", mname, " must have signature () with void return and no #fails"), "");
+              return false;
+            }
+          } else if smi >= 0 {
+            if !EFL_verify_layer_method_sig(st, toks, lname, sname, st[0].methods[smi], lm_rec, mrp, w) {
+              return false;
+            }
+          }
+          if st[0].lm_cnt >= 256 { w.st[1] = 1; return false; }
+          lmi := st[0].lm_cnt;
+          st[0].lmeths[lmi] = lm_rec;
+          st[0].lm_cnt += 1;
+          if mname == "init" { has_init = true; init_i = lmi; }
+          else if mname == "deinit" { has_deinit = true; deinit_i = lmi; }
+          // Register Layer__method in st[0].procs so EFS_admit_graph enforces #must_consume & #budget!
+          if st[0].proc_cnt >= EFS_MAX_PROCS { w.st[1] = 1; return false; }
+          lfn := EFL_cat3(w, lname, "__", mname);
+          EFL_record_proc_params(st, tenv, toks, lfn, pos + 2, mrp, w);
+          st[0].procs[st[0].proc_cnt] = EFS_ProcMeta.{
+            name = lfn, loc = mloc, decl_start = -1, decl_end = -1,
+            ret_type = ifx lm_ret_void then "void" else EFL_type_span_str(st, toks, lm_ret_s, lm_ret_e, w),
+            ret_tok_s = lm_ret_s, ret_tok_e = lm_ret_e, ret_is_void = lm_ret_void,
+            must_consume_ret = lm_mc || (smi >= 0 && st[0].methods[smi].must_consume_ret),
+            has_fails = lm_fl, fails_type = lm_fl_ty,
+            has_explicit_effects = lm_exp_eff, is_pure_decl = lm_pure,
+            builtin_eff = lm_beff, declared_svc_mask = lm_smask,
+            has_budget = lm_bud, no_heap_allocs = lm_nh[0], no_large_copies = lm_nc[0],
+            has_stack_bytes = lm_hsb[0], stack_bytes = lm_sb[0]
+          };
+          st[0].proc_cnt += 1;
+          pos = mrb + 1;
+          continue;
+        }
+        EFL_err(st, EFL_ag_loc(toks[pos].loc), "E0963", EFL_cat3(w, "unexpected item in #layer '", lname, "'"), "");
+        return false;
+      }
+      sv := st[0].services[sidx];
+      for m: 0..<sv.method_cnt {
+        req_m := st[0].methods[sv.method_off + m].name;
+        found := false;
+        for lm: moff..<st[0].lm_cnt { if st[0].lmeths[lm].name == req_m { found = true; break; } }
+        if !found {
+          EFL_err(st, lloc, "E0963", EFL_cat4(w, "#layer '", lname, "' is missing #service method '", req_m), "");
+          return false;
+        }
+      }
+      deps: u64 = 0;
+      for k: lb..<rb {
+        if toks[k].kind == EFL_TK_IDENT && k + 2 < rb && toks[k + 1].kind == EFL_TK_DOT && toks[k + 2].kind == EFL_TK_IDENT {
+          ds := EFS_find_service(st, toks[k].text);
+          if ds >= 0 && ds != sidx {
+            deps |= (cast(u64)1 << cast(u64)ds);
+            EFL_record_svc_use(st, EFL_ag_loc(toks[k].loc), toks[k].text);
+          }
+        }
+      }
+      st[0].layers[st[0].layer_cnt] = EFS_Layer.{
+        name = lname, svc_name = sname, svc_idx = sidx, loc = lloc,
+        decl_start = i, decl_end = dend,
+        field_off = foff, field_cnt = st[0].lf_cnt - foff,
+        meth_off = moff, meth_cnt = st[0].lm_cnt - moff,
+        has_init = has_init, init_idx = init_i, has_deinit = has_deinit, deinit_idx = deinit_i,
+        dep_svc_mask = deps
+      };
+      st[0].layer_cnt += 1;
+      i = dend;
+      continue;
+    }
+
+    if i + 2 < n && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLON2 && toks[i + 2].kind == EFL_TK_LPAREN {
+      pname := toks[i].text;
+      ploc := EFL_ag_loc(toks[i].loc);
+      rp := EFL_match_delim(toks, i + 2, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if rp > 0 {
+        hdr_end := rp + 1;
+        while hdr_end < n && toks[hdr_end].kind != EFL_TK_LBRACE && toks[hdr_end].kind != EFL_TK_SEMI && toks[hdr_end].kind != EFL_TK_EOF {
+          if toks[hdr_end].kind == EFL_TK_LPAREN {
+            np := EFL_match_delim(toks, hdr_end, EFL_TK_LPAREN, EFL_TK_RPAREN);
+            if np > hdr_end { hdr_end = np + 1; continue; }
+          }
+          hdr_end += 1;
+        }
+        dend := hdr_end + 1;
+        if hdr_end < n && toks[hdr_end].kind == EFL_TK_LBRACE {
+          br := EFL_match_delim(toks, hdr_end, EFL_TK_LBRACE, EFL_TK_RBRACE);
+          if br > hdr_end { dend = br + 1; }
+        }
+        EFL_record_proc_params(st, tenv, toks, pname, i + 2, rp, w);
+        pm := EFS_ProcMeta.{name = pname, loc = ploc, decl_start = i, decl_end = dend, ret_type = "void", ret_tok_s = -1, ret_tok_e = -1, ret_is_void = true};
+        cur := rp + 1;
+        if cur < hdr_end && toks[cur].kind == EFL_TK_ARROW {
+          cur += 1;
+          rs := cur;
+          while cur < hdr_end && toks[cur].kind != EFL_TK_DIR {
+            if toks[cur].kind == EFL_TK_LPAREN {
+              np := EFL_match_delim(toks, cur, EFL_TK_LPAREN, EFL_TK_RPAREN);
+              if np > cur { cur = np + 1; continue; }
+            }
+            cur += 1;
+          }
+          if cur > rs {
+            pm.ret_tok_s = rs;
+            pm.ret_tok_e = cur;
+            pm.ret_type = EFL_type_span_str(st, toks, rs, cur, w);
+            pm.ret_is_void = (rs + 1 == cur && toks[rs].text == "void");
+          }
+        }
+        while cur < hdr_end {
+          if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "must_consume" {
+            pm.must_consume_ret = true; cur += 1;
+          } else if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "fails" {
+            if cur + 1 >= hdr_end || toks[cur + 1].kind != EFL_TK_LPAREN {
+              EFL_err(st, EFL_ag_loc(toks[cur].loc), "E0963", "expected '(' after #fails", "");
+              return false;
+            }
+            frp := EFL_match_delim(toks, cur + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+            if frp < 0 || frp >= hdr_end { return false; }
+            ft: [1]string; fui: [1]int;
+            if !EFL_parse_fails_clause(st, toks, cur + 1, frp, w, ft[..], fui[..]) { return false; }
+            pm.has_fails = true; pm.fails_type = ft[0]; pm.fails_union_idx = fui[0];
+            cur = frp + 1;
+          } else if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "effects" {
+            if cur + 1 >= hdr_end || toks[cur + 1].kind != EFL_TK_LPAREN {
+              EFL_err(st, EFL_ag_loc(toks[cur].loc), "E0963", "expected '(' after #effects", "");
+              return false;
+            }
+            erp := EFL_match_delim(toks, cur + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+            if erp < 0 || erp >= hdr_end { return false; }
+            be: [1]u32; sm: [1]u64;
+            if !EFL_parse_effects_clause(st, toks, cur + 1, erp, w, be[..], sm[..]) { return false; }
+            pm.has_explicit_effects = true; pm.builtin_eff = be[0]; pm.declared_svc_mask = sm[0];
+            cur = erp + 1;
+          } else if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "pure" {
+            pm.has_explicit_effects = true; pm.is_pure_decl = true; cur += 1;
+          } else if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "budget" {
+            if cur + 1 >= hdr_end || toks[cur + 1].kind != EFL_TK_LPAREN {
+              EFL_err(st, EFL_ag_loc(toks[cur].loc), "E0959", "expected '(' after #budget", "");
+              return false;
+            }
+            brp := EFL_match_delim(toks, cur + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+            if brp < 0 || brp >= hdr_end { return false; }
+            nh: [1]bool; nc: [1]bool; hsb: [1]bool; sb: [1]s64;
+            if !EFL_parse_budget_clause(st, toks, EFL_ag_loc(toks[cur].loc), cur + 1, brp, w, nh[..], nc[..], hsb[..], sb[..]) { return false; }
+            pm.has_budget = true; pm.no_heap_allocs = nh[0]; pm.no_large_copies = nc[0];
+            pm.has_stack_bytes = hsb[0]; pm.stack_bytes = sb[0];
+            cur = brp + 1;
+          } else if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "foreign" {
+            pm.builtin_eff |= 2;
+            cur += 1;
+          } else {
+            cur += 1;
+          }
+        }
+        for bk: hdr_end..<dend {
+          if toks[bk].kind == EFL_TK_IDENT && bk + 3 < dend && toks[bk + 1].kind == EFL_TK_DOT &&
+             toks[bk + 2].kind == EFL_TK_IDENT && toks[bk + 3].kind == EFL_TK_LPAREN &&
+             !(bk > hdr_end && toks[bk - 1].kind == EFL_TK_DOT) {
+            bsi := EFS_find_service(st, toks[bk].text);
+            if bsi >= 0 { EFL_record_svc_use(st, EFL_ag_loc(toks[bk].loc), toks[bk].text); }
+          }
+        }
+        if st[0].proc_cnt >= EFS_MAX_PROCS { w.st[1] = 1; return false; }
+        st[0].procs[st[0].proc_cnt] = pm;
+        st[0].proc_cnt += 1;
+        i = dend;
+        continue;
+      }
+    }
+
+    if toks[i].kind == EFL_TK_DIR && (toks[i].text == "test" || toks[i].text == "forall") {
+      cloc := EFL_ag_loc(toks[i].loc);
+      cname := "";
+      cur := i + 1;
+      if cur < n && toks[cur].kind == EFL_TK_STR { cname = toks[cur].text; cur += 1; }
+      has_prov := false; has_bud := false;
+      nh: [1]bool; nc: [1]bool; hsb: [1]bool; sb: [1]s64;
+      while cur < n && toks[cur].kind != EFL_TK_LBRACE && toks[cur].kind != EFL_TK_EOF {
+        if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "provide" && cur + 1 < n && toks[cur + 1].kind == EFL_TK_LPAREN {
+          prp := EFL_match_delim(toks, cur + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+          if prp < 0 { EFL_err(st, EFL_ag_loc(toks[cur].loc), "E0963", "unclosed '(' in #provide(...)", ""); return false; }
+          has_prov = true; cur = prp + 1; continue;
+        }
+        if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "budget" && cur + 1 < n && toks[cur + 1].kind == EFL_TK_LPAREN {
+          brp := EFL_match_delim(toks, cur + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+          if brp < 0 { return false; }
+          if !EFL_parse_budget_clause(st, toks, EFL_ag_loc(toks[cur].loc), cur + 1, brp, w, nh[..], nc[..], hsb[..], sb[..]) { return false; }
+          has_bud = true; cur = brp + 1; continue;
+        }
+        cur += 1;
+      }
+      dend := cur + 1;
+      if cur < n && toks[cur].kind == EFL_TK_LBRACE {
+        br := EFL_match_delim(toks, cur, EFL_TK_LBRACE, EFL_TK_RBRACE);
+        if br > cur {
+          dend = br + 1;
+          for bk: cur..<br {
+            if toks[bk].kind == EFL_TK_DIR && toks[bk].text == "provide" { has_prov = true; }
+            if toks[bk].kind == EFL_TK_IDENT && bk + 3 < br && toks[bk + 1].kind == EFL_TK_DOT &&
+               toks[bk + 2].kind == EFL_TK_IDENT && toks[bk + 3].kind == EFL_TK_LPAREN &&
+               !(bk > cur && toks[bk - 1].kind == EFL_TK_DOT) {
+              bsi := EFS_find_service(st, toks[bk].text);
+              if bsi >= 0 { EFL_record_svc_use(st, EFL_ag_loc(toks[bk].loc), toks[bk].text); }
+            }
+          }
+        }
+      }
+      if st[0].proc_cnt >= EFS_MAX_PROCS { w.st[1] = 1; return false; }
+      st[0].procs[st[0].proc_cnt] = EFS_ProcMeta.{
+        name = cname, loc = cloc, decl_start = i, decl_end = dend,
+        is_check = true, check_name = cname, has_provide = has_prov,
+        has_budget = has_bud, no_heap_allocs = nh[0], no_large_copies = nc[0],
+        has_stack_bytes = hsb[0], stack_bytes = sb[0]
+      };
+      st[0].proc_cnt += 1;
+      i = dend;
+      continue;
+    }
+    i += 1;
+  }
+  return true;
+}
+
+EFL_lookup_local_type :: (ctx: [] const EFL_ScopeCtx, name: string) -> string #effects(reads, traps) {
+  i := ctx[0].local_cnt;
+  while i > 0 {
+    i -= 1;
+    if ctx[0].locals[i].name == name { return ctx[0].locals[i].ty; }
+  }
+  return "";
+}
+
+EFL_push_local :: (ctx: [] EFL_ScopeCtx, name: string, ty: string) #effects(reads, writes, traps) {
+  if ctx[0].local_cnt < 64 && name.count > 0 && ty.count > 0 {
+    ctx[0].locals[ctx[0].local_cnt] = EFL_LocalBind.{name = name, ty = ty};
+    ctx[0].local_cnt += 1;
+  }
+}
+
+EFL_is_layer_field :: (st: [] const EFS_State, layer_idx: int, name: string) -> bool #effects(reads, traps) {
+  if layer_idx < 0 || layer_idx >= st[0].layer_cnt { return false; }
+  ly := st[0].layers[layer_idx];
+  for i: 0..<ly.field_cnt {
+    if st[0].lfields[ly.field_off + i].name == name { return true; }
+  }
+  return false;
+}
+
+EFL_find_prov_slot :: (ctx: [] const EFL_ScopeCtx, svc_idx: int) -> int #effects(reads, traps) {
+  if !ctx[0].prov_active { return -1; }
+  for i: 0..<ctx[0].prov_cnt {
+    if ctx[0].prov_svc[i] == svc_idx { return i; }
+  }
+  return -1;
+}
+
+EFL_span_uses_svc :: (st: [] const EFS_State, toks: [] const PS_Token, from: int, to: int, self_proc: int, depth: int) -> u64 #effects(reads, traps) {
+  if depth > 8 || from < 0 || to > toks.count { return 0; }
+  mask: u64 = 0;
+  k := from;
+  while k < to {
+    if toks[k].kind == EFL_TK_DIR && toks[k].text == "provide" && k + 1 < to && toks[k + 1].kind == EFL_TK_LPAREN {
+      prp := EFL_match_delim(toks, k + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if prp > k + 1 && prp + 1 < to && toks[prp + 1].kind == EFL_TK_LBRACE {
+        brb := EFL_match_delim(toks, prp + 1, EFL_TK_LBRACE, EFL_TK_RBRACE);
+        if brb > prp + 1 && brb < to {
+          lpm: u64 = 0;
+          for p: k + 2 ..< prp {
+            if toks[p].kind == EFL_TK_IDENT {
+              li := EFL_find_layer(st, toks[p].text);
+              if li >= 0 {
+                svi := st[0].layers[li].svc_idx;
+                if svi >= 0 && svi < 64 { lpm |= (cast(u64)1 << cast(u64)svi); }
+                lpm |= st[0].layers[li].dep_svc_mask;
+              }
+            }
+          }
+          inner := EFL_span_uses_svc(st, toks, prp + 2, brb, self_proc, depth + 1);
+          mask |= (inner & (lpm ^ 0xFFFFFFFFFFFFFFFF));
+          k = brb + 1;
+          continue;
+        }
+      }
+    }
+    if toks[k].kind == EFL_TK_IDENT && k + 2 < to && toks[k + 1].kind == EFL_TK_DOT && toks[k + 2].kind == EFL_TK_IDENT {
+      si := EFS_find_service(st, toks[k].text);
+      if si >= 0 { mask |= (cast(u64)1 << cast(u64)si); }
+    } else if toks[k].kind == EFL_TK_IDENT && k + 1 < to && toks[k + 1].kind == EFL_TK_LPAREN {
+      ci := EFS_find_proc(st, toks[k].text);
+      if ci >= 0 && ci != self_proc { mask |= EFL_proc_uses_any_svc(st, toks, ci, depth + 1); }
+    }
+    k += 1;
+  }
+  return mask;
+}
+
+EFL_proc_uses_any_svc :: (st: [] const EFS_State, toks: [] const PS_Token, proc_idx: int, depth: int) -> u64 #effects(reads, traps) {
+  if proc_idx < 0 || proc_idx >= st[0].proc_cnt || depth > 8 { return 0; }
+  pm := st[0].procs[proc_idx];
+  mask := pm.declared_svc_mask | pm.intrinsic_svc_mask;
+  if pm.decl_start >= 0 && pm.decl_end <= toks.count {
+    mask |= EFL_span_uses_svc(st, toks, pm.decl_start, pm.decl_end, proc_idx, depth);
+  }
+  return mask;
+}
+
+EFL_emit_type_toks :: (
+  st: [] const EFS_State, toks: [] const PS_Token, from: int, to: int,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool
+) #effects(reads, writes, traps) {
+  i := from;
+  while i < to {
+    if i + 1 < to && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_QUESTION {
+      ri := EFL_find_refine(st, toks[i].text);
+      if ri >= 0 && st[0].refines[ri].has_niche {
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, st[0].refines[ri].opt_name, toks[i].loc);
+        i += 2;
+        continue;
+      }
+    }
+    EFL_emit_tok(out, cnt, ovf, toks[i]);
+    i += 1;
+  }
+}
+
+EFL_emit_param_list :: (
+  st: [] const EFS_State, ctx: [] EFL_ScopeCtx, toks: [] const PS_Token, lparen: int, rparen: int,
+  extra_self_ty: string, extra_prov: bool,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool
+) #effects(reads, writes, traps) {
+  loc := toks[lparen].loc;
+  EFL_emit_tok(out, cnt, ovf, toks[lparen]);
+  wrote_any := false;
+  if extra_self_ty.count > 0 {
+    EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "__self", EFL_TK_COLON, ":", EFL_TK_LBRACK, "[", EFL_TK_RBRACK, "]", loc);
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, extra_self_ty, loc);
+    wrote_any = true;
+  }
+  if extra_prov && ctx[0].prov_active {
+    for p: 0..<ctx[0].prov_cnt {
+      if wrote_any { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc); }
+      ly := st[0].layers[ctx[0].prov_layer[p]];
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, ctx[0].prov_var[p], EFL_TK_COLON, ":", EFL_TK_LBRACK, "[", EFL_TK_RBRACK, "]", loc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, ly.name, loc);
+      wrote_any = true;
+    }
+  }
+  if rparen > lparen + 1 {
+    if wrote_any { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc); }
+    i := lparen + 1;
+    while i < rparen {
+      if toks[i].kind == EFL_TK_DIR && toks[i].text == "move" {
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "consume", toks[i].loc);
+        i += 1; continue;
+      }
+      if i + 2 < rparen && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLON {
+        pname := toks[i].text;
+        ts := i + 2;
+        if ts + 1 < rparen && toks[ts].kind == EFL_TK_IDENT && toks[ts + 1].kind == EFL_TK_QUESTION {
+          ri := EFL_find_refine(st, toks[ts].text);
+          if ri >= 0 && st[0].refines[ri].has_niche { EFL_push_local(ctx, pname, st[0].refines[ri].opt_name); }
+        } else if toks[ts].kind == EFL_TK_IDENT {
+          EFL_push_local(ctx, pname, toks[ts].text);
+        }
+      }
+      if i + 1 < rparen && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_QUESTION {
+        ri := EFL_find_refine(st, toks[i].text);
+        if ri >= 0 && st[0].refines[ri].has_niche {
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, st[0].refines[ri].opt_name, toks[i].loc);
+          i += 2; continue;
+        }
+      }
+      EFL_emit_tok(out, cnt, ovf, toks[i]);
+      i += 1;
+    }
+  }
+  EFL_emit_tok(out, cnt, ovf, toks[rparen]);
+}
+
+// mode: 0 = unspecialized proc (keep exact declared built-in effects; strip only domain #service names),
+//       1 = #layer method (keep #pure or declared built-in effects; add `traps` only if `used_self_slice` && `#effects(...)`),
+//       2 = #provide-specialized proc (keep #pure or declared built-in effects; if domain #service was discharged under #effects(...), allow concrete layer `{reads, writes, traps}`).
+EFL_find_layer_proc_idx :: (st: [] const EFS_State, lname: string, mname: string) -> int #effects(reads, traps) {
+  want_n := lname.count + 2 + mname.count;
+  for k: 0..<st[0].proc_cnt {
+    pn := st[0].procs[k].name;
+    if pn.count == want_n && pn[0..<lname.count] == lname &&
+       pn[lname.count ..< lname.count + 2] == "__" &&
+       pn[lname.count + 2 ..< want_n] == mname {
+      return k;
+    }
+  }
+  return -1;
+}
+
+EFL_layer_own_eff :: (st: [] const EFS_State, toks: [] const PS_Token, li: int) -> u32 #effects(reads, traps) {
+  if li < 0 || li >= st[0].layer_cnt { return 0; }
+  ly := st[0].layers[li];
+  eff: u32 = 0;
+  for m: 0..<ly.meth_cnt {
+    lm := st[0].lmeths[ly.meth_off + m];
+    lpi := EFL_find_layer_proc_idx(st, ly.name, lm.name);
+    if lpi >= 0 {
+      if st[0].procs[lpi].is_pure_decl { continue; }
+      if st[0].procs[lpi].has_explicit_effects {
+        eff |= st[0].procs[lpi].builtin_eff;
+        continue;
+      }
+    }
+    eff |= cast(u32)(8 | 16 | 32);
+    for k: lm.body_start ..< lm.body_end {
+      if toks[k].kind == EFL_TK_IDENT && k + 1 < lm.body_end && toks[k + 1].kind == EFL_TK_LPAREN {
+        if toks[k].text == "print" { eff |= 1; }
+        cpi := EFS_find_proc(st, toks[k].text);
+        if cpi >= 0 { eff |= st[0].procs[cpi].builtin_eff; }
+      }
+    }
+  }
+  return eff;
+}
+
+EFL_prov_extra_eff :: (st: [] const EFS_State, toks: [] const PS_Token, ctx: [] const EFL_ScopeCtx, dom_mask: u64) -> u32 #effects(reads, traps) {
+  slot_eff: [32]u32;
+  pcnt := ifx ctx[0].prov_cnt <= 32 then ctx[0].prov_cnt else 32;
+  for p: 0..<pcnt {
+    li := ctx[0].prov_layer[p];
+    se: u32 = EFL_layer_own_eff(st, toks, li) | cast(u32)(8 | 16 | 32);
+    if li >= 0 && li < st[0].layer_cnt {
+      dmask := st[0].layers[li].dep_svc_mask;
+      for q: 0..<p {
+        qsvc := ctx[0].prov_svc[q];
+        if qsvc >= 0 && qsvc < 64 && (dmask & (cast(u64)1 << cast(u64)qsvc)) != 0 {
+          se |= slot_eff[q];
+        }
+      }
+    }
+    slot_eff[p] = se;
+  }
+  eff_dom := ifx dom_mask != 0 then dom_mask else 0xFFFFFFFFFFFFFFFF;
+  res: u32 = 0;
+  for p: 0..<pcnt {
+    psvc := ctx[0].prov_svc[p];
+    if psvc >= 0 && psvc < 64 && (eff_dom & (cast(u64)1 << cast(u64)psvc)) != 0 {
+      res |= slot_eff[p];
+    }
+  }
+  return res;
+}
+
+EFL_emit_proc_tail_attrs :: (
+  st: [] const EFS_State, toks: [] const PS_Token, from: int, to: int,
+  mode: int, used_self_slice: bool, extra_eff: u32,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool
+) #effects(reads, writes, traps) {
+  cur := from;
+  ret_s := -1; ret_e := -1;
+  has_fails := false; fails_ty := "";
+  if cur < to && toks[cur].kind == EFL_TK_ARROW {
+    cur += 1;
+    ret_s = cur;
+    while cur < to && toks[cur].kind != EFL_TK_DIR {
+      if toks[cur].kind == EFL_TK_LPAREN {
+        np := EFL_match_delim(toks, cur, EFL_TK_LPAREN, EFL_TK_RPAREN);
+        if np > cur { cur = np + 1; continue; }
+      }
+      cur += 1;
+    }
+    ret_e = cur;
+  }
+  scan := cur;
+  while scan < to {
+    if toks[scan].kind == EFL_TK_DIR && toks[scan].text == "fails" && scan + 1 < to && toks[scan + 1].kind == EFL_TK_LPAREN {
+      frp := EFL_match_delim(toks, scan + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if frp > scan + 1 {
+        has_fails = true;
+        if frp == scan + 3 {
+          fails_ty = toks[scan + 2].text;
+        } else {
+          arms: [8]string; ac := 0; k := scan + 2;
+          while k < frp && ac < 8 {
+            if toks[k].kind == EFL_TK_IDENT { arms[ac] = toks[k].text; ac += 1; }
+            k += 1;
+          }
+          for ui: 0..<st[0].union_cnt {
+            u := st[0].unions[ui];
+            if u.arm_cnt == ac {
+              same := true;
+              for m: 0..<ac { if st[0].union_arms[u.arm_off + m] != arms[m] { same = false; } }
+              if same { fails_ty = u.name; }
+            }
+          }
+        }
+        scan = frp + 1; continue;
+      }
+    }
+    scan += 1;
+  }
+  aloc := ifx from < to then toks[from].loc else PS_Loc.{line = 1, column = 1};
+  is_explicit_void := ret_s >= 0 && ret_s + 1 == ret_e && toks[ret_s].kind == EFL_TK_IDENT && toks[ret_s].text == "void";
+  if has_fails {
+    EFL_emit_kt2(out, cnt, ovf, EFL_TK_ARROW, "->", EFL_TK_IDENT, "Result", aloc);
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_LPAREN, "(", aloc);
+    if ret_s >= 0 && ret_e > ret_s && !is_explicit_void { EFL_emit_type_toks(st, toks, ret_s, ret_e, out, cnt, ovf); }
+    else { EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "void", aloc); }
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", aloc);
+    EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, fails_ty, EFL_TK_RPAREN, ")", aloc);
+  } else if ret_s >= 0 && ret_e > ret_s && !is_explicit_void {
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_ARROW, "->", toks[ret_s - 1].loc);
+    EFL_emit_type_toks(st, toks, ret_s, ret_e, out, cnt, ovf);
+  }
+  d := cur;
+  while d < to {
+    if toks[d].kind == EFL_TK_DIR && toks[d].text == "must_consume" { d += 1; continue; }
+    if toks[d].kind == EFL_TK_DIR && toks[d].text == "fails" && d + 1 < to && toks[d + 1].kind == EFL_TK_LPAREN {
+      frp := EFL_match_delim(toks, d + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      d = ifx frp > d then frp + 1 else d + 1;
+      continue;
+    }
+    if toks[d].kind == EFL_TK_DIR && toks[d].text == "budget" && d + 1 < to && toks[d + 1].kind == EFL_TK_LPAREN {
+      brp := EFL_match_delim(toks, d + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if brp > d + 1 {
+        k := d + 2;
+        while k + 2 < brp {
+          if toks[k].kind == EFL_TK_IDENT && toks[k].text == "stack_bytes" && toks[k + 1].kind == EFL_TK_EQ && toks[k + 2].kind == EFL_TK_INT {
+            EFL_emit_kt2(out, cnt, ovf, EFL_TK_DIR, "stack_bound", EFL_TK_LPAREN, "(", toks[d].loc);
+            EFL_emit_tok(out, cnt, ovf, toks[k + 2]);
+            EFL_emit_kt(out, cnt, ovf, EFL_TK_RPAREN, ")", toks[d].loc);
+          }
+          k += 1;
+        }
+        d = brp + 1; continue;
+      }
+    }
+    if toks[d].kind == EFL_TK_DIR && toks[d].text == "pure" {
+      EFL_emit_tok(out, cnt, ovf, toks[d]);
+      d += 1;
+      continue;
+    }
+    if toks[d].kind == EFL_TK_DIR && toks[d].text == "effects" && d + 1 < to && toks[d + 1].kind == EFL_TK_LPAREN {
+      erp := EFL_match_delim(toks, d + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if erp > d + 1 {
+        EFL_emit_tok(out, cnt, ovf, toks[d]);
+        EFL_emit_tok(out, cnt, ovf, toks[d + 1]);
+        kept := 0;
+        emitted_mask: u32 = 0;
+        has_dom := false;
+        k := d + 2;
+        while k < erp {
+          if toks[k].kind == EFL_TK_IDENT {
+            eb := EC_name(toks[k].text);
+            if eb >= 0 {
+              emitted_mask |= cast(u32)eb;
+              if kept > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", toks[k].loc); }
+              EFL_emit_tok(out, cnt, ovf, toks[k]);
+              kept += 1;
+            } else {
+              has_dom = true;
+            }
+          }
+          k += 1;
+        }
+        if (mode == 2 && has_dom) || (mode == 1 && has_dom) {
+          want_eff: u32 = extra_eff | cast(u32)(8 | 16 | 32);
+          eb_bits := [9]u32.[1, 2, 8, 16, 32, 512, 1024, 2048, 4096];
+          eb_names := [9]string.["io", "foreign", "traps", "reads", "writes", "unsafe", "clock", "suspends", "allocates"];
+          for bi: 0..<9 {
+            b := eb_bits[bi];
+            if (want_eff & b) != 0 && (emitted_mask & b) == 0 {
+              if kept > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", toks[d].loc); }
+              EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, eb_names[bi], toks[d].loc);
+              kept += 1;
+              emitted_mask |= b;
+            }
+          }
+        } else if mode == 1 && used_self_slice && (emitted_mask & 8) == 0 {
+          if kept > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", toks[d].loc); }
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "traps", toks[d].loc);
+          kept += 1;
+        }
+        if kept == 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "computes", toks[d].loc); }
+        EFL_emit_tok(out, cnt, ovf, toks[erp]);
+        d = erp + 1; continue;
+      }
+    }
+    EFL_emit_tok(out, cnt, ovf, toks[d]);
+    d += 1;
+  }
+}
+
+EFL_find_expr_start_in_out :: (out: EFL_EmitBuf, end_pos: int) -> int #effects(reads, traps) {
+  p := end_pos - 1;
+  while p >= 0 {
+    k := EFL_out_kind(out, p);
+    if k == EFL_TK_RPAREN || k == EFL_TK_RBRACK || k == EFL_TK_RBRACE {
+      open_k := ifx k == EFL_TK_RPAREN then EFL_TK_LPAREN else (ifx k == EFL_TK_RBRACK then EFL_TK_LBRACK else EFL_TK_LBRACE);
+      depth := 1;
+      p -= 1;
+      while p >= 0 && depth > 0 {
+        pk := EFL_out_kind(out, p);
+        if pk == k { depth += 1; }
+        else if pk == open_k { depth -= 1; }
+        p -= 1;
+      }
+      if p >= 0 && EFL_out_kind(out, p) == EFL_TK_DOT { p -= 1; continue; }
+      continue;
+    }
+    if k == EFL_TK_IDENT || (k == EFL_TK_KW && EFL_out_text(out, p) == "some") {
+      if p >= 1 && EFL_out_kind(out, p - 1) == EFL_TK_DOT { p -= 2; continue; }
+      return p;
+    }
+    break;
+  }
+  return p + 1;
+}
+
+EFL_callee_fails_widen :: (
+  st: [] const EFS_State, ctx: [] const EFL_ScopeCtx, out: EFL_EmitBuf, expr_start: int, expr_end: int,
+  w: EFL_TextBuf
+) -> string #effects(reads, writes, traps) {
+  if !ctx[0].has_fails || ctx[0].fails_union_idx < 0 || expr_start >= expr_end { return ""; }
+  ep := expr_start;
+  while ep < expr_end && EFL_out_kind(out, ep) == EFL_TK_LPAREN { ep += 1; }
+  if ep >= expr_end || EFL_out_kind(out, ep) != EFL_TK_IDENT { return ""; }
+  cname := EFL_out_text(out, ep);
+  base_c := EFL_strip_spec_suffix(cname);
+  sub_err := "";
+  sub_void := false;
+  pi := EFS_find_proc(st, base_c);
+  if pi >= 0 && st[0].procs[pi].has_fails {
+    sub_err = st[0].procs[pi].fails_type;
+    sub_void = st[0].procs[pi].ret_is_void;
+  } else {
+    for li: 0..<st[0].layer_cnt {
+      ly := st[0].layers[li];
+      pref := EFL_cat2(w, ly.name, "__");
+      if base_c.count > pref.count && base_c[0..<pref.count] == pref {
+        mname := base_c[pref.count..<base_c.count];
+        mi := EFL_find_svc_method(st, ly.svc_idx, mname);
+        if mi >= 0 && st[0].methods[mi].has_fails {
+          sub_err = st[0].methods[mi].fails_type;
+          sub_void = st[0].methods[mi].ret_is_void;
+        }
+        break;
+      }
+    }
+  }
+  if sub_err.count == 0 || sub_err == ctx[0].fails_type { return ""; }
+  u := st[0].unions[ctx[0].fails_union_idx];
+  for a: 0..<u.arm_cnt {
+    if st[0].union_arms[u.arm_off + a] == sub_err {
+      return ifx sub_void then EFL_cat4(w, "__widen_void_", sub_err, "_to_", u.name)
+                          else EFL_cat4(w, "__widen_", sub_err, "_to_", u.name);
+    }
+  }
+  return "";
+}
+
+EFL_out_mentions_ident :: (out: EFL_EmitBuf, limit: int, name: string) -> bool #effects(reads, traps) {
+  for idx: 0..<limit {
+    if EFL_out_kind(out, idx) == EFL_TK_IDENT && EFL_out_text(out, idx) == name { return true; }
+  }
+  return false;
+}
+
+EFL_emit_synthesized_prelude :: (
+  st: [] EFS_State, out: EFL_EmitBuf, cnt: [] int, ovf: [] bool, w: EFL_TextBuf
+) #effects(reads, writes, traps) {
+  body_end := cnt[0];
+  loc := PS_Loc.{line = 1, column = 1, offset = 0};
+  for r: 0..<st[0].ref_cnt {
+    rf := st[0].refines[r];
+    rl := PS_Loc.{line = rf.loc.line, column = rf.loc.column, offset = rf.loc.offset};
+    EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, rf.name, EFL_TK_COLON2, "::", EFL_TK_KW, "struct", EFL_TK_LBRACE, "{", rl);
+    EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "value", EFL_TK_COLON, ":", EFL_TK_IDENT, rf.base_type, EFL_TK_EQ, "=", rl);
+    EFL_emit_signed_int(out, cnt, ovf, w, rf.lo, rl);
+    EFL_emit_kt4(out, cnt, ovf, EFL_TK_SEMI, ";", EFL_TK_DIR, "invariant", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "self", rl);
+    EFL_emit_kt2(out, cnt, ovf, EFL_TK_DOT, ".", EFL_TK_IDENT, "value", rl);
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_GE, ">=", rl);
+    EFL_emit_signed_int(out, cnt, ovf, w, rf.lo, rl);
+    EFL_emit_kt4(out, cnt, ovf, EFL_TK_ANDAND, "&&", EFL_TK_IDENT, "self", EFL_TK_DOT, ".", EFL_TK_IDENT, "value", rl);
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_LE, "<=", rl);
+    EFL_emit_signed_int(out, cnt, ovf, w, rf.hi, rl);
+    EFL_emit_kt2(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_SEMI, ";", rl);
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", rl);
+
+    if rf.has_niche {
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, rf.opt_name, EFL_TK_COLON2, "::", EFL_TK_KW, "struct", EFL_TK_LBRACE, "{", rl);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "raw", EFL_TK_COLON, ":", EFL_TK_IDENT, rf.base_type, EFL_TK_EQ, "=", rl);
+      EFL_emit_signed_int(out, cnt, ovf, w, rf.niche_val, rl);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", rl);
+
+      fn_some := EFL_cat2(w, rf.opt_name, "__some");
+      if EFL_out_mentions_ident(out, body_end, fn_some) {
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fn_some, EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "v", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, rf.name, EFL_TK_RPAREN, ")", EFL_TK_ARROW, "->", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, rf.opt_name, EFL_TK_DIR, "pure", EFL_TK_LBRACE, "{", EFL_TK_KW, "return", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, rf.opt_name, EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", EFL_TK_IDENT, "raw", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_EQ, "=", EFL_TK_IDENT, "v", EFL_TK_DOT, ".", EFL_TK_IDENT, "value", rl);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_SEMI, ";", rl);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", rl);
+      }
+
+      fn_is := EFL_cat2(w, rf.opt_name, "__is_some");
+      if EFL_out_mentions_ident(out, body_end, fn_is) {
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fn_is, EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "o", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, rf.opt_name, EFL_TK_RPAREN, ")", EFL_TK_ARROW, "->", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "bool", EFL_TK_DIR, "pure", EFL_TK_LBRACE, "{", EFL_TK_KW, "return", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "o", EFL_TK_DOT, ".", EFL_TK_IDENT, "raw", EFL_TK_NOTEQ, "!=", rl);
+        EFL_emit_signed_int(out, cnt, ovf, w, rf.niche_val, rl);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", rl);
+      }
+
+      fn_in := EFL_cat2(w, rf.opt_name, "__is_none");
+      if EFL_out_mentions_ident(out, body_end, fn_in) {
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fn_in, EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "o", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, rf.opt_name, EFL_TK_RPAREN, ")", EFL_TK_ARROW, "->", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "bool", EFL_TK_DIR, "pure", EFL_TK_LBRACE, "{", EFL_TK_KW, "return", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "o", EFL_TK_DOT, ".", EFL_TK_IDENT, "raw", EFL_TK_EQEQ, "==", rl);
+        EFL_emit_signed_int(out, cnt, ovf, w, rf.niche_val, rl);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", rl);
+      }
+
+      fn_unw := EFL_cat2(w, rf.opt_name, "__unwrap");
+      if EFL_out_mentions_ident(out, body_end, fn_unw) {
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fn_unw, EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "o", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, rf.opt_name, EFL_TK_RPAREN, ")", EFL_TK_ARROW, "->", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, rf.name, EFL_TK_DIR, "effects", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "traps", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", EFL_TK_KW, "return", EFL_TK_IDENT, rf.name, rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", EFL_TK_IDENT, "value", EFL_TK_EQ, "=", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "o", EFL_TK_DOT, ".", EFL_TK_IDENT, "raw", EFL_TK_RBRACE, "}", rl);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", rl);
+      }
+
+      fn_to := EFL_cat2(w, rf.opt_name, "__to_opt");
+      if EFL_out_mentions_ident(out, body_end, fn_to) {
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fn_to, EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "o", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, rf.opt_name, EFL_TK_RPAREN, ")", EFL_TK_ARROW, "->", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, rf.name, EFL_TK_QUESTION, "?", EFL_TK_DIR, "effects", EFL_TK_LPAREN, "(", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "traps", EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", EFL_TK_KW, "if", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "o", EFL_TK_DOT, ".", EFL_TK_IDENT, "raw", EFL_TK_NOTEQ, "!=", rl);
+        EFL_emit_signed_int(out, cnt, ovf, w, rf.niche_val, rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_KW, "return", EFL_TK_IDENT, "some", EFL_TK_LPAREN, "(", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, rf.name, EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", EFL_TK_IDENT, "value", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_EQ, "=", EFL_TK_IDENT, "o", EFL_TK_DOT, ".", EFL_TK_IDENT, "raw", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RPAREN, ")", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", rl);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "return", EFL_TK_KW, "null", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", rl);
+      }
+    }
+  }
+
+  for u: 0..<st[0].union_cnt {
+    fu := st[0].unions[u];
+    EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fu.name, EFL_TK_COLON2, "::", EFL_TK_KW, "union", EFL_TK_LBRACE, "{", loc);
+    for a: 0..<fu.arm_cnt {
+      anm := st[0].union_arms[fu.arm_off + a];
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, anm, EFL_TK_COLON, ":", EFL_TK_IDENT, anm, EFL_TK_SEMI, ";", loc);
+    }
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", loc);
+
+    for a: 0..<fu.arm_cnt {
+      arm := st[0].union_arms[fu.arm_off + a];
+      wn := EFL_cat4(w, "__widen_", arm, "_to_", fu.name);
+      if EFL_out_mentions_ident(out, body_end, wn) {
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, wn, EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "r", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", EFL_TK_DOLLAR, "T", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, arm, EFL_TK_RPAREN, ")", EFL_TK_RPAREN, ")", EFL_TK_ARROW, "->", loc);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_DOLLAR, "T", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fu.name, EFL_TK_RPAREN, ")", EFL_TK_DIR, "pure", EFL_TK_LBRACE, "{", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "switch", EFL_TK_IDENT, "r", EFL_TK_LBRACE, "{", EFL_TK_KW, "case", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "ok", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "v", EFL_TK_RPAREN, ")", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_KW, "return", EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_DOLLAR, "T", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fu.name, EFL_TK_RPAREN, ")", EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "ok", EFL_TK_EQ, "=", EFL_TK_IDENT, "v", EFL_TK_RBRACE, "}", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", EFL_TK_KW, "case", EFL_TK_IDENT, "err", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_LPAREN, "(", EFL_TK_IDENT, "e", EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "return", EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", EFL_TK_DOLLAR, "T", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fu.name, EFL_TK_RPAREN, ")", EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "err", EFL_TK_EQ, "=", EFL_TK_IDENT, fu.name, EFL_TK_DOT, ".", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_IDENT, arm, EFL_TK_EQ, "=", EFL_TK_IDENT, "e", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RBRACE, "}", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", loc);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RBRACE, "}", loc);
+      }
+
+      wvn := EFL_cat4(w, "__widen_void_", arm, "_to_", fu.name);
+      if EFL_out_mentions_ident(out, body_end, wvn) {
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, wvn, EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "r", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "void", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, arm, EFL_TK_RPAREN, ")", EFL_TK_RPAREN, ")", EFL_TK_ARROW, "->", loc);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "void", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fu.name, EFL_TK_RPAREN, ")", EFL_TK_DIR, "pure", EFL_TK_LBRACE, "{", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "switch", EFL_TK_IDENT, "r", EFL_TK_LBRACE, "{", EFL_TK_KW, "case", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "ok", EFL_TK_LBRACE, "{", EFL_TK_KW, "return", EFL_TK_IDENT, "Result", loc);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_LPAREN, "(", EFL_TK_IDENT, "void", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fu.name, EFL_TK_RPAREN, ")", EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "ok", EFL_TK_RBRACE, "}", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "case", EFL_TK_IDENT, "err", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "e", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", EFL_TK_KW, "return", EFL_TK_IDENT, "Result", loc);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_LPAREN, "(", EFL_TK_IDENT, "void", loc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, fu.name, EFL_TK_RPAREN, ")", EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "err", EFL_TK_EQ, "=", EFL_TK_IDENT, fu.name, EFL_TK_DOT, ".", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_IDENT, arm, EFL_TK_EQ, "=", EFL_TK_IDENT, "e", loc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RBRACE, "}", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", loc);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RBRACE, "}", loc);
+      }
+    }
+  }
+
+  if st[0].need_try_bang {
+    if EFL_out_mentions_ident(out, body_end, "__coax_try_bang_val") {
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "__coax_try_bang_val", EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "r", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", EFL_TK_DOLLAR, "T", loc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_DOLLAR, "E", EFL_TK_RPAREN, ")", EFL_TK_RPAREN, ")", EFL_TK_ARROW, "->", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_DOLLAR, "T", EFL_TK_DIR, "effects", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "traps", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", EFL_TK_KW, "switch", EFL_TK_IDENT, "r", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_KW, "case", EFL_TK_IDENT, "ok", EFL_TK_LPAREN, "(", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "v", EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", EFL_TK_KW, "return", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "v", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", EFL_TK_KW, "case", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "err", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "_e", EFL_TK_RPAREN, ")", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_DIR, "assert", EFL_TK_KW, "false", EFL_TK_SEMI, ";", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "_unr", EFL_TK_COLON, ":", EFL_TK_DOLLAR, "T", EFL_TK_SEMI, ";", loc);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_KW, "return", EFL_TK_IDENT, "_unr", loc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_SEMI, ";", loc);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RBRACE, "}", loc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", loc);
+    }
+
+    if EFL_out_mentions_ident(out, body_end, "__coax_try_bang_linear") {
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "__coax_try_bang_linear", EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "r", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", EFL_TK_DOLLAR, "T", loc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_DOLLAR, "E", EFL_TK_RPAREN, ")", EFL_TK_RPAREN, ")", EFL_TK_ARROW, "->", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_DOLLAR, "T", EFL_TK_DIR, "effects", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "traps", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", EFL_TK_KW, "switch", EFL_TK_IDENT, "r", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_KW, "case", EFL_TK_IDENT, "ok", EFL_TK_LPAREN, "(", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "v", EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", EFL_TK_KW, "return", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "v", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", EFL_TK_KW, "case", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "err", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "_e", EFL_TK_RPAREN, ")", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_DIR, "assert", EFL_TK_KW, "false", EFL_TK_SEMI, ";", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "_none", EFL_TK_COLON, ":", EFL_TK_DOLLAR, "T", EFL_TK_QUESTION, "?", loc);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_EQ, "=", EFL_TK_KW, "null", loc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_SEMI, ";", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "return", EFL_TK_IDENT, "_none", EFL_TK_BANG, "!", EFL_TK_SEMI, ";", loc);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RBRACE, "}", loc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", loc);
+    }
+
+    if EFL_out_mentions_ident(out, body_end, "__coax_try_bang_void") {
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "__coax_try_bang_void", EFL_TK_COLON2, "::", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "r", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_COLON, ":", EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "void", loc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_DOLLAR, "E", EFL_TK_RPAREN, ")", EFL_TK_RPAREN, ")", EFL_TK_DIR, "effects", loc);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_LPAREN, "(", EFL_TK_IDENT, "traps", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", EFL_TK_KW, "switch", EFL_TK_IDENT, "r", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_KW, "case", EFL_TK_IDENT, "ok", EFL_TK_LBRACE, "{", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "return", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", EFL_TK_KW, "case", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "err", EFL_TK_LPAREN, "(", EFL_TK_IDENT, "_e", EFL_TK_RPAREN, ")", loc);
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_DIR, "assert", EFL_TK_KW, "false", EFL_TK_SEMI, ";", loc);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RBRACE, "}", loc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", loc);
+    }
+  }
+}
+
+EFL_is_linear_struct_tok :: (toks: [] const PS_Token, name: string) -> bool #effects(reads, traps) {
+  for i: 0 ..< toks.count - 3 {
+    if toks[i].kind == EFL_TK_IDENT && toks[i].text == name &&
+       toks[i + 1].kind == EFL_TK_COLON2 && toks[i + 2].kind == EFL_TK_KW && toks[i + 2].text == "struct" {
+      if (toks[i + 3].kind == EFL_TK_DIR && toks[i + 3].text == "must_consume") ||
+         (toks[i + 3].kind == EFL_TK_ANN && toks[i + 3].text == "linear") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+EFL_emit_service_stubs :: (
+  st: [] EFS_State, toks: [] const PS_Token,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool, w: EFL_TextBuf
+) #effects(reads, writes, traps) {
+  for s: 0..<st[0].svc_cnt {
+    sv := st[0].services[s];
+    for m: 0..<sv.method_cnt {
+      sm := st[0].methods[sv.method_off + m];
+      mloc := toks[sm.sig_start].loc;
+      fn := EFL_cat3(w, sv.name, "__svc__", sm.name);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, fn, EFL_TK_COLON2, "::", mloc);
+      dummy_ctx: [1]EFL_ScopeCtx;
+      EFL_emit_param_list(st, dummy_ctx[..], toks, sm.sig_start, sm.sig_end - 1, "", false, out, cnt, ovf);
+      if sm.has_fails {
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_ARROW, "->", EFL_TK_IDENT, "Result", mloc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_LPAREN, "(", mloc);
+        if sm.ret_end > sm.ret_start && !sm.ret_is_void { EFL_emit_type_toks(st, toks, sm.ret_start, sm.ret_end, out, cnt, ovf); }
+        else { EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "void", mloc); }
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, sm.fails_type, EFL_TK_RPAREN, ")", mloc);
+      } else if sm.ret_end > sm.ret_start && !sm.ret_is_void {
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_ARROW, "->", mloc);
+        EFL_emit_type_toks(st, toks, sm.ret_start, sm.ret_end, out, cnt, ovf);
+      }
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_DIR, "effects", EFL_TK_LPAREN, "(", mloc);
+      em_eff := 0;
+      if (sm.builtin_eff & 8) != 0    { EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "traps", mloc); em_eff += 1; }
+      if (sm.builtin_eff & 1) != 0    { if em_eff > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc); } EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "io", mloc); em_eff += 1; }
+      if (sm.builtin_eff & 2) != 0    { if em_eff > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc); } EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "foreign", mloc); em_eff += 1; }
+      if (sm.builtin_eff & 16) != 0   { if em_eff > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc); } EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "reads", mloc); em_eff += 1; }
+      if (sm.builtin_eff & 32) != 0   { if em_eff > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc); } EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "writes", mloc); em_eff += 1; }
+      if (sm.builtin_eff & 512) != 0  { if em_eff > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc); } EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "unsafe", mloc); em_eff += 1; }
+      if (sm.builtin_eff & 1024) != 0 { if em_eff > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc); } EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "clock", mloc); em_eff += 1; }
+      if (sm.builtin_eff & 2048) != 0 { if em_eff > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc); } EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "suspends", mloc); em_eff += 1; }
+      if (sm.builtin_eff & 4096) != 0 { if em_eff > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc); } EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "allocates", mloc); em_eff += 1; }
+      if em_eff == 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "computes", mloc); }
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_LBRACE, "{", mloc);
+      if sm.has_fails {
+        ui := -1;
+        for u: 0..<st[0].union_cnt {
+          if st[0].unions[u].name == sm.fails_type { ui = u; break; }
+        }
+        if ui >= 0 {
+          fu := st[0].unions[ui];
+          arm0 := st[0].union_arms[fu.arm_off];
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "__svc_ea", EFL_TK_COLON, ":", EFL_TK_IDENT, arm0, EFL_TK_SEMI, ";", mloc);
+          EFL_emit_kt2(out, cnt, ovf, EFL_TK_KW, "return", EFL_TK_IDENT, "Result", mloc);
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_LPAREN, "(", mloc);
+          if sm.ret_end > sm.ret_start && !sm.ret_is_void { EFL_emit_type_toks(st, toks, sm.ret_start, sm.ret_end, out, cnt, ovf); }
+          else { EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "void", mloc); }
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc);
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, sm.fails_type, EFL_TK_RPAREN, ")", EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", mloc);
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "err", EFL_TK_EQ, "=", EFL_TK_IDENT, sm.fails_type, EFL_TK_DOT, ".", mloc);
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_IDENT, arm0, EFL_TK_EQ, "=", EFL_TK_IDENT, "__svc_ea", mloc);
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RBRACE, "}", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", mloc);
+          continue;
+        }
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "__svc_ne", EFL_TK_COLON, ":", EFL_TK_IDENT, sm.fails_type, EFL_TK_SEMI, ";", mloc);
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_KW, "return", EFL_TK_IDENT, "Result", mloc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_LPAREN, "(", mloc);
+        if sm.ret_end > sm.ret_start && !sm.ret_is_void { EFL_emit_type_toks(st, toks, sm.ret_start, sm.ret_end, out, cnt, ovf); }
+        else { EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "void", mloc); }
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", mloc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, sm.fails_type, EFL_TK_RPAREN, ")", EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", mloc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "err", EFL_TK_EQ, "=", EFL_TK_IDENT, "__svc_ne", EFL_TK_RBRACE, "}", mloc);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_SEMI, ";", mloc);
+      } else if sm.ret_end > sm.ret_start && !sm.ret_is_void {
+        if sm.ret_end == sm.ret_start + 1 && toks[sm.ret_start].kind == EFL_TK_IDENT &&
+           EFL_is_linear_struct_tok(toks, toks[sm.ret_start].text) {
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "return", EFL_TK_IDENT, toks[sm.ret_start].text, EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", mloc);
+          EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_SEMI, ";", mloc);
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", mloc);
+          continue;
+        }
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, "__svc_nr", EFL_TK_COLON, ":", mloc);
+        EFL_emit_type_toks(st, toks, sm.ret_start, sm.ret_end, out, cnt, ovf);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_SEMI, ";", mloc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "return", EFL_TK_IDENT, "__svc_nr", EFL_TK_SEMI, ";", EFL_TK_RBRACE, "}", mloc);
+        continue;
+      }
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", mloc);
+    }
+  }
+}
+
+
+EFL_retag_out_locs :: (out: EFL_EmitBuf, from: int, to: int, synth_off: int) #effects(reads, writes, traps) {
+  lim := ifx to <= out.tok_cap then to else out.tok_cap;
+  for i: from..<lim {
+    out.ints[i * 9 + 6] = synth_off;
+  }
+}
+
+EFL_span_uses_layer_field :: (st: [] const EFS_State, li: int, toks: [] const PS_Token, from: int, to: int) -> bool #effects(reads, traps) {
+  if li < 0 || li >= st[0].layer_cnt { return false; }
+  ly := st[0].layers[li];
+  if ly.field_cnt == 0 { return false; }
+  for k: from..<to {
+    if toks[k].kind == EFL_TK_IDENT {
+      if toks[k].text == "self" && k + 2 < to && toks[k + 1].kind == EFL_TK_DOT &&
+         EFL_is_layer_field(st, li, toks[k + 2].text) { return true; }
+      if !(k > from && toks[k - 1].kind == EFL_TK_DOT) && EFL_is_layer_field(st, li, toks[k].text) { return true; }
+    }
+  }
+  return false;
+}
+
+EFL_emit_layer_method_proc :: (
+  st: [] EFS_State, tenv: [] EFL_TypeEnv, toks: [] const PS_Token, li: int, lmi: int,
+  prov_ctx: [] const EFL_ScopeCtx, use_prov: bool, unit_authority: bool, synth_off: int, is_synth_stub: bool,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool,
+  w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  ly := st[0].layers[li];
+  lm := st[0].lmeths[lmi];
+  mloc := toks[lm.sig_start].loc;
+  base_fn := EFL_cat3(w, ly.name, "__", lm.name);
+  fn := ifx use_prov then EFL_cat3(w, base_fn, "__", prov_ctx[0].prov_tag) else base_fn;
+  out_s := cnt[0];
+  EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, fn, EFL_TK_COLON2, "::", mloc);
+
+  mctx: [1]EFL_ScopeCtx;
+  if use_prov {
+    mctx[0] = prov_ctx[0];
+    for p: 0..<mctx[0].prov_cnt {
+      mctx[0].prov_var[p] = EFL_cat4(w, "__parg_", mctx[0].prov_tag, "_", EFL_u64_str(w, cast(u64)p));
+    }
+  }
+  mctx[0].in_proc = true;
+  mctx[0].proc_idx = -1;
+  mctx[0].layer_self_active = true;
+  mctx[0].layer_idx = li;
+  mctx[0].local_cnt = 0;
+
+  smi := EFL_find_svc_method(st, ly.svc_idx, lm.name);
+  if smi >= 0 {
+    sm := st[0].methods[smi];
+    mctx[0].ret_type = ifx sm.ret_is_void then "void" else EFL_type_span_str(st, toks, sm.ret_start, sm.ret_end, w);
+    mctx[0].ret_tok_s = sm.ret_start;
+    mctx[0].ret_tok_e = sm.ret_end;
+    mctx[0].ret_is_void = sm.ret_is_void;
+    mctx[0].has_fails = sm.has_fails;
+    mctx[0].fails_type = sm.fails_type;
+    mctx[0].fails_union_idx = -1;
+    for ui: 0..<st[0].union_cnt {
+      if st[0].unions[ui].name == sm.fails_type { mctx[0].fails_union_idx = ui; break; }
+    }
+  } else {
+    mctx[0].ret_type = "void";
+    mctx[0].ret_is_void = true;
+  }
+
+  mrp := EFL_match_delim(toks, lm.sig_start, EFL_TK_LPAREN, EFL_TK_RPAREN);
+  if mrp < 0 || mrp >= lm.body_start { return false; }
+  EFL_emit_param_list(st, mctx[..], toks, lm.sig_start, mrp, ly.name, use_prov, out, cnt, ovf);
+  used_self := EFL_span_uses_layer_field(st, li, toks, lm.body_start, lm.body_end);
+  base_pi := EFS_find_proc(st, base_fn);
+  dom_m: u64 = ifx base_pi >= 0 then st[0].procs[base_pi].declared_svc_mask else ly.dep_svc_mask;
+  lm_extra: u32 = ifx use_prov then EFL_prov_extra_eff(st, toks, mctx[..], dom_m) else 0;
+  EFL_emit_proc_tail_attrs(st, toks, mrp + 1, lm.body_start, 1, used_self, lm_extra, out, cnt, ovf);
+  if use_prov {
+    if st[0].proc_cnt >= EFS_MAX_PROCS { w.st[1] = 1; return false; }
+    spm := ifx base_pi >= 0 then st[0].procs[base_pi] else EFS_ProcMeta.{name = fn, loc = lm.loc};
+    spm.name = fn;
+    spm.builtin_eff |= lm_extra;
+    pmask: u64 = 0;
+    for p: 0..<mctx[0].prov_cnt {
+      if mctx[0].prov_svc[p] >= 0 && mctx[0].prov_svc[p] < 64 { pmask |= (cast(u64)1 << cast(u64)mctx[0].prov_svc[p]); }
+    }
+    spm.declared_svc_mask = spm.declared_svc_mask & (pmask ^ 0xFFFFFFFFFFFFFFFF);
+    spm.intrinsic_svc_mask = 0;
+    st[0].procs[st[0].proc_cnt] = spm;
+    mctx[0].proc_idx = st[0].proc_cnt;
+    st[0].proc_cnt += 1;
+  } else {
+    mctx[0].proc_idx = EFS_find_proc(st, base_fn);
+  }
+  if !EFL_rewrite_span_ex(st, tenv, mctx[..], toks, lm.body_start, lm.body_end, false, unit_authority, synth_off, out, cnt, ovf, w) {
+    return false;
+  }
+  if is_synth_stub { EFL_retag_out_locs(out, out_s, cnt[0], synth_off); }
+  return true;
+}
+
+EFL_emit_layer_decls :: (
+  st: [] EFS_State, tenv: [] EFL_TypeEnv, toks: [] const PS_Token, unit_authority: bool, synth_off: int,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool,
+  w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  empty_ctx: [1]EFL_ScopeCtx;
+  for li: 0..<st[0].layer_cnt {
+    ly := st[0].layers[li];
+    lloc := PS_Loc.{line = ly.loc.line, column = ly.loc.column, offset = ly.loc.offset};
+    EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, ly.name, EFL_TK_COLON2, "::", EFL_TK_KW, "struct", EFL_TK_LBRACE, "{", lloc);
+    if ly.field_cnt == 0 {
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, "layer_pad_", EFL_TK_COLON, ":", EFL_TK_IDENT, "u8", EFL_TK_EQ, "=", lloc);
+      EFL_emit_tok(out, cnt, ovf, EFL_int_tok(0, "0", lloc));
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_SEMI, ";", lloc);
+    } else {
+      for f: 0..<ly.field_cnt {
+        lf := st[0].lfields[ly.field_off + f];
+        EFL_emit_type_toks(st, toks, lf.tok_start, lf.tok_end, out, cnt, ovf);
+      }
+    }
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", lloc);
+    for m: 0..<ly.meth_cnt {
+      is_dep_stub := (ly.dep_svc_mask != 0);
+      if !EFL_emit_layer_method_proc(st, tenv, toks, li, ly.meth_off + m, empty_ctx[..], false, unit_authority, synth_off, is_dep_stub, out, cnt, ovf, w) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+EFL_emit_specialized_proc :: (
+  st: [] EFS_State, tenv: [] EFL_TypeEnv, toks: [] const PS_Token, pi: int, prov_ctx: [] const EFL_ScopeCtx,
+  unit_authority: bool, synth_off: int,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool,
+  w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  pm := st[0].procs[pi];
+  if pm.is_check || pm.decl_start + 2 >= pm.decl_end { return true; }
+  rp := EFL_match_delim(toks, pm.decl_start + 2, EFL_TK_LPAREN, EFL_TK_RPAREN);
+  if rp < 0 { return true; }
+  hdr_end := rp + 1;
+  while hdr_end < pm.decl_end && toks[hdr_end].kind != EFL_TK_LBRACE {
+    if toks[hdr_end].kind == EFL_TK_LPAREN {
+      np := EFL_match_delim(toks, hdr_end, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if np > hdr_end { hdr_end = np + 1; continue; }
+    }
+    hdr_end += 1;
+  }
+  if hdr_end >= pm.decl_end || toks[hdr_end].kind != EFL_TK_LBRACE { return true; }
+  ploc := toks[pm.decl_start].loc;
+  sp_name := EFL_cat3(w, pm.name, "__", prov_ctx[0].prov_tag);
+  EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, sp_name, EFL_TK_COLON2, "::", ploc);
+  pctx: [1]EFL_ScopeCtx;
+  pctx[0] = prov_ctx[0];
+  // Rename incoming provider parameters to `__parg_<tag>_<k>` so inner `#provide` `__prov_<tag2>_<k>` never shadows!
+  for p: 0..<pctx[0].prov_cnt {
+    pctx[0].prov_var[p] = EFL_cat4(w, "__parg_", pctx[0].prov_tag, "_", EFL_u64_str(w, cast(u64)p));
+  }
+  pctx[0].in_proc = true;
+  pctx[0].proc_idx = -1;
+  pctx[0].ret_type = pm.ret_type;
+  pctx[0].ret_tok_s = pm.ret_tok_s;
+  pctx[0].ret_tok_e = pm.ret_tok_e;
+  pctx[0].ret_is_void = pm.ret_is_void;
+  pctx[0].has_fails = pm.has_fails;
+  pctx[0].fails_type = pm.fails_type;
+  pctx[0].fails_union_idx = pm.fails_union_idx;
+  pctx[0].layer_self_active = false;
+  pctx[0].local_cnt = 0;
+  EFL_emit_param_list(st, pctx[..], toks, pm.decl_start + 2, rp, "", true, out, cnt, ovf);
+  sp_extra := EFL_prov_extra_eff(st, toks, pctx[..], pm.declared_svc_mask);
+  EFL_emit_proc_tail_attrs(st, toks, rp + 1, hdr_end, 2, false, sp_extra, out, cnt, ovf);
+  if st[0].proc_cnt >= EFS_MAX_PROCS { w.st[1] = 1; return false; }
+  spm := pm;
+  spm.name = sp_name;
+  spm.builtin_eff |= sp_extra;
+  pmask: u64 = 0;
+  for p: 0..<pctx[0].prov_cnt {
+    if pctx[0].prov_svc[p] >= 0 && pctx[0].prov_svc[p] < 64 { pmask |= (cast(u64)1 << cast(u64)pctx[0].prov_svc[p]); }
+  }
+  spm.declared_svc_mask = pm.declared_svc_mask & (pmask ^ 0xFFFFFFFFFFFFFFFF);
+  spm.intrinsic_svc_mask = 0;
+  st[0].procs[st[0].proc_cnt] = spm;
+  pctx[0].proc_idx = st[0].proc_cnt;
+  st[0].proc_cnt += 1;
+  return EFL_rewrite_span_ex(st, tenv, pctx[..], toks, hdr_end, pm.decl_end, false, unit_authority, synth_off, out, cnt, ovf, w);
+}
+
+EFL_span_reaches_proc :: (st: [] const EFS_State, toks: [] const PS_Token, from: int, to: int, target_pi: int, depth: int) -> bool #effects(reads, traps) {
+  if depth > 8 || from < 0 || to > toks.count || target_pi < 0 || target_pi >= st[0].orig_proc_cnt { return false; }
+  tname := st[0].procs[target_pi].name;
+  for k: from..<to {
+    if toks[k].kind == EFL_TK_IDENT && k + 1 < to && toks[k + 1].kind == EFL_TK_LPAREN &&
+       !(k > from && toks[k - 1].kind == EFL_TK_DOT) {
+      if toks[k].text == tname { return true; }
+      ci := -1;
+      for m: 0..<st[0].orig_proc_cnt {
+        if !st[0].procs[m].is_check && st[0].procs[m].name == toks[k].text { ci = m; break; }
+      }
+      if ci >= 0 && ci != target_pi {
+        pm := st[0].procs[ci];
+        if EFL_span_reaches_proc(st, toks, pm.decl_start, pm.decl_end, target_pi, depth + 1) { return true; }
+      }
+    }
+  }
+  return false;
+}
+
+EFL_enqueue_spec :: (tenv: [] EFL_TypeEnv, item: EFL_PendingSpec, w: EFL_TextBuf) #effects(reads, writes, traps) {
+  if tenv[0].pend_tail >= 96 { w.st[1] = 1; return; }
+  tenv[0].pend[tenv[0].pend_tail] = item;
+  tenv[0].pend_tail += 1;
+}
+
+EFL_drain_pending_specs :: (
+  st: [] EFS_State, tenv: [] EFL_TypeEnv, toks: [] const PS_Token,
+  unit_authority: bool, synth_off: int,
+  spec_out: EFL_EmitBuf, ovf: [] bool, w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  if tenv[0].in_spec_drain { return true; }
+  tenv[0].in_spec_drain = true;
+  sh := spec_out.tok_cap / 2;
+  sc := [1]int.[sh + st[0].spec_tok_cnt];
+  while tenv[0].pend_head < tenv[0].pend_tail {
+    item := tenv[0].pend[tenv[0].pend_head];
+    tenv[0].pend_head += 1;
+    ic := [1]EFL_ScopeCtx.[item.ctx];
+    ok := false;
+    if item.is_layer_meth {
+      ok = EFL_emit_layer_method_proc(st, tenv, toks, item.li, item.lmi, ic[..], true, unit_authority, synth_off, item.is_synth, spec_out, sc[..], ovf, w);
+    } else {
+      ok = EFL_emit_specialized_proc(st, tenv, toks, item.pi, ic[..], unit_authority, synth_off, spec_out, sc[..], ovf, w);
+    }
+    st[0].spec_tok_cnt = sc[0] - sh;
+    if !ok {
+      tenv[0].in_spec_drain = false;
+      return false;
+    }
+  }
+  tenv[0].in_spec_drain = false;
+  return true;
+}
+
+EFL_prepare_provide_ctx :: (
+  st: [] EFS_State, tenv: [] EFL_TypeEnv, toks: [] const PS_Token, dir_idx: int, lparen: int, rparen: int,
+  body_s: int, body_e: int,
+  base_ctx: [] const EFL_ScopeCtx, out_ctx: [] EFL_ScopeCtx,
+  unit_authority: bool, synth_off: int,
+  spec_out: EFL_EmitBuf, ovf: [] bool,
+  w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  req_layers: [16]int;
+  rcnt := 0;
+  i := lparen + 1;
+  while i < rparen {
+    if toks[i].kind != EFL_TK_IDENT || rcnt >= 16 {
+      EFL_err(st, EFL_ag_loc(toks[i].loc), "E0963", "expected #layer name in #provide(...)", "");
+      return false;
+    }
+    li := EFL_find_layer(st, toks[i].text);
+    if li < 0 {
+      EFL_err(st, EFL_ag_loc(toks[i].loc), "E0963", EFL_cat3(w, "unknown #layer '", toks[i].text, "' in #provide(...)"), "");
+      return false;
+    }
+    req_layers[rcnt] = li;
+    rcnt += 1;
+    i += 1;
+    if i < rparen {
+      if toks[i].kind != EFL_TK_COMMA {
+        EFL_err(st, EFL_ag_loc(toks[i].loc), "E0963", "expected ',' between #layer names in #provide(...)", "");
+        return false;
+      }
+      i += 1;
+    }
+  }
+  new_svc_mask: u64 = 0;
+  for r: 0..<rcnt {
+    sidx := st[0].layers[req_layers[r]].svc_idx;
+    if sidx >= 0 && sidx < 64 { new_svc_mask |= (cast(u64)1 << cast(u64)sidx); }
+  }
+  merged: [16]int;
+  mcnt := 0;
+  if base_ctx[0].prov_active {
+    for b: 0..<base_ctx[0].prov_cnt {
+      bsv := base_ctx[0].prov_svc[b];
+      if (new_svc_mask & (cast(u64)1 << cast(u64)bsv)) == 0 && mcnt < 16 {
+        merged[mcnt] = base_ctx[0].prov_layer[b];
+        mcnt += 1;
+      }
+    }
+  }
+  for r: 0..<rcnt {
+    if mcnt >= 16 { EFL_err(st, EFL_ag_loc(toks[dir_idx].loc), "E0963", "too many active #layer providers", ""); return false; }
+    merged[mcnt] = req_layers[r];
+    mcnt += 1;
+  }
+  sorted: [16]int;
+  err_sv: [1]int;
+  trc := EFS_topo_sort_layers(st, merged[0..<mcnt], sorted[..], err_sv[..]);
+  if trc != 0 {
+    ploc := EFL_ag_loc(toks[dir_idx].loc);
+    snm := ifx err_sv[0] >= 0 && err_sv[0] < st[0].svc_cnt then st[0].services[err_sv[0]].name else "";
+    if trc == 2 {
+      EFL_err(st, ploc, "E0963", EFL_cat3(w, "duplicate #layer provider for #service '", snm, "' in #provide(...)"), "");
+    } else if trc == 3 {
+      EFL_err(st, ploc, "E0963", EFL_cat3(w, "#provide(...) is missing a #layer for dependent #service '", snm, "'"), "");
+    } else if trc == 4 {
+      EFL_err(st, ploc, "E0963", "cyclic #layer dependency in #provide(...)", "");
+    } else {
+      EFL_err(st, ploc, "E0963", "invalid #provide(...) layer list", "");
+    }
+    return false;
+  }
+
+  tag := EFL_cat2(w, "p", EFL_u64_str(w, cast(u64)st[0].prov_seq));
+  st[0].prov_seq += 1;
+  out_ctx[0] = base_ctx[0];
+  out_ctx[0].prov_active = true;
+  out_ctx[0].prov_tag = tag;
+  out_ctx[0].prov_cnt = mcnt;
+  prov_mask: u64 = 0;
+  for k: 0..<mcnt {
+    li := sorted[k];
+    sidx := st[0].layers[li].svc_idx;
+    out_ctx[0].prov_layer[k] = li;
+    out_ctx[0].prov_svc[k] = sidx;
+    inh_var := "";
+    if base_ctx[0].prov_active && (new_svc_mask & (cast(u64)1 << cast(u64)sidx)) == 0 {
+      for b: 0..<base_ctx[0].prov_cnt {
+        if base_ctx[0].prov_layer[b] == li { inh_var = base_ctx[0].prov_var[b]; break; }
+      }
+    }
+    if inh_var.count > 0 {
+      out_ctx[0].prov_inh[k] = true;
+      out_ctx[0].prov_var[k] = inh_var;
+    } else {
+      out_ctx[0].prov_inh[k] = false;
+      out_ctx[0].prov_var[k] = EFL_cat4(w, "__prov_", tag, "_", EFL_u64_str(w, cast(u64)k));
+    }
+    prov_mask |= (cast(u64)1 << cast(u64)sidx);
+  }
+
+  for k: 0..<mcnt {
+    li := sorted[k];
+    ly := st[0].layers[li];
+    if ly.dep_svc_mask != 0 {
+      sub_ctx := out_ctx[0];
+      sub_ctx.prov_cnt = k;
+      for m: 0..<ly.meth_cnt {
+        lmn := st[0].lmeths[ly.meth_off + m].name;
+        if out_ctx[0].prov_inh[k] && (lmn == "init" || lmn == "deinit") { continue; }
+        EFL_enqueue_spec(tenv, EFL_PendingSpec.{is_layer_meth = true, li = li, lmi = ly.meth_off + m, is_synth = out_ctx[0].prov_inh[k], ctx = sub_ctx}, w);
+      }
+    }
+  }
+
+  out_ctx[0].spec_proc_cnt = 0;
+  out_ctx[0].spec_depth = base_ctx[0].spec_depth + 1;
+  if out_ctx[0].spec_depth <= 4 {
+    orig_pcnt := st[0].orig_proc_cnt;
+    for pi: 0..<orig_pcnt {
+      if !st[0].procs[pi].is_check && pi != base_ctx[0].proc_idx &&
+         EFL_span_reaches_proc(st, toks, body_s, body_e, pi, 0) {
+        umask := EFL_proc_uses_any_svc(st, toks, pi, 0);
+        if (umask & prov_mask) != 0 {
+          st[0].procs[pi].was_specialized = true;
+          if out_ctx[0].spec_proc_cnt >= 128 { w.st[1] = 1; return false; }
+          out_ctx[0].spec_procs[out_ctx[0].spec_proc_cnt] = pi;
+          out_ctx[0].spec_proc_cnt += 1;
+        }
+      }
+    }
+    for si: 0..<out_ctx[0].spec_proc_cnt {
+      pi := out_ctx[0].spec_procs[si];
+      EFL_enqueue_spec(tenv, EFL_PendingSpec.{is_layer_meth = false, pi = pi, ctx = out_ctx[0]}, w);
+    }
+  }
+  return EFL_drain_pending_specs(st, tenv, toks, unit_authority, synth_off, spec_out, ovf, w);
+}
+
+EFL_emit_provide_body :: (
+  st: [] EFS_State, tenv: [] EFL_TypeEnv, pctx: [] EFL_ScopeCtx, toks: [] const PS_Token,
+  lbrace: int, rbrace: int, unit_authority: bool, synth_off: int,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool,
+  w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  bloc := toks[lbrace].loc;
+  EFL_emit_tok(out, cnt, ovf, toks[lbrace]);
+  for k: 0..<pctx[0].prov_cnt {
+    if pctx[0].prov_inh[k] { continue; }
+    li := pctx[0].prov_layer[k];
+    ly := st[0].layers[li];
+    vn := pctx[0].prov_var[k];
+    EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, vn, EFL_TK_COLON, ":", bloc);
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_LBRACK, "[", bloc);
+    EFL_emit_tok(out, cnt, ovf, EFL_int_tok(1, "1", bloc));
+    EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACK, "]", EFL_TK_IDENT, ly.name, bloc);
+    EFL_emit_kt(out, cnt, ovf, EFL_TK_SEMI, ";", bloc);
+    if ly.has_init {
+      in_fn := ifx ly.dep_svc_mask != 0 then EFL_cat4(w, ly.name, "__init__", pctx[0].prov_tag, "")
+                                        else EFL_cat2(w, ly.name, "__init");
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, in_fn, EFL_TK_LPAREN, "(", EFL_TK_IDENT, vn, EFL_TK_LBRACK, "[", bloc);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_DOTDOT, "..", EFL_TK_RBRACK, "]", bloc);
+      if ly.dep_svc_mask != 0 {
+        for pk: 0..<k {
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", bloc);
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, pctx[0].prov_var[pk], EFL_TK_LBRACK, "[", EFL_TK_DOTDOT, "..", EFL_TK_RBRACK, "]", bloc);
+        }
+      }
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_SEMI, ";", bloc);
+    }
+    if ly.has_deinit {
+      de_fn := ifx ly.dep_svc_mask != 0 then EFL_cat4(w, ly.name, "__deinit__", pctx[0].prov_tag, "")
+                                        else EFL_cat2(w, ly.name, "__deinit");
+      EFL_emit_kt4(out, cnt, ovf, EFL_TK_KW, "defer", EFL_TK_IDENT, de_fn, EFL_TK_LPAREN, "(", EFL_TK_IDENT, vn, bloc);
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_LBRACK, "[", EFL_TK_DOTDOT, "..", bloc);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACK, "]", bloc);
+      if ly.dep_svc_mask != 0 {
+        for pk: 0..<k {
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", bloc);
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, pctx[0].prov_var[pk], EFL_TK_LBRACK, "[", EFL_TK_DOTDOT, "..", EFL_TK_RBRACK, "]", bloc);
+        }
+      }
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_SEMI, ";", bloc);
+    }
+  }
+  if !EFL_rewrite_span_ex(st, tenv, pctx, toks, lbrace + 1, rbrace, false, unit_authority, synth_off, out, cnt, ovf, w) {
+    return false;
+  }
+  EFL_emit_tok(out, cnt, ovf, toks[rbrace]);
+  return true;
+}
+
+
+EFL_wrap_try_at :: (
+  st: [] const EFS_State, ctx: [] const EFL_ScopeCtx,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool,
+  es: int, try_loc: PS_Loc, w: EFL_TextBuf
+) #effects(reads, writes, traps) {
+  ee := cnt[0];
+  if es < 0 || es >= ee { return; }
+  wfn := EFL_callee_fails_widen(st, ctx, out, es, ee, w);
+  add := ifx wfn.count > 0 then 4 else 1;
+  if cnt[0] + add > out.tok_cap { ovf[0] = true; return; }
+  shift := ifx wfn.count > 0 then 3 else 1;
+  k := ee;
+  while k > es {
+    k -= 1;
+    EFL_copy_raw_slot(out, k + shift, k);
+  }
+  EFL_put_raw_tok(out, es, ovf, EFL_tok(EFL_TK_KW, "try", try_loc));
+  if wfn.count > 0 {
+    EFL_put_raw_tok(out, es + 1, ovf, EFL_tok(EFL_TK_IDENT, wfn, try_loc));
+    EFL_put_raw_tok(out, es + 2, ovf, EFL_tok(EFL_TK_LPAREN, "(", try_loc));
+    EFL_put_raw_tok(out, ee + 3, ovf, EFL_tok(EFL_TK_RPAREN, ")", try_loc));
+    cnt[0] = ee + 4;
+  } else {
+    cnt[0] = ee + 1;
+  }
+}
+
+EFL_find_try_operand_stop :: (toks: [] const PS_Token, start: int, lim: int) -> int #effects(reads, traps) {
+  p := start;
+  while p < lim {
+    tk := toks[p].kind;
+    if tk == EFL_TK_KW && toks[p].text == "try" {
+      p += 1;
+      if p < lim && toks[p].kind == EFL_TK_BANG { p += 1; }
+      continue;
+    }
+    if tk == EFL_TK_KW && toks[p].text == "cast" {
+      p += 1;
+      if p < lim && toks[p].kind == EFL_TK_COMMA {
+        p += 1;
+        if p < lim && toks[p].kind == EFL_TK_IDENT { p += 1; }
+      }
+      if p < lim && toks[p].kind == EFL_TK_LPAREN {
+        rp := EFL_match_delim(toks, p, EFL_TK_LPAREN, EFL_TK_RPAREN);
+        if rp > p { p = rp + 1; continue; }
+      }
+    }
+    if tk == EFL_TK_BANG || toks[p].text == "-" || toks[p].text == "~" || toks[p].text == "&" || toks[p].text == "*" {
+      p += 1;
+      continue;
+    }
+    break;
+  }
+  if p >= lim { return p; }
+  if toks[p].kind == EFL_TK_LPAREN {
+    rp := EFL_match_delim(toks, p, EFL_TK_LPAREN, EFL_TK_RPAREN);
+    p = ifx rp > p then rp + 1 else p + 1;
+  } else if toks[p].kind == EFL_TK_LBRACK {
+    rb := EFL_match_delim(toks, p, EFL_TK_LBRACK, EFL_TK_RBRACK);
+    p = ifx rb > p then rb + 1 else p + 1;
+  } else {
+    p += 1;
+  }
+  while p < lim {
+    k := toks[p].kind;
+    if k == EFL_TK_LPAREN {
+      rp := EFL_match_delim(toks, p, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if rp < p { break; }
+      p = rp + 1;
+      continue;
+    }
+    if k == EFL_TK_LBRACK {
+      rb := EFL_match_delim(toks, p, EFL_TK_LBRACK, EFL_TK_RBRACK);
+      if rb < p { break; }
+      p = rb + 1;
+      continue;
+    }
+    if k == EFL_TK_DOT {
+      if p + 1 < lim && toks[p + 1].kind == EFL_TK_LBRACE {
+        rb := EFL_match_delim(toks, p + 1, EFL_TK_LBRACE, EFL_TK_RBRACE);
+        if rb < p + 1 { break; }
+        p = rb + 1;
+        continue;
+      }
+      if p + 1 < lim && (toks[p + 1].kind == EFL_TK_IDENT || toks[p + 1].kind == EFL_TK_KW) {
+        p += 2;
+        continue;
+      }
+      break;
+    }
+    if k == EFL_TK_QUESTION && !EFL_is_type_question(toks, p) {
+      p += 1;
+      continue;
+    }
+    if k == EFL_TK_BANG && !(p + 1 < lim && toks[p + 1].kind == EFL_TK_EQ) {
+      p += 1;
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
+EFL_find_orelse_rhs_stop :: (toks: [] const PS_Token, start: int, lim: int) -> int #effects(reads, traps) {
+  p := start;
+  dp := 0; db := 0; dc := 0;
+  while p < lim {
+    k := toks[p].kind;
+    if k == EFL_TK_LPAREN { dp += 1; }
+    else if k == EFL_TK_RPAREN { if dp == 0 { break; } dp -= 1; }
+    else if k == EFL_TK_LBRACK { db += 1; }
+    else if k == EFL_TK_RBRACK { if db == 0 { break; } db -= 1; }
+    else if k == EFL_TK_LBRACE {
+      if dp == 0 && db == 0 && dc == 0 && !(p > start && toks[p - 1].kind == EFL_TK_DOT) { break; }
+      dc += 1;
+    }
+    else if k == EFL_TK_RBRACE { if dc == 0 { break; } dc -= 1; }
+    else if dp == 0 && db == 0 && dc == 0 {
+      tx := toks[p].text;
+      if k == EFL_TK_SEMI || k == EFL_TK_COMMA || k == EFL_TK_NOTEQ ||
+         tx == "==" || tx == "!=" || tx == "<" || tx == "<=" || tx == ">" || tx == ">=" ||
+         tx == "&&" || tx == "||" || (k == EFL_TK_KW && (tx == "then" || tx == "else")) {
+        break;
+      }
+    }
+    p += 1;
+  }
+  return p;
+}
+
+EFL_find_expr_stop :: (toks: [] const PS_Token, start: int, lim: int) -> int #effects(reads, traps) {
+  p := start;
+  dp := 0; db := 0; dc := 0;
+  while p < lim {
+    k := toks[p].kind;
+    if k == EFL_TK_LPAREN { dp += 1; }
+    else if k == EFL_TK_RPAREN { if dp == 0 { break; } dp -= 1; }
+    else if k == EFL_TK_LBRACK { db += 1; }
+    else if k == EFL_TK_RBRACK { if db == 0 { break; } db -= 1; }
+    else if k == EFL_TK_LBRACE {
+      if dp == 0 && db == 0 && dc == 0 && !(p > start && toks[p - 1].kind == EFL_TK_DOT) { break; }
+      dc += 1;
+    }
+    else if k == EFL_TK_RBRACE { if dc == 0 { break; } dc -= 1; }
+    else if dp == 0 && db == 0 && dc == 0 && (k == EFL_TK_SEMI || k == EFL_TK_COMMA) { break; }
+    p += 1;
+  }
+  return p;
+}
+
+EFL_is_struct_lit_field :: (toks: [] const PS_Token, from: int, idx: int) -> bool #effects(reads, traps) {
+  if idx <= from || idx + 1 >= toks.count || toks[idx + 1].kind != EFL_TK_EQ { return false; }
+  if toks[idx - 1].kind != EFL_TK_LBRACE && toks[idx - 1].kind != EFL_TK_COMMA { return false; }
+  p := idx - 1;
+  dc := 0; dp := 0; db := 0;
+  while p >= from {
+    k := toks[p].kind;
+    if k == EFL_TK_RBRACE { dc += 1; }
+    else if k == EFL_TK_LBRACE {
+      if dc == 0 { return p > 0 && toks[p - 1].kind == EFL_TK_DOT; }
+      dc -= 1;
+    } else if k == EFL_TK_RPAREN { dp += 1; }
+    else if k == EFL_TK_LPAREN { if dp == 0 { return false; } dp -= 1; }
+    else if k == EFL_TK_RBRACK { db += 1; }
+    else if k == EFL_TK_LBRACK { if db == 0 { return false; } db -= 1; }
+    else if dc == 0 && dp == 0 && db == 0 && k == EFL_TK_SEMI { return false; }
+    p -= 1;
+  }
+  return false;
+}
+
+EFL_struct_lit_owner :: (toks: [] const PS_Token, from: int, idx: int) -> string #effects(reads, traps) {
+  p := idx - 1;
+  dc := 0; dp := 0; db := 0;
+  while p >= from {
+    k := toks[p].kind;
+    if k == EFL_TK_RBRACE { dc += 1; }
+    else if k == EFL_TK_LBRACE {
+      if dc == 0 {
+        if p >= 2 && toks[p - 1].kind == EFL_TK_DOT && toks[p - 2].kind == EFL_TK_IDENT {
+          return toks[p - 2].text;
+        }
+        return "";
+      }
+      dc -= 1;
+    } else if k == EFL_TK_RPAREN { dp += 1; }
+    else if k == EFL_TK_LPAREN { if dp == 0 { return ""; } dp -= 1; }
+    else if k == EFL_TK_RBRACK { db += 1; }
+    else if k == EFL_TK_LBRACK { if db == 0 { return ""; } db -= 1; }
+    else if dc == 0 && dp == 0 && db == 0 && k == EFL_TK_SEMI { return ""; }
+    p -= 1;
+  }
+  return "";
+}
+
+EFL_infer_expr_type :: (
+  st: [] const EFS_State, tenv: [] const EFL_TypeEnv, ctx: [] const EFL_ScopeCtx,
+  toks: [] const PS_Token, s: int, e: int, w: EFL_TextBuf
+) -> string #effects(reads, writes, traps) {
+  if s >= e || s < 0 || e > toks.count { return ""; }
+  // Strip outer parens
+  if toks[s].kind == EFL_TK_LPAREN && EFL_match_delim(toks, s, EFL_TK_LPAREN, EFL_TK_RPAREN) == e - 1 {
+    return EFL_infer_expr_type(st, tenv, ctx, toks, s + 1, e - 1, w);
+  }
+  // Top-level infix `lhs or_else rhs`:
+  {
+    dp := 0; db := 0; dc := 0;
+    for k: s..<e {
+      tk := toks[k].kind;
+      if tk == EFL_TK_LPAREN { dp += 1; }
+      else if tk == EFL_TK_RPAREN && dp > 0 { dp -= 1; }
+      else if tk == EFL_TK_LBRACK { db += 1; }
+      else if tk == EFL_TK_RBRACK && db > 0 { db -= 1; }
+      else if tk == EFL_TK_LBRACE { dc += 1; }
+      else if tk == EFL_TK_RBRACE && dc > 0 { dc -= 1; }
+      else if dp == 0 && db == 0 && dc == 0 && tk == EFL_TK_KW && toks[k].text == "or_else" && k > s {
+        lty := EFL_infer_expr_type(st, tenv, ctx, toks, s, k, w);
+        if lty.count > 6 && lty[0..<6] == "__Opt_" {
+          return lty[6..<lty.count];
+        }
+      }
+    }
+  }
+  // `some(...)` / `Some(...)`
+  if ((toks[s].kind == EFL_TK_IDENT && (toks[s].text == "Some" || toks[s].text == "some")) ||
+      (toks[s].kind == EFL_TK_KW && toks[s].text == "some")) &&
+     s + 1 < e && toks[s + 1].kind == EFL_TK_LPAREN {
+    rp := EFL_match_delim(toks, s + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+    if rp == e - 1 {
+      ity := EFL_infer_expr_type(st, tenv, ctx, toks, s + 2, rp, w);
+      ri := EFL_find_refine(st, ity);
+      if ri >= 0 && st[0].refines[ri].has_niche { return st[0].refines[ri].opt_name; }
+    }
+  }
+  // Struct literal `Type.{ ... }`
+  if s + 2 < e && toks[s].kind == EFL_TK_IDENT && toks[s + 1].kind == EFL_TK_DOT && toks[s + 2].kind == EFL_TK_LBRACE {
+    return toks[s].text;
+  }
+  // Base atom (`x`, `self`, `fn(...)`, `Svc.m(...)`) followed by `.field`, `[idx]`, `.unwrap()`, `.or_else(...)`
+  cur_ty := "";
+  pos := s;
+  if toks[pos].kind == EFL_TK_IDENT {
+    nm := toks[pos].text;
+    if pos + 3 < e && toks[pos + 1].kind == EFL_TK_DOT && toks[pos + 2].kind == EFL_TK_IDENT && toks[pos + 3].kind == EFL_TK_LPAREN {
+      si := EFS_find_service(st, nm);
+      if si >= 0 {
+        mi := EFL_find_svc_method(st, si, toks[pos + 2].text);
+        rp := EFL_match_delim(toks, pos + 3, EFL_TK_LPAREN, EFL_TK_RPAREN);
+        if mi >= 0 && rp > pos + 3 {
+          sm := st[0].methods[mi];
+          cur_ty = ifx sm.ret_is_void then "void" else EFL_type_span_str(st, toks, sm.ret_start, sm.ret_end, w);
+          pos = rp + 1;
+        }
+      }
+    }
+    if cur_ty.count == 0 && pos + 1 < e && toks[pos + 1].kind == EFL_TK_LPAREN {
+      rp := EFL_match_delim(toks, pos + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if rp > pos + 1 {
+        pi := EFS_find_proc(st, nm);
+        if pi >= 0 { cur_ty = st[0].procs[pi].ret_type; }
+        pos = rp + 1;
+      }
+    }
+    if cur_ty.count == 0 {
+      if nm == "self" && ctx[0].layer_self_active && ctx[0].layer_idx >= 0 {
+        cur_ty = st[0].layers[ctx[0].layer_idx].name;
+      } else {
+        cur_ty = EFL_lookup_local_type(ctx, nm);
+        if cur_ty.count == 0 && ctx[0].layer_self_active && ctx[0].layer_idx >= 0 {
+          cur_ty = EFL_lookup_struct_field(tenv, st[0].layers[ctx[0].layer_idx].name, nm);
+        }
+      }
+      pos += 1;
+    }
+  } else {
+    return "";
+  }
+
+  while pos < e && cur_ty.count > 0 {
+    if toks[pos].kind == EFL_TK_LBRACK {
+      rb := EFL_match_delim(toks, pos, EFL_TK_LBRACK, EFL_TK_RBRACK);
+      if rb < 0 { break; }
+      // Strip leading `[N]` / `[]` / `[] const ` from cur_ty if present
+      if cur_ty[0] == '[' {
+        cb := 0;
+        while cb < cur_ty.count && cur_ty[cb] != ']' { cb += 1; }
+        if cb + 1 < cur_ty.count {
+          rest := cur_ty[cb + 1 ..< cur_ty.count];
+          if rest.count > 6 && rest[0..<6] == "const " { rest = rest[6..<rest.count]; }
+          else if rest.count > 0 && rest[0] == ' ' { rest = rest[1..<rest.count]; }
+          cur_ty = rest;
+        }
+      }
+      pos = rb + 1;
+      continue;
+    }
+    if pos + 1 < e && toks[pos].kind == EFL_TK_DOT && (toks[pos + 1].kind == EFL_TK_IDENT || toks[pos + 1].kind == EFL_TK_KW) {
+      fnm := toks[pos + 1].text;
+      if pos + 2 < e && toks[pos + 2].kind == EFL_TK_LPAREN {
+        mrp := EFL_match_delim(toks, pos + 2, EFL_TK_LPAREN, EFL_TK_RPAREN);
+        if mrp < 0 { break; }
+        if (fnm == "unwrap" || fnm == "or_else") && cur_ty.count > 6 && cur_ty[0..<6] == "__Opt_" {
+          cur_ty = cur_ty[6..<cur_ty.count];
+        } else if (fnm == "is_some" || fnm == "is_none") && cur_ty.count > 6 && cur_ty[0..<6] == "__Opt_" {
+          cur_ty = "bool";
+        }
+        pos = mrp + 1;
+        continue;
+      }
+      cur_ty = EFL_lookup_struct_field(tenv, cur_ty, fnm);
+      pos += 2;
+      continue;
+    }
+    break;
+  }
+  return cur_ty;
+}
+
+EFL_find_src_expr_start :: (toks: [] const PS_Token, from: int, end_pos: int) -> int #effects(reads, traps) {
+  p := end_pos - 1;
+  while p >= from {
+    k := toks[p].kind;
+    if k == EFL_TK_RPAREN || k == EFL_TK_RBRACK || k == EFL_TK_RBRACE {
+      open_k := ifx k == EFL_TK_RPAREN then EFL_TK_LPAREN else (ifx k == EFL_TK_RBRACK then EFL_TK_LBRACK else EFL_TK_LBRACE);
+      depth := 1;
+      p -= 1;
+      while p >= from && depth > 0 {
+        if toks[p].kind == k { depth += 1; }
+        else if toks[p].kind == open_k { depth -= 1; }
+        p -= 1;
+      }
+      if p >= from && toks[p].kind == EFL_TK_DOT { p -= 1; continue; }
+      continue;
+    }
+    if k == EFL_TK_IDENT || (k == EFL_TK_KW && toks[p].text == "some") {
+      if p > from && toks[p - 1].kind == EFL_TK_DOT { p -= 2; continue; }
+      return p;
+    }
+    break;
+  }
+  return p + 1;
+}
+
+EFL_infer_expected_opt_at :: (
+  st: [] const EFS_State, tenv: [] const EFL_TypeEnv, ctx: [] const EFL_ScopeCtx,
+  toks: [] const PS_Token, from: int, idx: int, arg_s: int, arg_e: int, w: EFL_TextBuf
+) -> string #effects(reads, writes, traps) {
+  if arg_s < arg_e {
+    aty := EFL_infer_expr_type(st, tenv, ctx, toks, arg_s, arg_e, w);
+    ri := EFL_find_refine(st, aty);
+    return ifx ri >= 0 && st[0].refines[ri].has_niche then st[0].refines[ri].opt_name else "";
+  }
+  // 1) Struct literal field: `StructName.{ field = null }`
+  if idx >= 2 && toks[idx - 1].kind == EFL_TK_EQ && toks[idx - 2].kind == EFL_TK_IDENT &&
+     EFL_is_struct_lit_field(toks, from, idx - 2) {
+    snm := EFL_struct_lit_owner(toks, from, idx - 2);
+    fty := EFL_lookup_struct_field(tenv, snm, toks[idx - 2].text);
+    return ifx fty.count > 6 && fty[0..<6] == "__Opt_" then fty else "";
+  }
+  // 2) Typed init `v: T? = null` or assignment `lhs = null`:
+  if idx >= 4 && toks[idx - 1].kind == EFL_TK_EQ && toks[idx - 2].kind == EFL_TK_QUESTION &&
+     toks[idx - 3].kind == EFL_TK_IDENT && toks[idx - 4].kind == EFL_TK_COLON {
+    ri := EFL_find_refine(st, toks[idx - 3].text);
+    return ifx ri >= 0 && st[0].refines[ri].has_niche then st[0].refines[ri].opt_name else "";
+  }
+  if idx >= 2 && toks[idx - 1].kind == EFL_TK_EQ {
+    ls := EFL_find_src_expr_start(toks, from, idx - 1);
+    lty := EFL_infer_expr_type(st, tenv, ctx, toks, ls, idx - 1, w);
+    return ifx lty.count > 6 && lty[0..<6] == "__Opt_" then lty else "";
+  }
+  // 3) Direct `return null`:
+  if idx >= 1 && toks[idx - 1].kind == EFL_TK_KW && toks[idx - 1].text == "return" {
+    return ifx ctx[0].ret_type.count > 6 && ctx[0].ret_type[0..<6] == "__Opt_" then ctx[0].ret_type else "";
+  }
+  // 4) Call argument `callee(a0, null, ...)` or conditional `return ifx ... then ... else null`:
+  p := idx - 1;
+  dp := 0; db := 0; dc := 0; arg_i := 0;
+  while p >= from {
+    k := toks[p].kind;
+    if k == EFL_TK_RPAREN { dp += 1; }
+    else if k == EFL_TK_LPAREN {
+      if dp == 0 {
+        if p >= 1 && toks[p - 1].kind == EFL_TK_IDENT {
+          cnm := toks[p - 1].text;
+          if p >= 3 && toks[p - 2].kind == EFL_TK_DOT && toks[p - 3].kind == EFL_TK_IDENT {
+            si := EFS_find_service(st, toks[p - 3].text);
+            if si >= 0 {
+              mi := EFL_find_svc_method(st, si, cnm);
+              if mi >= 0 {
+                sm := st[0].methods[mi];
+                sm_m: [32]int; sm_t: [32]string;
+                sc := EFL_parse_sig_params(st, toks, sm.sig_start, sm.sig_end - 1, sm_m[..], sm_t[..], w);
+                if arg_i < sc && sm_t[arg_i].count > 6 && sm_t[arg_i][0..<6] == "__Opt_" { return sm_t[arg_i]; }
+              }
+            }
+          } else {
+            pty := EFL_lookup_proc_param(tenv, cnm, arg_i);
+            if pty.count > 6 && pty[0..<6] == "__Opt_" { return pty; }
+          }
+          return "";
+        }
+        dp -= 1;
+        if dp < 0 { dp = 0; }
+      } else {
+        dp -= 1;
+      }
+    } else if k == EFL_TK_RBRACK { db += 1; }
+    else if k == EFL_TK_LBRACK { if db == 0 { break; } db -= 1; }
+    else if k == EFL_TK_RBRACE { dc += 1; }
+    else if k == EFL_TK_LBRACE { if dc == 0 { break; } dc -= 1; }
+    else if dp == 0 && db == 0 && dc == 0 {
+      if k == EFL_TK_COMMA { arg_i += 1; }
+      else if k == EFL_TK_SEMI || k == EFL_TK_EQ || k == EFL_TK_COLONEQ { break; }
+      else if k == EFL_TK_KW && toks[p].text == "return" {
+        return ifx ctx[0].ret_type.count > 6 && ctx[0].ret_type[0..<6] == "__Opt_" then ctx[0].ret_type else "";
+      }
+    }
+    p -= 1;
+  }
+  return "";
+}
+
+EFL_rewrite_span_ex :: (
+  st: [] EFS_State, tenv: [] EFL_TypeEnv, ctx: [] EFL_ScopeCtx, toks: [] const PS_Token,
+  from: int, to: int, is_top: bool, unit_authority: bool, synth_off: int,
+  out: EFL_EmitBuf, cnt: [] int, ovf: [] bool,
+  w: EFL_TextBuf
+) -> bool #effects(reads, writes, traps) {
+  i := from;
+  while i < to && toks[i].kind != EFL_TK_EOF {
+    if is_top {
+      skip_to := EFL_in_skipped_decl(st, i);
+      if skip_to >= 0 { i = skip_to; continue; }
+    }
+
+    // `struct #must_consume { ... }` -> `struct @linear { ... }`
+    if toks[i].kind == EFL_TK_KW && toks[i].text == "struct" &&
+       i + 1 < to && toks[i + 1].kind == EFL_TK_DIR && toks[i + 1].text == "must_consume" {
+      EFL_emit_tok(out, cnt, ovf, toks[i]);
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_ANN, "linear", toks[i + 1].loc);
+      i += 2;
+      continue;
+    }
+
+    // Top-level procedure declaration:
+    if is_top && i + 2 < to && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLON2 && toks[i + 2].kind == EFL_TK_LPAREN {
+      pi := -1;
+      for k: 0..<st[0].orig_proc_cnt {
+        if !st[0].procs[k].is_check && st[0].procs[k].decl_start == i && st[0].procs[k].decl_end > i { pi = k; break; }
+      }
+      if pi >= 0 {
+        pm := st[0].procs[pi];
+        rp := EFL_match_delim(toks, i + 2, EFL_TK_LPAREN, EFL_TK_RPAREN);
+        if rp > i + 2 {
+          hdr_end := rp + 1;
+          while hdr_end < pm.decl_end && toks[hdr_end].kind != EFL_TK_LBRACE && toks[hdr_end].kind != EFL_TK_SEMI {
+            if toks[hdr_end].kind == EFL_TK_LPAREN {
+              np := EFL_match_delim(toks, hdr_end, EFL_TK_LPAREN, EFL_TK_RPAREN);
+              if np > hdr_end { hdr_end = np + 1; continue; }
+            }
+            hdr_end += 1;
+          }
+          decl_out_s := cnt[0];
+          EFL_emit_tok(out, cnt, ovf, toks[i]);
+          EFL_emit_tok(out, cnt, ovf, toks[i + 1]);
+          pctx: [1]EFL_ScopeCtx;
+          pctx[0].in_proc = true;
+          pctx[0].proc_idx = pi;
+          pctx[0].ret_type = pm.ret_type;
+          pctx[0].ret_tok_s = pm.ret_tok_s;
+          pctx[0].ret_tok_e = pm.ret_tok_e;
+          pctx[0].ret_is_void = pm.ret_is_void;
+          pctx[0].has_fails = pm.has_fails;
+          pctx[0].fails_type = pm.fails_type;
+          pctx[0].fails_union_idx = pm.fails_union_idx;
+          EFL_emit_param_list(st, pctx[..], toks, i + 2, rp, "", false, out, cnt, ovf);
+          EFL_emit_proc_tail_attrs(st, toks, rp + 1, hdr_end, 0, false, 0, out, cnt, ovf);
+          if hdr_end < pm.decl_end && toks[hdr_end].kind == EFL_TK_LBRACE {
+            if !EFL_rewrite_span_ex(st, tenv, pctx[..], toks, hdr_end, pm.decl_end, false, unit_authority, synth_off, out, cnt, ovf, w) {
+              return false;
+            }
+          } else if hdr_end < pm.decl_end {
+            EFL_emit_tok(out, cnt, ovf, toks[hdr_end]);
+          }
+          st[0].procs[pi].out_start = decl_out_s;
+          st[0].procs[pi].out_end = cnt[0];
+          i = pm.decl_end;
+          continue;
+        }
+      }
+    }
+
+    // Top-level `#test` / `#forall`:
+    if is_top && toks[i].kind == EFL_TK_DIR && (toks[i].text == "test" || toks[i].text == "forall") {
+      ci := -1;
+      for k: 0..<st[0].orig_proc_cnt {
+        if st[0].procs[k].is_check && st[0].procs[k].decl_start == i && st[0].procs[k].decl_end > i { ci = k; break; }
+      }
+      if ci >= 0 {
+        cm := st[0].procs[ci];
+        EFL_emit_tok(out, cnt, ovf, toks[i]);
+        cur := i + 1;
+        prov_dir := -1; prov_lp := -1; prov_rp := -1;
+        while cur < cm.decl_end && toks[cur].kind != EFL_TK_LBRACE {
+          if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "provide" && cur + 1 < cm.decl_end && toks[cur + 1].kind == EFL_TK_LPAREN {
+            prp := EFL_match_delim(toks, cur + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+            prov_dir = cur; prov_lp = cur + 1; prov_rp = prp;
+            cur = prp + 1;
+            continue;
+          }
+          if toks[cur].kind == EFL_TK_DIR && toks[cur].text == "budget" && cur + 1 < cm.decl_end && toks[cur + 1].kind == EFL_TK_LPAREN {
+            brp := EFL_match_delim(toks, cur + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+            cur = brp + 1;
+            continue;
+          }
+          EFL_emit_tok(out, cnt, ovf, toks[cur]);
+          cur += 1;
+        }
+        if cur < cm.decl_end && toks[cur].kind == EFL_TK_LBRACE {
+          rb := cm.decl_end - 1;
+          cctx: [1]EFL_ScopeCtx;
+          cctx[0].in_proc = true;
+          cctx[0].proc_idx = ci;
+          cctx[0].ret_type = "void";
+          cctx[0].ret_is_void = true;
+          if prov_dir >= 0 {
+            pctx: [1]EFL_ScopeCtx;
+            if !EFL_prepare_provide_ctx(st, tenv, toks, prov_dir, prov_lp, prov_rp, cur, cm.decl_end, cctx[..], pctx[..], unit_authority, synth_off, out, ovf, w) {
+              return false;
+            }
+            if !EFL_emit_provide_body(st, tenv, pctx[..], toks, cur, rb, unit_authority, synth_off, out, cnt, ovf, w) {
+              return false;
+            }
+          } else {
+            if !EFL_rewrite_span_ex(st, tenv, cctx[..], toks, cur, cm.decl_end, false, unit_authority, synth_off, out, cnt, ovf, w) {
+              return false;
+            }
+          }
+        }
+        i = cm.decl_end;
+        continue;
+      }
+    }
+
+    // Lexical `#provide(L1, L2, ...) { ... }` inside a procedure or `#test` body:
+    if !is_top && toks[i].kind == EFL_TK_DIR && toks[i].text == "provide" &&
+       i + 1 < to && toks[i + 1].kind == EFL_TK_LPAREN {
+      prp := EFL_match_delim(toks, i + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if prp < 0 || prp + 1 >= to || toks[prp + 1].kind != EFL_TK_LBRACE {
+        EFL_err(st, EFL_ag_loc(toks[i].loc), "E0963", "expected '{' after #provide(...)", "");
+        return false;
+      }
+      brb := EFL_match_delim(toks, prp + 1, EFL_TK_LBRACE, EFL_TK_RBRACE);
+      if brb < 0 || brb >= to {
+        EFL_err(st, EFL_ag_loc(toks[i].loc), "E0963", "unclosed '{' in #provide(...) block", "");
+        return false;
+      }
+      pctx: [1]EFL_ScopeCtx;
+      if !EFL_prepare_provide_ctx(st, tenv, toks, i, i + 1, prp, prp + 1, brb + 1, ctx, pctx[..], unit_authority, synth_off, out, ovf, w) {
+        return false;
+      }
+      if !EFL_emit_provide_body(st, tenv, pctx[..], toks, prp + 1, brb, unit_authority, synth_off, out, cnt, ovf, w) {
+        return false;
+      }
+      i = brb + 1;
+      continue;
+    }
+
+    // Top-level struct field OR local declaration `name : Refined? (= null)?`:
+    if i + 3 < to && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLON &&
+       toks[i + 2].kind == EFL_TK_IDENT && toks[i + 3].kind == EFL_TK_QUESTION &&
+       EFL_is_type_question(toks, i + 3) {
+      ri := EFL_find_refine(st, toks[i + 2].text);
+      if ri >= 0 && st[0].refines[ri].has_niche {
+        onm := st[0].refines[ri].opt_name;
+        if !is_top { EFL_push_local(ctx, toks[i].text, onm); }
+        EFL_emit_tok(out, cnt, ovf, toks[i]);
+        EFL_emit_tok(out, cnt, ovf, toks[i + 1]);
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, onm, toks[i + 2].loc);
+        i += 4;
+        if i + 1 < to && toks[i].kind == EFL_TK_EQ &&
+           ((toks[i + 1].kind == EFL_TK_IDENT && toks[i + 1].text == "None") || (toks[i + 1].kind == EFL_TK_KW && toks[i + 1].text == "null")) {
+          EFL_emit_tok(out, cnt, ovf, toks[i]);
+          nl := toks[i + 1].loc;
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, onm, EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", EFL_TK_RBRACE, "}", nl);
+          i += 2;
+        }
+        continue;
+      }
+    }
+    if !is_top && i + 2 < to && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLON {
+      ts := i + 2;
+      te := ts;
+      while te < to && toks[te].kind != EFL_TK_EQ && toks[te].kind != EFL_TK_SEMI && toks[te].kind != EFL_TK_COMMA && toks[te].kind != EFL_TK_RPAREN {
+        te += 1;
+      }
+      if te > ts { EFL_push_local(ctx, toks[i].text, EFL_type_span_str(st, toks, ts, te, w)); }
+    }
+    if !is_top && i + 2 < to && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_COLONEQ {
+      vname := toks[i].text;
+      estop_v := EFL_find_expr_stop(toks, i + 2, to);
+      ity := EFL_infer_expr_type(st, tenv, ctx, toks, i + 2, estop_v, w);
+      if ity.count > 0 {
+        EFL_push_local(ctx, vname, ity);
+      }
+    }
+
+    // Range-exhaustive `switch <expr> { ... }` on `where`-refined integers AND `switch <opt> { case some(v) ... case none ... }` on 1B niche Option:
+    if !is_top && toks[i].kind == EFL_TK_KW && toks[i].text == "switch" && i + 2 < to {
+      sw_lb := i + 1;
+      dp_s := 0; db_s := 0;
+      while sw_lb < to {
+        sk := toks[sw_lb].kind;
+        if sk == EFL_TK_LPAREN { dp_s += 1; }
+        else if sk == EFL_TK_RPAREN { if dp_s > 0 { dp_s -= 1; } }
+        else if sk == EFL_TK_LBRACK { db_s += 1; }
+        else if sk == EFL_TK_RBRACK { if db_s > 0 { db_s -= 1; } }
+        else if dp_s == 0 && db_s == 0 && sk == EFL_TK_LBRACE && !(sw_lb > i + 1 && toks[sw_lb - 1].kind == EFL_TK_DOT) { break; }
+        else if dp_s == 0 && db_s == 0 && sk == EFL_TK_SEMI { sw_lb = to; break; }
+        sw_lb += 1;
+      }
+      if sw_lb > i + 1 && sw_lb < to && toks[sw_lb].kind == EFL_TK_LBRACE {
+        srb := EFL_match_delim(toks, sw_lb, EFL_TK_LBRACE, EFL_TK_RBRACE);
+        vty := EFL_infer_expr_type(st, tenv, ctx, toks, i + 1, sw_lb, w);
+        // Case A: 1-byte niche Option `switch opt { case some(v) { ... } case none { ... } }`
+        if srb > sw_lb && vty.count > 6 && vty[0..<6] == "__Opt_" {
+          ori := EFL_find_refine(st, vty[6..<vty.count]);
+          if ori >= 0 && st[0].refines[ori].has_niche {
+            orf := st[0].refines[ori];
+            some_var := ""; some_bs := -1; some_be := -1;
+            none_bs := -1; none_be := -1;
+            ok_opt_sw := true;
+            ak := sw_lb + 1;
+            while ak < srb {
+              if toks[ak].kind == EFL_TK_KW && toks[ak].text == "case" && ak + 1 < srb {
+                if (toks[ak + 1].text == "some" || toks[ak + 1].text == "Some") && ak + 4 < srb &&
+                   toks[ak + 2].kind == EFL_TK_LPAREN && toks[ak + 3].kind == EFL_TK_IDENT && toks[ak + 4].kind == EFL_TK_RPAREN {
+                  some_var = toks[ak + 3].text;
+                  ap := ak + 5;
+                  if ap < srb && toks[ap].kind == EFL_TK_COLON { ap += 1; }
+                  if ap < srb && toks[ap].kind == EFL_TK_LBRACE {
+                    arb := EFL_match_delim(toks, ap, EFL_TK_LBRACE, EFL_TK_RBRACE);
+                    if arb > ap { some_bs = ap + 1; some_be = arb; ak = arb + 1; continue; }
+                  }
+                } else if toks[ak + 1].text == "none" || toks[ak + 1].text == "None" || toks[ak + 1].text == "null" {
+                  ap := ak + 2;
+                  if ap < srb && toks[ap].kind == EFL_TK_COLON { ap += 1; }
+                  if ap < srb && toks[ap].kind == EFL_TK_LBRACE {
+                    arb := EFL_match_delim(toks, ap, EFL_TK_LBRACE, EFL_TK_RBRACE);
+                    if arb > ap { none_bs = ap + 1; none_be = arb; ak = arb + 1; continue; }
+                  }
+                }
+                ok_opt_sw = false; break;
+              } else if toks[ak].kind == EFL_TK_KW && toks[ak].text == "else" && ak + 1 < srb && toks[ak + 1].kind == EFL_TK_LBRACE {
+                arb := EFL_match_delim(toks, ak + 1, EFL_TK_LBRACE, EFL_TK_RBRACE);
+                if arb > ak + 1 { none_bs = ak + 2; none_be = arb; ak = arb + 1; continue; }
+              }
+              ak += 1;
+            }
+            if ok_opt_sw && some_bs >= 0 && none_bs >= 0 {
+              sw_loc := toks[i].loc;
+              sw_var := EFL_cat2(w, "__sw_opt_", EFL_u64_str(w, cast(u64)tenv[0].sw_seq));
+              tenv[0].sw_seq += 1;
+              EFL_emit_kt(out, cnt, ovf, EFL_TK_LBRACE, "{", sw_loc);
+              EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, sw_var, EFL_TK_COLONEQ, ":=", sw_loc);
+              if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 1, sw_lb, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+              EFL_emit_kt2(out, cnt, ovf, EFL_TK_SEMI, ";", EFL_TK_KW, "if", sw_loc);
+              EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, sw_var, EFL_TK_DOT, ".", EFL_TK_IDENT, "raw", EFL_TK_NOTEQ, "!=", sw_loc);
+              EFL_emit_signed_int(out, cnt, ovf, w, orf.niche_val, sw_loc);
+              EFL_emit_kt(out, cnt, ovf, EFL_TK_LBRACE, "{", sw_loc);
+              sctx: [1]EFL_ScopeCtx; sctx[0] = ctx[0];
+              if some_var.count > 0 && some_var != "_" {
+                EFL_push_local(sctx[..], some_var, orf.name);
+                EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, some_var, EFL_TK_COLONEQ, ":=", EFL_TK_IDENT, orf.name, EFL_TK_DOT, ".", sw_loc);
+                EFL_emit_kt4(out, cnt, ovf, EFL_TK_LBRACE, "{", EFL_TK_IDENT, "value", EFL_TK_EQ, "=", EFL_TK_IDENT, sw_var, sw_loc);
+                EFL_emit_kt4(out, cnt, ovf, EFL_TK_DOT, ".", EFL_TK_IDENT, "raw", EFL_TK_RBRACE, "}", EFL_TK_SEMI, ";", sw_loc);
+              }
+              if !EFL_rewrite_span_ex(st, tenv, sctx[..], toks, some_bs, some_be, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+              EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_KW, "else", sw_loc);
+              EFL_emit_kt(out, cnt, ovf, EFL_TK_LBRACE, "{", sw_loc);
+              if !EFL_rewrite_span_ex(st, tenv, ctx, toks, none_bs, none_be, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+              EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACE, "}", EFL_TK_RBRACE, "}", sw_loc);
+              i = srb + 1;
+              continue;
+            }
+          }
+        }
+        // Case B: `where`-refined integer `switch <scrut> { case ... }` (unbounded s64 range!)
+        ri := EFL_find_refine(st, vty);
+        if srb > sw_lb && ri >= 0 {
+          rf := st[0].refines[ri];
+          cvals: [1024]s64;
+          ccnt := 0;
+          has_else := false;
+          k := sw_lb + 1;
+          while k < srb {
+            if toks[k].kind == EFL_TK_LBRACE {
+              nb := EFL_match_delim(toks, k, EFL_TK_LBRACE, EFL_TK_RBRACE);
+              if nb > k { k = nb + 1; continue; }
+            }
+            if toks[k].kind == EFL_TK_KW && toks[k].text == "else" { has_else = true; }
+            if toks[k].kind == EFL_TK_KW && toks[k].text == "case" {
+              p := k + 1;
+              while p < srb && toks[p].kind != EFL_TK_LBRACE && toks[p].kind != EFL_TK_COLON {
+                nx: [1]int; cv: [1]s64;
+                if EFL_parse_signed_lit(toks, p, nx[..], cv[..]) {
+                  if cv[0] >= rf.lo && cv[0] <= rf.hi && ccnt < 1024 {
+                    // Insertion sort into cvals[0..<ccnt]
+                    ins := ccnt;
+                    while ins > 0 && cvals[ins - 1] > cv[0] {
+                      cvals[ins] = cvals[ins - 1];
+                      ins -= 1;
+                    }
+                    cvals[ins] = cv[0];
+                    ccnt += 1;
+                  }
+                  p = nx[0];
+                } else {
+                  p += 1;
+                }
+              }
+            }
+            k += 1;
+          }
+          if !has_else {
+            expect := rf.lo;
+            covered_all := false;
+            for m: 0..<ccnt {
+              if cvals[m] > expect { break; }
+              if cvals[m] == expect {
+                if expect == rf.hi { covered_all = true; break; }
+                expect += 1;
+              }
+            }
+            if !covered_all {
+              miss := expect;
+              umag: u64 = ifx miss == (-9223372036854775807 - 1) then cast(u64)9223372036854775808 else (ifx miss < 0 then cast(u64)(-miss) else cast(u64)miss);
+              ms := ifx miss < 0 then EFL_cat2(w, "-", EFL_u64_str(w, umag)) else EFL_u64_str(w, umag);
+              EFL_err(st, EFL_ag_loc(toks[i].loc), "E0904", EFL_cat4(w, "non-exhaustive switch on refined type '", rf.name, "': missing value ", ms), "cover all values in the 'where' refinement range or add an else arm");
+              return false;
+            }
+          }
+          total_cases := 0;
+          ck := sw_lb + 1;
+          while ck < srb {
+            if toks[ck].kind == EFL_TK_LBRACE {
+              nb := EFL_match_delim(toks, ck, EFL_TK_LBRACE, EFL_TK_RBRACE);
+              if nb > ck { ck = nb + 1; continue; }
+            }
+            if toks[ck].kind == EFL_TK_KW && toks[ck].text == "case" { total_cases += 1; }
+            ck += 1;
+          }
+          sloc := toks[i + 1].loc;
+          is_simple_ident := (sw_lb == i + 2 && toks[i + 1].kind == EFL_TK_IDENT &&
+                              !(ctx[0].layer_self_active && EFL_is_layer_field(st, ctx[0].layer_idx, toks[i + 1].text)));
+          sw_v := "";
+          if !is_simple_ident {
+            sw_v = EFL_cat2(w, "__sw_ref_", EFL_u64_str(w, cast(u64)tenv[0].sw_seq));
+            tenv[0].sw_seq += 1;
+            EFL_emit_kt(out, cnt, ovf, EFL_TK_LBRACE, "{", sloc);
+            EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, sw_v, EFL_TK_COLONEQ, ":=", EFL_TK_LPAREN, "(", EFL_TK_LPAREN, "(", sloc);
+            cnt[0] -= 1; // single '('
+            if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 1, sw_lb, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+            EFL_emit_kt4(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_DOT, ".", EFL_TK_IDENT, "value", EFL_TK_SEMI, ";", sloc);
+          }
+          sname := toks[i + 1].text;
+          arm_i := 0;
+          ak := sw_lb + 1;
+          while ak < srb {
+            if toks[ak].kind == EFL_TK_KW && toks[ak].text == "case" {
+              is_last_exh := !has_else && arm_i + 1 == total_cases;
+              if is_last_exh {
+                if arm_i > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_KW, "else", toks[ak].loc); }
+              } else {
+                if arm_i > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_KW, "else", toks[ak].loc); }
+                EFL_emit_kt(out, cnt, ovf, EFL_TK_KW, "if", toks[ak].loc);
+              }
+              ap := ak + 1;
+              cond_i := 0;
+              while ap < srb && toks[ap].kind != EFL_TK_LBRACE && toks[ap].kind != EFL_TK_COLON {
+                nx: [1]int; cv: [1]s64;
+                if EFL_parse_signed_lit(toks, ap, nx[..], cv[..]) {
+                  if !is_last_exh {
+                    if cond_i > 0 { EFL_emit_kt(out, cnt, ovf, cast(u32)51, "||", toks[ap].loc); }
+                    if is_simple_ident {
+                      EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, sname, EFL_TK_DOT, ".", EFL_TK_IDENT, "value", EFL_TK_EQEQ, "==", sloc);
+                    } else {
+                      EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, sw_v, EFL_TK_EQEQ, "==", sloc);
+                    }
+                    EFL_emit_signed_int(out, cnt, ovf, w, cv[0], toks[ap].loc);
+                    cond_i += 1;
+                  }
+                  ap = nx[0];
+                } else {
+                  ap += 1;
+                }
+              }
+              if ap < srb && toks[ap].kind == EFL_TK_COLON { ap += 1; }
+              if ap < srb && toks[ap].kind == EFL_TK_LBRACE {
+                arb := EFL_match_delim(toks, ap, EFL_TK_LBRACE, EFL_TK_RBRACE);
+                if arb > ap {
+                  if !EFL_rewrite_span_ex(st, tenv, ctx, toks, ap, arb + 1, false, unit_authority, synth_off, out, cnt, ovf, w) {
+                    return false;
+                  }
+                  ak = arb + 1;
+                  arm_i += 1;
+                  continue;
+                }
+              }
+            } else if toks[ak].kind == EFL_TK_KW && toks[ak].text == "else" {
+              EFL_emit_tok(out, cnt, ovf, toks[ak]);
+              ap := ak + 1;
+              if ap < srb && toks[ap].kind == EFL_TK_LBRACE {
+                arb := EFL_match_delim(toks, ap, EFL_TK_LBRACE, EFL_TK_RBRACE);
+                if arb > ap {
+                  if !EFL_rewrite_span_ex(st, tenv, ctx, toks, ap, arb + 1, false, unit_authority, synth_off, out, cnt, ovf, w) {
+                    return false;
+                  }
+                  ak = arb + 1;
+                  continue;
+                }
+              }
+            }
+            ak += 1;
+          }
+          if !is_simple_ident { EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", sloc); }
+          i = srb + 1;
+          continue;
+        }
+      }
+    }
+
+    // 1-byte niche Option type `Refined?` (both top-level struct/type decls and local expressions):
+    if i + 1 < to && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_QUESTION &&
+       EFL_is_type_question(toks, i + 1) {
+      ri := EFL_find_refine(st, toks[i].text);
+      if ri >= 0 && st[0].refines[ri].has_niche {
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, st[0].refines[ri].opt_name, toks[i].loc);
+        i += 2; continue;
+      }
+    }
+    if !is_top && ((toks[i].kind == EFL_TK_IDENT && (toks[i].text == "Some" || toks[i].text == "some")) ||
+                   (toks[i].kind == EFL_TK_KW && toks[i].text == "some")) &&
+       i + 1 < to && toks[i + 1].kind == EFL_TK_LPAREN {
+      srp := EFL_match_delim(toks, i + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if srp > i + 1 {
+        onm := EFL_infer_expected_opt_at(st, tenv, ctx, toks, from, i, i + 2, srp, w);
+        if onm.count > 0 {
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, EFL_cat2(w, onm, "__some"), toks[i].loc);
+          EFL_emit_tok(out, cnt, ovf, toks[i + 1]);
+          if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 2, srp, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+          EFL_emit_tok(out, cnt, ovf, toks[srp]);
+          i = srp + 1; continue;
+        }
+      }
+    }
+    if !is_top && ((toks[i].kind == EFL_TK_IDENT && toks[i].text == "None") ||
+                   (toks[i].kind == EFL_TK_KW && toks[i].text == "null")) &&
+       !(i > from && (toks[i - 1].kind == EFL_TK_DOT || (toks[i - 1].kind == EFL_TK_KW && toks[i - 1].text == "case"))) {
+      onm := EFL_infer_expected_opt_at(st, tenv, ctx, toks, from, i, i, i, w);
+      if onm.count > 0 {
+        nl := toks[i].loc;
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, onm, EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", EFL_TK_RBRACE, "}", nl);
+        i += 1; continue;
+      }
+    }
+    // Arbitrary receiver `.is_some()` / `.is_none()` / `.unwrap()` / `.or_else(fb)`:
+    if !is_top && i + 2 < to && toks[i].kind == EFL_TK_DOT &&
+       (toks[i + 1].kind == EFL_TK_IDENT || toks[i + 1].kind == EFL_TK_KW) &&
+       (toks[i + 1].text == "is_some" || toks[i + 1].text == "is_none" || toks[i + 1].text == "unwrap" || toks[i + 1].text == "or_else") &&
+       toks[i + 2].kind == EFL_TK_LPAREN && cnt[0] > 0 {
+      mrp := EFL_match_delim(toks, i + 2, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if mrp > i + 2 {
+        rs_src := EFL_find_src_expr_start(toks, from, i);
+        rty := EFL_infer_expr_type(st, tenv, ctx, toks, rs_src, i, w);
+        if rty.count > 6 && rty[0..<6] == "__Opt_" {
+          es_out := EFL_find_expr_start_in_out(out, cnt[0]);
+          ee_out := cnt[0];
+          if es_out >= 0 && es_out < ee_out {
+            ml := toks[i].loc;
+            if toks[i + 1].text == "or_else" && mrp > i + 3 {
+              if cnt[0] + 4 > out.tok_cap { ovf[0] = true; return false; }
+              sk := ee_out;
+              while sk > es_out {
+                sk -= 1;
+                EFL_copy_raw_slot(out, sk + 3, sk);
+              }
+              fn_to := EFL_cat2(w, rty, "__to_opt");
+              EFL_put_raw_tok(out, es_out, ovf, EFL_tok(EFL_TK_LPAREN, "(", ml));
+              EFL_put_raw_tok(out, es_out + 1, ovf, EFL_tok(EFL_TK_IDENT, fn_to, ml));
+              EFL_put_raw_tok(out, es_out + 2, ovf, EFL_tok(EFL_TK_LPAREN, "(", ml));
+              cnt[0] = ee_out + 3;
+              EFL_emit_kt2(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_KW, "or_else", ml);
+              EFL_emit_kt(out, cnt, ovf, EFL_TK_LPAREN, "(", ml);
+              if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 3, mrp, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+              EFL_emit_kt2(out, cnt, ovf, EFL_TK_RPAREN, ")", EFL_TK_RPAREN, ")", toks[mrp].loc);
+              i = mrp + 1;
+              continue;
+            }
+            if cnt[0] + 3 > out.tok_cap { ovf[0] = true; return false; }
+            sk := ee_out;
+            while sk > es_out {
+              sk -= 1;
+              EFL_copy_raw_slot(out, sk + 2, sk);
+            }
+            fn := EFL_cat3(w, rty, "__", toks[i + 1].text);
+            EFL_put_raw_tok(out, es_out, ovf, EFL_tok(EFL_TK_IDENT, fn, ml));
+            EFL_put_raw_tok(out, es_out + 1, ovf, EFL_tok(EFL_TK_LPAREN, "(", ml));
+            cnt[0] = ee_out + 2;
+            EFL_emit_kt(out, cnt, ovf, EFL_TK_RPAREN, ")", toks[mrp].loc);
+            i = mrp + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Lazy infix `lhs or_else rhs` and `lhs == null` / `lhs != null` on 1-byte niche `Refined?` (`__Opt_<Refined>`):
+    if !is_top && i + 1 < to && cnt[0] > 0 &&
+       ((toks[i].kind == EFL_TK_KW && toks[i].text == "or_else") ||
+        ((toks[i].text == "==" || toks[i].text == "!=") &&
+         ((toks[i + 1].kind == EFL_TK_KW && toks[i + 1].text == "null") ||
+          (toks[i + 1].kind == EFL_TK_IDENT && toks[i + 1].text == "None")))) {
+      rs_src := EFL_find_src_expr_start(toks, from, i);
+      rty := EFL_infer_expr_type(st, tenv, ctx, toks, rs_src, i, w);
+      if rty.count > 6 && rty[0..<6] == "__Opt_" {
+        es_out := EFL_find_expr_start_in_out(out, cnt[0]);
+        ee_out := cnt[0];
+        if es_out >= 0 && es_out < ee_out {
+          if cnt[0] + 4 > out.tok_cap { ovf[0] = true; return false; }
+          sk := ee_out;
+          while sk > es_out {
+            sk -= 1;
+            EFL_copy_raw_slot(out, sk + 2, sk);
+          }
+          ml := toks[i].loc;
+          fn_to := EFL_cat2(w, rty, "__to_opt");
+          EFL_put_raw_tok(out, es_out, ovf, EFL_tok(EFL_TK_IDENT, fn_to, ml));
+          EFL_put_raw_tok(out, es_out + 1, ovf, EFL_tok(EFL_TK_LPAREN, "(", ml));
+          cnt[0] = ee_out + 2;
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_RPAREN, ")", ml);
+          EFL_emit_tok(out, cnt, ovf, toks[i]);
+          if toks[i].kind == EFL_TK_KW && toks[i].text == "or_else" {
+            i += 1;
+          } else {
+            EFL_emit_kt(out, cnt, ovf, EFL_TK_KW, "null", toks[i + 1].loc);
+            i += 2;
+          }
+          continue;
+        }
+      }
+    }
+
+    // `#layer` method field access (`self.field` or bare `field` -> `__self[0].field`):
+    if !is_top && ctx[0].layer_self_active && toks[i].kind == EFL_TK_IDENT &&
+       !(i > from && toks[i - 1].kind == EFL_TK_DOT) {
+      if toks[i].text == "self" && i + 2 < to && toks[i + 1].kind == EFL_TK_DOT && toks[i + 2].kind == EFL_TK_IDENT &&
+         EFL_is_layer_field(st, ctx[0].layer_idx, toks[i + 2].text) {
+        fl := toks[i].loc;
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, "__self", EFL_TK_LBRACK, "[", fl);
+        EFL_emit_tok(out, cnt, ovf, EFL_int_tok(0, "0", fl));
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACK, "]", fl);
+        EFL_emit_tok(out, cnt, ovf, toks[i + 1]);
+        EFL_emit_tok(out, cnt, ovf, toks[i + 2]);
+        i += 3; continue;
+      }
+      is_struct_fld := EFL_is_struct_lit_field(toks, from, i);
+      if !is_struct_fld && EFL_lookup_local_type(ctx, toks[i].text).count == 0 &&
+         !(i + 1 < to && (toks[i + 1].kind == EFL_TK_COLON || toks[i + 1].kind == EFL_TK_COLONEQ || toks[i + 1].kind == EFL_TK_LPAREN)) &&
+         EFL_is_layer_field(st, ctx[0].layer_idx, toks[i].text) {
+        fl := toks[i].loc;
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, "__self", EFL_TK_LBRACK, "[", fl);
+        EFL_emit_tok(out, cnt, ovf, EFL_int_tok(0, "0", fl));
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_RBRACK, "]", EFL_TK_DOT, ".", fl);
+        EFL_emit_tok(out, cnt, ovf, toks[i]);
+        i += 1; continue;
+      }
+    }
+
+    // `#service` capability call `Svc.method(args...)`:
+    if !is_top && i + 3 < to && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_DOT &&
+       toks[i + 2].kind == EFL_TK_IDENT && toks[i + 3].kind == EFL_TK_LPAREN &&
+       !(i > from && toks[i - 1].kind == EFL_TK_DOT) {
+      si := EFS_find_service(st, toks[i].text);
+      if si >= 0 {
+        mname := toks[i + 2].text;
+        mi := EFL_find_svc_method(st, si, mname);
+        if mi < 0 {
+          EFL_err(st, EFL_ag_loc(toks[i + 2].loc), "E0963", EFL_cat4(w, "unknown method '", mname, "' on #service '", toks[i].text), "");
+          return false;
+        }
+        crp := EFL_match_delim(toks, i + 3, EFL_TK_LPAREN, EFL_TK_RPAREN);
+        if crp < 0 || crp >= to { return false; }
+        EFL_record_svc_use(st, EFL_ag_loc(toks[i].loc), toks[i].text);
+        cloc := toks[i].loc;
+        slot := EFL_find_prov_slot(ctx, si);
+        if slot >= 0 {
+          li := ctx[0].prov_layer[slot];
+          ly := st[0].layers[li];
+          base_fn := EFL_cat3(w, ly.name, "__", mname);
+          fn := ifx ly.dep_svc_mask != 0 then EFL_cat3(w, base_fn, "__", ctx[0].prov_tag) else base_fn;
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, fn, cloc);
+          EFL_emit_tok(out, cnt, ovf, toks[i + 3]);
+          EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, ctx[0].prov_var[slot], EFL_TK_LBRACK, "[", EFL_TK_DOTDOT, "..", EFL_TK_RBRACK, "]", cloc);
+          if ly.dep_svc_mask != 0 {
+            for pk: 0..<slot {
+              EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", cloc);
+              EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, ctx[0].prov_var[pk], EFL_TK_LBRACK, "[", EFL_TK_DOTDOT, "..", EFL_TK_RBRACK, "]", cloc);
+            }
+          }
+          if crp > i + 4 {
+            EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", cloc);
+            if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 4, crp, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+          }
+          EFL_emit_tok(out, cnt, ovf, toks[crp]);
+        } else {
+          fn := EFL_cat3(w, toks[i].text, "__svc__", mname);
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, fn, cloc);
+          EFL_emit_tok(out, cnt, ovf, toks[i + 3]);
+          if crp > i + 4 {
+            if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 4, crp, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+          }
+          EFL_emit_tok(out, cnt, ovf, toks[crp]);
+        }
+        i = crp + 1;
+        continue;
+      }
+    }
+
+    // Specialized helper call `helper(args...)` inside `#provide(...)`:
+    if !is_top && ctx[0].prov_active && i + 1 < to && toks[i].kind == EFL_TK_IDENT && toks[i + 1].kind == EFL_TK_LPAREN &&
+       !(i > from && toks[i - 1].kind == EFL_TK_DOT) {
+      pi := -1;
+      for k: 0..<st[0].orig_proc_cnt {
+        if !st[0].procs[k].is_check && st[0].procs[k].name == toks[i].text { pi = k; break; }
+      }
+      is_spec := false;
+      if pi >= 0 {
+        for si: 0..<ctx[0].spec_proc_cnt {
+          if ctx[0].spec_procs[si] == pi { is_spec = true; break; }
+        }
+      }
+      if is_spec {
+        crp := EFL_match_delim(toks, i + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+        if crp > i {
+          cloc := toks[i].loc;
+          sp_fn := EFL_cat3(w, toks[i].text, "__", ctx[0].prov_tag);
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, sp_fn, cloc);
+          EFL_emit_tok(out, cnt, ovf, toks[i + 1]);
+          for pk: 0..<ctx[0].prov_cnt {
+            if pk > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", cloc); }
+            EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, ctx[0].prov_var[pk], EFL_TK_LBRACK, "[", EFL_TK_DOTDOT, "..", EFL_TK_RBRACK, "]", cloc);
+          }
+          if crp > i + 2 {
+            if ctx[0].prov_cnt > 0 { EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", cloc); }
+            if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 2, crp, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+          }
+          EFL_emit_tok(out, cnt, ovf, toks[crp]);
+          i = crp + 1;
+          continue;
+        }
+      }
+    }
+
+    // `#fails` constructors `ok(...)` and `err(...)`:
+    if !is_top && ctx[0].has_fails && i + 1 < to && toks[i].kind == EFL_TK_IDENT &&
+       (toks[i].text == "ok" || toks[i].text == "err") && toks[i + 1].kind == EFL_TK_LPAREN &&
+       !(i > from && (toks[i - 1].kind == EFL_TK_DOT || (toks[i - 1].kind == EFL_TK_KW && toks[i - 1].text == "case"))) {
+      crp := EFL_match_delim(toks, i + 1, EFL_TK_LPAREN, EFL_TK_RPAREN);
+      if crp > i {
+        rloc := toks[i].loc;
+        EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, "Result", EFL_TK_LPAREN, "(", rloc);
+        if !ctx[0].ret_is_void && ctx[0].ret_tok_e > ctx[0].ret_tok_s {
+          EFL_emit_type_toks(st, toks, ctx[0].ret_tok_s, ctx[0].ret_tok_e, out, cnt, ovf);
+        } else if !ctx[0].ret_is_void && ctx[0].ret_type.count > 0 {
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, ctx[0].ret_type, rloc);
+        } else {
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "void", rloc);
+        }
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_COMMA, ",", rloc);
+        EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, ctx[0].fails_type, EFL_TK_RPAREN, ")", EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", rloc);
+        if toks[i].text == "ok" {
+          EFL_emit_kt(out, cnt, ovf, EFL_TK_IDENT, "ok", rloc);
+          if crp > i + 2 {
+            EFL_emit_kt(out, cnt, ovf, EFL_TK_EQ, "=", rloc);
+            if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 2, crp, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+          }
+        } else {
+          EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, "err", EFL_TK_EQ, "=", rloc);
+          if ctx[0].fails_union_idx >= 0 && crp > i + 2 {
+            u := st[0].unions[ctx[0].fails_union_idx];
+            arm := st[0].union_arms[u.arm_off];
+            ety := EFL_infer_expr_type(st, tenv, ctx, toks, i + 2, crp, w);
+            cand := ifx ety.count > 0 then ety else toks[i + 2].text;
+            for a: 0..<u.arm_cnt {
+              if st[0].union_arms[u.arm_off + a] == cand { arm = cand; break; }
+            }
+            EFL_emit_kt4(out, cnt, ovf, EFL_TK_IDENT, u.name, EFL_TK_DOT, ".", EFL_TK_LBRACE, "{", EFL_TK_IDENT, arm, rloc);
+            EFL_emit_kt(out, cnt, ovf, EFL_TK_EQ, "=", rloc);
+            if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 2, crp, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+            EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", rloc);
+          } else {
+            if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 2, crp, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+          }
+        }
+        EFL_emit_kt(out, cnt, ovf, EFL_TK_RBRACE, "}", rloc);
+        i = crp + 1;
+        continue;
+      }
+    }
+
+    // `try! expr` -> `__coax_try_bang_val(expr)` / `__coax_try_bang_linear(expr)` / `__coax_try_bang_void(expr)`:
+    if !is_top && toks[i].kind == EFL_TK_KW && toks[i].text == "try" && i + 1 < to && toks[i + 1].kind == EFL_TK_BANG {
+      st[0].need_try_bang = true;
+      estop := EFL_find_try_operand_stop(toks, i + 2, to);
+      tloc := toks[i].loc;
+      is_v := false;
+      is_lin := false;
+      cp := i + 2;
+      while cp < estop && toks[cp].kind == EFL_TK_LPAREN { cp += 1; }
+      if cp < estop && toks[cp].kind == EFL_TK_IDENT {
+        si := EFS_find_service(st, toks[cp].text);
+        if si >= 0 && cp + 2 < estop && toks[cp + 1].kind == EFL_TK_DOT && toks[cp + 2].kind == EFL_TK_IDENT {
+          mi := EFL_find_svc_method(st, si, toks[cp + 2].text);
+          if mi >= 0 {
+            sm := st[0].methods[mi];
+            is_v = sm.ret_is_void;
+            rnm := ifx sm.ret_end == sm.ret_start + 1 then toks[sm.ret_start].text else "";
+            is_lin = sm.must_consume_ret || (rnm.count > 0 && EFL_is_linear_struct_tok(toks, rnm));
+          }
+        } else {
+          pi := EFS_find_proc(st, toks[cp].text);
+          if pi >= 0 {
+            pm := st[0].procs[pi];
+            is_v = pm.ret_is_void;
+            is_lin = pm.must_consume_ret || EFL_is_linear_struct_tok(toks, pm.ret_type);
+          } else {
+            ety_tb := EFL_infer_expr_type(st, tenv, ctx, toks, i + 2, estop, w);
+            if ety_tb == "void" {
+              is_v = true;
+            } else if ety_tb.count > 7 && ety_tb[0..<7] == "Result(" {
+              cm_pos := 7;
+              while cm_pos < ety_tb.count && ety_tb[cm_pos] != ',' { cm_pos += 1; }
+              ok_ty := ety_tb[7..<cm_pos];
+              if ok_ty == "void" { is_v = true; }
+              else if ok_ty.count > 0 && EFL_is_linear_struct_tok(toks, ok_ty) { is_lin = true; }
+            } else if ety_tb.count > 0 && EFL_is_linear_struct_tok(toks, ety_tb) {
+              is_lin = true;
+            }
+          }
+        }
+      }
+      fn := ifx is_v then "__coax_try_bang_void" else (ifx is_lin then "__coax_try_bang_linear" else "__coax_try_bang_val");
+      EFL_emit_kt2(out, cnt, ovf, EFL_TK_IDENT, fn, EFL_TK_LPAREN, "(", tloc);
+      if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 2, estop, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+      EFL_emit_kt(out, cnt, ovf, EFL_TK_RPAREN, ")", tloc);
+      i = estop;
+      continue;
+    }
+
+    // `try expr` with automatic `#fails(ErrA | ErrB)` error-union widening:
+    if !is_top && toks[i].kind == EFL_TK_KW && toks[i].text == "try" {
+      estop := EFL_find_try_operand_stop(toks, i + 1, to);
+      tloc := toks[i].loc;
+      es := cnt[0];
+      if !EFL_rewrite_span_ex(st, tenv, ctx, toks, i + 1, estop, false, unit_authority, synth_off, out, cnt, ovf, w) { return false; }
+      EFL_wrap_try_at(st, ctx, out, cnt, ovf, es, tloc, w);
+      i = estop;
+      continue;
+    }
+
+    // Postfix `expr?` -> `try expr` (never on optional types `T?`):
+    if !is_top && toks[i].kind == EFL_TK_QUESTION && !EFL_is_type_question(toks, i) && cnt[0] > 0 &&
+       (EFL_out_kind(out, cnt[0] - 1) == EFL_TK_RPAREN || EFL_out_kind(out, cnt[0] - 1) == EFL_TK_RBRACK || EFL_out_kind(out, cnt[0] - 1) == EFL_TK_IDENT) {
+      es := EFL_find_expr_start_in_out(out, cnt[0]);
+      EFL_wrap_try_at(st, ctx, out, cnt, ovf, es, toks[i].loc, w);
+      i += 1;
+      continue;
+    }
+
+    EFL_emit_tok(out, cnt, ovf, toks[i]);
+    i += 1;
+  }
+  return true;
+}
+
+EFL_scan_only :: (st: [] EFS_State, toks: [] const PS_Token, raw_ints: [] int, txt_buf: [] u8) -> bool #effects(reads, writes, traps) {
+  st[0] = EFS_State.{active = true};
+  tenv: [1]EFL_TypeEnv;
+  tok_cap := raw_ints.count / 9;
+  if tok_cap < 64 || txt_buf.count < 1024 { return false; }
+  w_half := txt_buf.count / 2;
+  w_st := [2]int.[0, 0];
+  eb_pos := [1]int.[0];
+  ovf := [1]bool.[false];
+  cnt := [1]int.[0];
+  w := EFL_TextBuf.{buf = txt_buf[0..<w_half], st = w_st[..]};
+  eb := EFL_EmitBuf.{ints = raw_ints, buf = txt_buf[w_half..<txt_buf.count], pos = eb_pos[..], tok_cap = tok_cap};
+  if !EFL_scan_services_and_refines(st, toks, w) ||
+     !EFL_scan_layers_and_procs(st, tenv[..], toks, w) {
+    return false;
+  }
+  st[0].orig_proc_cnt = st[0].proc_cnt;
+  EFL_emit_service_stubs(st, toks, eb, cnt[..], ovf[..], w);
+  top_ctx: [1]EFL_ScopeCtx;
+  if !EFL_emit_layer_decls(st, tenv[..], toks, false, 100000000, eb, cnt[..], ovf[..], w) ||
+     !EFL_rewrite_span_ex(st, tenv[..], top_ctx[..], toks, 0, toks.count, true, false, 100000000, eb, cnt[..], ovf[..], w) {
+    return false;
+  }
+  return w_st[1] == 0 && !ovf[0] && cnt[0] <= tok_cap / 2 && !st[0].has_diag;
+}
+
+EFL_lower :: (
+  st: [] EFS_State, toks: [] const PS_Token, unit_authority: bool, synth_off: int,
+  out: [] PS_Token, raw_ints: [] int, diags: [] AG_Diag, txt_buf: [] u8
+) -> EFL_LowerRes #effects(reads, writes, traps) {
+  st[0] = EFS_State.{active = true};
+  tenv: [1]EFL_TypeEnv;
+  dcnt := [1]int.[0];
+  ovf := [1]bool.[false];
+  cnt := [1]int.[0];
+  if out.count < 64 || txt_buf.count < 1024 || raw_ints.count < out.count * 9 {
+    return EFL_LowerRes.{ok = false, overflow = true};
+  }
+  w_half := txt_buf.count / 2;
+  w_st := [2]int.[0, 0];
+  eb_pos := [1]int.[0];
+  w := EFL_TextBuf.{buf = txt_buf[0..<w_half], st = w_st[..]};
+  eb := EFL_EmitBuf.{ints = raw_ints, buf = txt_buf[w_half..<txt_buf.count], pos = eb_pos[..], tok_cap = out.count};
+
+  if !EFL_scan_services_and_refines(st, toks, w) ||
+     !EFL_scan_layers_and_procs(st, tenv[..], toks, w) {
+    if st[0].has_diag && diags.count > 0 {
+      diags[0] = AG_Diag.{loc = st[0].diag_loc, code = st[0].diag_code, message = st[0].diag_msg, fix = st[0].diag_fix};
+    }
+    return EFL_LowerRes.{ok = false, diag_cnt = ifx st[0].has_diag then 1 else 0, overflow = w_st[1] != 0};
+  }
+  st[0].orig_proc_cnt = st[0].proc_cnt;
+
+  half := out.count / 2;
+  stub_s := cnt[0];
+  EFL_emit_service_stubs(st, toks, eb, cnt[..], ovf[..], w);
+  EFL_retag_out_locs(eb, stub_s, cnt[0], synth_off);
+
+  top_ctx: [1]EFL_ScopeCtx;
+  if !EFL_emit_layer_decls(st, tenv[..], toks, unit_authority, synth_off, eb, cnt[..], ovf[..], w) ||
+     !EFL_rewrite_span_ex(st, tenv[..], top_ctx[..], toks, 0, toks.count, true, unit_authority, synth_off, eb, cnt[..], ovf[..], w) {
+    if st[0].has_diag && diags.count > 0 {
+      diags[0] = AG_Diag.{loc = st[0].diag_loc, code = st[0].diag_code, message = st[0].diag_msg, fix = st[0].diag_fix};
+    }
+    return EFL_LowerRes.{ok = false, diag_cnt = ifx st[0].has_diag then 1 else 0, overflow = w_st[1] != 0 || ovf[0]};
+  }
+
+  if cnt[0] >= half { return EFL_LowerRes.{ok = false, overflow = true}; }
+
+  scnt := st[0].spec_tok_cnt;
+  for k: 0..<scnt {
+    if cnt[0] >= half { ovf[0] = true; break; }
+    EFL_copy_raw_slot(eb, cnt[0], half + k);
+    cnt[0] += 1;
+  }
+
+  pre_s := cnt[0];
+  EFL_emit_synthesized_prelude(st, eb, cnt[..], ovf[..], w);
+  EFL_retag_out_locs(eb, pre_s, cnt[0], synth_off);
+
+  eof_loc := ifx toks.count > 0 then toks[toks.count - 1].loc else PS_Loc.{line = 1, column = 1, offset = synth_off};
+  EFL_emit_kt(eb, cnt[..], ovf[..], EFL_TK_EOF, "", eof_loc);
+
+  if w_st[1] != 0 || ovf[0] || cnt[0] > half {
+    return EFL_LowerRes.{ok = false, diag_cnt = dcnt[0], overflow = true};
+  }
+  tbytes := txt_buf[w_half..<txt_buf.count];
+  for idx: 0..<cnt[0] {
+    b := idx * 9;
+    toff := raw_ints[b + 1];
+    tlen := raw_ints[b + 2];
+    out[idx] = PS_Token.{
+      kind = cast(u32)raw_ints[b + 0],
+      text = cast(string)tbytes[toff ..< toff + tlen],
+      value = cast,trunc(u64)raw_ints[b + 3],
+      floating = f64_from_bits(cast,trunc(u64)raw_ints[b + 7]),
+      width = raw_ints[b + 8],
+      loc = PS_Loc.{line = raw_ints[b + 4], column = raw_ints[b + 5], offset = raw_ints[b + 6]},
+      raw_count = tlen
+    };
+  }
+  return EFL_LowerRes.{ok = dcnt[0] == 0, tok_cnt = cnt[0], diag_cnt = dcnt[0]};
+}
+
+// Portable `ct1_<base64url>` byte-tape counterexample token encoder/decoder (#15078 §2.1.D).
+EFL_B64URL :: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+EFL_encode_ct1 :: (seed: u64, out: [] u8) -> int #effects(reads, writes, traps) {
+  if out.count < 16 { return 0; }
+  raw: [9]u8;
+  for i: 0..<8 { raw[i] = cast,trunc(u8)((seed >> cast(u64)(i * 8)) & 255); }
+  raw[8] = cast,trunc(u8)(raw[0] ^ raw[1] ^ raw[2] ^ raw[3] ^ raw[4] ^ raw[5] ^ raw[6] ^ raw[7] ^ 0xA5);
+  out[0] = 'c'; out[1] = 't'; out[2] = '1'; out[3] = '_';
+  pos := 4;
+  g := 0;
+  while g < 9 {
+    v := (cast(u32)raw[g] << 16) | (cast(u32)raw[g + 1] << 8) | cast(u32)raw[g + 2];
+    out[pos]     = EFL_B64URL[cast(int)((v >> 18) & 63)];
+    out[pos + 1] = EFL_B64URL[cast(int)((v >> 12) & 63)];
+    out[pos + 2] = EFL_B64URL[cast(int)((v >> 6) & 63)];
+    out[pos + 3] = EFL_B64URL[cast(int)(v & 63)];
+    pos += 4;
+    g += 3;
+  }
+  return pos;
+}
+
+EFL_b64url_val :: (c: u8) -> int #effects(traps) {
+  if c >= 'A' && c <= 'Z' { return cast(int)(c - 'A'); }
+  if c >= 'a' && c <= 'z' { return 26 + cast(int)(c - 'a'); }
+  if c >= '0' && c <= '9' { return 52 + cast(int)(c - '0'); }
+  if c == '-' { return 62; }
+  if c == '_' { return 63; }
+  return -1;
+}
+
+EFL_decode_ct1 :: (tok: string, seed_out: [] u64) -> bool #effects(reads, writes, traps) {
+  if tok.count != 16 || tok[0..<4] != "ct1_" { return false; }
+  raw: [9]u8;
+  pos := 4;
+  g := 0;
+  while g < 9 {
+    a := EFL_b64url_val(tok[pos]);
+    b := EFL_b64url_val(tok[pos + 1]);
+    c := EFL_b64url_val(tok[pos + 2]);
+    d := EFL_b64url_val(tok[pos + 3]);
+    if a < 0 || b < 0 || c < 0 || d < 0 { return false; }
+    v := (cast(u32)a << 18) | (cast(u32)b << 12) | (cast(u32)c << 6) | cast(u32)d;
+    raw[g]     = cast,trunc(u8)((v >> 16) & 255);
+    raw[g + 1] = cast,trunc(u8)((v >> 8) & 255);
+    raw[g + 2] = cast,trunc(u8)(v & 255);
+    pos += 4;
+    g += 3;
+  }
+  chk := cast,trunc(u8)(raw[0] ^ raw[1] ^ raw[2] ^ raw[3] ^ raw[4] ^ raw[5] ^ raw[6] ^ raw[7] ^ 0xA5);
+  if raw[8] != chk { return false; }
+  s: u64 = 0;
+  for i: 0..<8 { s |= (cast(u64)raw[i] << cast(u64)(i * 8)); }
+  seed_out[0] = s;
+  return true;
+}

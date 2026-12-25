@@ -440,6 +440,9 @@ HSL_unit_syntax :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, l
     use_ps = mem.ps_tokens[ps_base + utoks.count ..< ps_base + utoks.count + kcnt];
     for i: 0..<kcnt { use_ps[i] = full_ps[kept_idx[i]]; }
   }
+  if EFL_has_syntax(use_ps) {
+    return true;
+  }
   caps := PS_caps(use_ps.count, local_src.text.count);
   msg_b := HIO_bytes(mem, ar, caps.message);
   if ar[0].need_grow || !HIO_require(ar, CDRV_F_PS_NODES, mem.ps_nodes.count, caps.nodes) { return false; }
@@ -540,6 +543,15 @@ HSL_load_toml :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, ent
     HSL_error_at(mem, ar, ds, src[0], AG_Loc.{line = 1, column = 1, offset = 0}, "E0601", res.err_msg, "");
     return false;
   }
+  for pi: 0..<res.pkg_count {
+    trimmed_pd := DMF_trim_dir_slash(mem.dmf_pkgs[pi].dir);
+    rp_pd := HIO_realpath(mem, ar, trimmed_pd, false);
+    if ar[0].need_grow { return false; }
+    if rp_pd.ok && rp_pd.val.count > 0 {
+      mem.dmf_pkgs[pi].dir = HIO_dup_str(mem, ar, rp_pd.val);
+      if ar[0].need_grow { return false; }
+    }
+  }
   src[0].pkgs = mem.dmf_pkgs[0..<res.pkg_count];
   src[0].pkg_count = res.pkg_count;
   src[0].pkg_syms = syms_out[0..<res.sym_count];
@@ -618,9 +630,13 @@ HSL_LoadWork :: struct {
   has_memo:    bool;
   memo_utoks:  [] const DAB_UnitToken;
   mu:          HSL_MemoUnits;
-  used_hashes: [] u64;
-  stats_io:    [] int;
-  memo_hits:   [] bool;
+  used_hashes:      [] u64;
+  stats_io:         [] int;
+  memo_hits:        [] bool;
+  skip_test_leaves: bool;
+  leaf_spans:       [64] DSC_Span;
+  leaf_span_cnt:    int;
+  su_tok_cnt:       int;
 }
 
 HSL_lex_or_memo :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, lw: [] HSL_LoadWork, self_u: int, local_src: HSL_Source) -> HSL_LexOut #effects(all) {
@@ -635,7 +651,7 @@ HSL_lex_or_memo :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, l
           return HSL_LexOut.{};
         }
         for ti: 0..<tcnt { mem.unit_tokens[lw[0].utok_top + ti] = lw[0].memo_utoks[toff + ti]; }
-        if lw[0].stats_io.count >= 4 && lw[0].stats_io[0] != 0 {
+        if lw[0].stats_io.count >= 4 && (lw[0].stats_io[0] & 1) != 0 {
           lw[0].stats_io[1] += 1;
           uc := lw[0].stats_io[3];
           if uc < lw[0].used_hashes.count {
@@ -650,7 +666,7 @@ HSL_lex_or_memo :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, l
         return HSL_LexOut.{ok = !ar[0].need_grow, tok_off = lw[0].utok_top, tok_cnt = tcnt, decoded = dec_dup};
       }
     }
-    if lw[0].stats_io.count >= 4 && lw[0].stats_io[0] != 0 { lw[0].stats_io[2] += 1; }
+    if lw[0].stats_io.count >= 4 && (lw[0].stats_io[0] & 1) != 0 { lw[0].stats_io[2] += 1; }
   }
   return HSL_lex_text(mem, ar, ds, local_src, lw[0].utok_top, 0);
 }
@@ -775,13 +791,49 @@ HSL_visit_unit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, sr
      !HIO_require(ar, CDRV_F_SU_EXPORTS, mem.su_exports.count, SU_export_limit()) {
     return false;
   }
-  sutoks := mem.su_tokens[0..<utoks.count];
+  raw_su := mem.su_tokens[0..<utoks.count];
   for i: 0..<utoks.count {
     vt := utoks[i];
     txt := ifx vt.kind == 5 && vt.decoded >= 0 then lx.decoded[vt.decoded ..< vt.decoded + vt.decoded_count]
            else rf.val[vt.text_off ..< vt.text_off + vt.count];
-    sutoks[i] = SU_Token.{kind = cast(u32)vt.kind, text = txt, begin = vt.offset, end = vt.offset + vt.count};
+    raw_su[i] = SU_Token.{kind = cast(u32)vt.kind, text = txt, begin = vt.offset, end = vt.offset + vt.count};
   }
+  lw[0].leaf_span_cnt = 0;
+  su_n := 0;
+  ti := 0;
+  while ti < raw_su.count {
+    if ti + 9 < raw_su.count && raw_su[ti].kind == 6 && raw_su[ti].text == "load" &&
+       raw_su[ti + 1].kind == 5 && raw_su[ti + 2].kind == 12 &&
+       raw_su[ti + 3].kind == 20 && raw_su[ti + 4].kind == 1 &&
+       raw_su[ti + 5].kind == 14 && raw_su[ti + 6].kind == 20 && raw_su[ti + 7].kind == 1 &&
+       raw_su[ti + 8].kind == 13 && raw_su[ti + 9].kind == 15 &&
+       ((raw_su[ti + 4].text == "Test" && raw_su[ti + 7].text == "Leaf") ||
+        (raw_su[ti + 4].text == "Leaf" && raw_su[ti + 7].text == "Test")) {
+      if lw[0].skip_test_leaves {
+        if lw[0].leaf_span_cnt < 64 {
+          lw[0].leaf_spans[lw[0].leaf_span_cnt] = DSC_Span.{from = raw_su[ti].begin, to = raw_su[ti + 9].end};
+          lw[0].leaf_span_cnt += 1;
+        }
+        lw[0].composition = true;
+        ti += 10;
+        continue;
+      } else {
+        t_dir := SU_Token.{kind = 6, text = "test", begin = raw_su[ti + 2].begin, end = raw_su[ti + 8].end};
+        t_ld := raw_su[ti];
+        t_pt := raw_su[ti + 1];
+        t_sm := raw_su[ti + 9];
+        raw_su[su_n] = t_ld; raw_su[su_n + 1] = t_pt; raw_su[su_n + 2] = t_dir; raw_su[su_n + 3] = t_sm;
+        su_n += 4;
+        ti += 10;
+        continue;
+      }
+    }
+    if su_n != ti { raw_su[su_n] = raw_su[ti]; }
+    su_n += 1;
+    ti += 1;
+  }
+  lw[0].su_tok_cnt = su_n;
+  sutoks := mem.su_tokens[0..<su_n];
   suloads := mem.su_loads[0..<SU_load_limit()];
   scan := SU_scan(sutoks, suloads);
   if scan.error != 0 {
@@ -825,7 +877,10 @@ HSL_visit_unit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, sr
 
 HSL_visit_unit_tail :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: [] HSL_Source, lw: [] HSL_LoadWork, self_u: int, depth: int, display: string, local_src: HSL_Source, lx: HSL_LexOut, scan: SU_Scan, elist: SU_Exports) -> bool #effects(all) {
   utoks := mem.unit_tokens[lx.tok_off ..< lx.tok_off + lx.tok_cnt];
-  sutoks := mem.su_tokens[0..<utoks.count];
+  sutoks := mem.su_tokens[0..<lw[0].su_tok_cnt];
+  lscnt := lw[0].leaf_span_cnt;
+  lspans: [64] DSC_Span;
+  for li: 0..<lscnt { lspans[li] = lw[0].leaf_spans[li]; }
   suloads := mem.su_loads[0..<SU_load_limit()];
   suexps := mem.su_exports[0..<SU_export_limit()];
   has_script_span := false;
@@ -851,7 +906,7 @@ HSL_visit_unit_tail :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagStat
       script_e = sc.end;
     }
   }
-  span_need := scan.count + elist.count + 4;
+  span_need := scan.count + elist.count + lscnt + 4;
   if !HIO_require(ar, CDRV_F_DSC_SPANS, mem.dsc_spans.count, span_need) ||
      !HIO_require(ar, CDRV_F_DAB_BLANKS, mem.dab_blanks.count, lw[0].blank_top + span_need) {
     return false;
@@ -859,6 +914,10 @@ HSL_visit_unit_tail :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagStat
   scnt := 0;
   for i: 0..<scan.count {
     mem.dsc_spans[scnt] = DSC_Span.{from = suloads[i].begin, to = suloads[i].end};
+    scnt += 1;
+  }
+  for li: 0..<lscnt {
+    mem.dsc_spans[scnt] = lspans[li];
     scnt += 1;
   }
   if scan.claims {
@@ -982,7 +1041,8 @@ HSL_load_sources_memo :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagSt
     mu = mu,
     used_hashes = used_hashes,
     stats_io = stats_io,
-    memo_hits = memo_hits
+    memo_hits = memo_hits,
+    skip_test_leaves = stats_io.count >= 1 && (stats_io[0] & 2) != 0
   }];
   if ar[0].need_grow { return false; }
   if !HSL_visit_unit(mem, ar, ds, out_src, lw[..], entry_path, 0, out_src[0], AG_Loc.{line = 1, column = 1, offset = 0}, -1, false, -1) {
@@ -1266,14 +1326,247 @@ HSL_expand_proto_imports :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_Dia
   return true;
 }
 
+HSL_unit_own_pkg :: (src: HSL_Source, u: int) -> int #effects(reads, traps) {
+  if u <= 0 || u >= src.unit_count { return -1; }
+  tcanon := src.units[u].canonical;
+  best_p := -1;
+  best_len := 0;
+  for pi: 0..<src.pkg_count {
+    pd := DMF_trim_dir_slash(src.pkgs[pi].dir);
+    if pd.count > best_len && tcanon.count > pd.count && tcanon[0..<pd.count] == pd && tcanon[pd.count] == '/' {
+      best_p = pi;
+      best_len = pd.count;
+    }
+  }
+  return best_p;
+}
+
+HSL_HopChain :: struct {
+  off: int;
+  cnt: int;
+}
+
+HSL_hash_hop_state :: (u: int, hops: [] const string) -> u64 #effects(reads, writes, traps) {
+  h: u64 = 14695981039346656037;
+  h = mul_wrap(h ^ cast,trunc(u64)u, 1099511628211);
+  for s: hops {
+    h = mul_wrap(h ^ 255, 1099511628211);
+    for i: 0..<s.count {
+      h = mul_wrap(h ^ cast(u64)s[i], 1099511628211);
+    }
+  }
+  return ifx h == 0 then 1 else h;
+}
+
+HSL_HopList :: struct {
+  ccnt: int;
+  flat: [] string;
+  overflow: bool;
+}
+
+HSL_unit_all_pkg_hops :: (
+  mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, target_u: int,
+  chains_out: [] HSL_HopChain
+) -> HSL_HopList #effects(reads, writes, traps) {
+  ucnt := src.unit_count;
+  flat_out := HIO_strs(mem, ar, 512);
+  if target_u <= 0 || target_u >= ucnt || ar[0].need_grow { return HSL_HopList.{flat = flat_out}; }
+  own_p := HIO_ints(mem, ar, ucnt + 1);
+  stk_u := HIO_ints(mem, ar, ucnt + 4);
+  stk_k := HIO_ints(mem, ar, ucnt + 4);
+  stk_hl := HIO_ints(mem, ar, ucnt + 4);
+  in_path := HIO_bools(mem, ar, ucnt + 1);
+  seen_st := HIO_u64s(mem, ar, 4096);
+  if ar[0].need_grow { return HSL_HopList.{flat = flat_out}; }
+  for u: 0..<ucnt { own_p[u] = HSL_unit_own_pkg(src, u); in_path[u] = false; }
+  for s: 0..<seen_st.count { seen_st[s] = 0; }
+
+  cur_hops: [16]string;
+  ccnt := 0;
+  fpos := 0;
+  ovf := false;
+
+  stk_u[0] = 0; stk_k[0] = 0; stk_hl[0] = 0;
+  in_path[0] = true;
+  sp := 1;
+  while sp > 0 {
+    top := sp - 1;
+    cu := stk_u[top];
+    ck := stk_k[top];
+    hl := stk_hl[top];
+    su := src.units[cu];
+    if ck >= su.load_cnt {
+      in_path[cu] = false;
+      sp -= 1;
+      continue;
+    }
+    stk_k[top] = ck + 1;
+    tu := cast(int)src.load_targets[su.load_off + ck];
+    if tu <= 0 || tu >= ucnt || in_path[tu] { continue; }
+    nhl := hl;
+    tp := own_p[tu];
+    if tp >= 0 && tp < src.pkg_count {
+      pnm := src.pkgs[tp].name;
+      if nhl == 0 || cur_hops[nhl - 1] != pnm {
+        if nhl < 16 {
+          cur_hops[nhl] = pnm;
+          nhl += 1;
+        } else {
+          ovf = true;
+          continue;
+        }
+      }
+    }
+    if tu == target_u {
+      if nhl > 0 {
+        dup := false;
+        for ci: 0..<ccnt {
+          ch := chains_out[ci];
+          if ch.cnt == nhl {
+            same := true;
+            for j: 0..<nhl {
+              if flat_out[ch.off + j] != cur_hops[j] { same = false; break; }
+            }
+            if same { dup = true; break; }
+          }
+        }
+        if !dup {
+          if ccnt < chains_out.count && fpos + nhl <= flat_out.count {
+            chains_out[ccnt] = HSL_HopChain.{off = fpos, cnt = nhl};
+            for j: 0..<nhl { flat_out[fpos + j] = cur_hops[j]; }
+            fpos += nhl;
+            ccnt += 1;
+          } else {
+            ovf = true;
+          }
+        }
+      }
+      continue;
+    }
+    sh := HSL_hash_hop_state(tu, cur_hops[0..<nhl]);
+    slot := cast(int)(sh & 4095);
+    already := false;
+    for pr: 0..<8 {
+      idx := (slot + pr) & 4095;
+      if seen_st[idx] == 0 { seen_st[idx] = sh; break; }
+      if seen_st[idx] == sh { already = true; break; }
+    }
+    if already { continue; }
+    if sp >= stk_u.count { ovf = true; continue; }
+    in_path[tu] = true;
+    stk_u[sp] = tu;
+    stk_k[sp] = 0;
+    stk_hl[sp] = nhl;
+    sp += 1;
+  }
+  return HSL_HopList.{ccnt = ccnt, flat = flat_out, overflow = ovf};
+}
+
+HSL_GrantsLoad :: struct {
+  ok: bool;
+  err_code: string;
+  err_msg: string;
+  err_fix: string;
+  err_line: int;
+  items: [] string;
+  gcnt: int;
+  icnt: int;
+}
+
+HSL_check_nonroot_pkg_toml :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, pt_path: string, root_toml: string, entry_dir: string) -> HSL_GrantsLoad #effects(foreign, io, reads, writes, traps) {
+  if pt_path.count == 0 || pt_path == root_toml || DMF_path_parent(pt_path) == entry_dir { return HSL_GrantsLoad.{ok = true}; }
+  pt_b := HIO_str_to_bytes(mem, ar, pt_path);
+  pm: [7]s64;
+  if ar[0].need_grow { return HSL_GrantsLoad.{}; }
+  if cxhost_file_meta(pt_b, 1, pm[..]) == 0 && pm[0] == 1 && pm[1] <= 1048576 {
+    prf := HIO_read_file(mem, ar, pt_path);
+    if ar[0].need_grow { return HSL_GrantsLoad.{}; }
+    if prf.ok {
+      pg_out: [8]DMF_GrantEntry;
+      pg_segs := HIO_strs(mem, ar, prf.val.count / 2 + 32);
+      pg_arena := HIO_bytes(mem, ar, prf.val.count * 2 + 256);
+      pg_strs := HIO_strs(mem, ar, prf.val.count / 4 + 32);
+      if ar[0].need_grow { return HSL_GrantsLoad.{}; }
+      pgr := DMF_parse_grants(false, prf.val, pt_path, pg_segs, pg_arena, pg_out[..], pg_strs);
+      if !pgr.ok {
+        return HSL_GrantsLoad.{err_code = "E0618", err_msg = pgr.err_msg, err_fix = "move transitive grants = [...] to the root workspace coax.toml", err_line = 1};
+      }
+    }
+  }
+  return HSL_GrantsLoad.{ok = true};
+}
+
+HSL_load_grants_local :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, grants_out: [] DMF_GrantEntry) -> HSL_GrantsLoad #effects(foreign, io, reads, writes, traps) {
+  items_out := HIO_strs(mem, ar, 1024);
+  if ar[0].need_grow { return HSL_GrantsLoad.{}; }
+  gcnt := 0; icnt := 0;
+  ecanon := ifx src.unit_count > 0 then src.units[0].canonical else src.path;
+  entry_dir := DMF_path_parent(ecanon);
+  dir := entry_dir;
+  root_toml := "";
+  guard := 0;
+  while dir.count > 0 && guard < 32 {
+    cand := HIO_cat2(mem, ar, dir, "/coax.toml");
+    cm: [7]s64;
+    if ar[0].need_grow { return HSL_GrantsLoad.{}; }
+    if cxhost_file_meta(HIO_str_to_bytes(mem, ar, cand), 1, cm[..]) == 0 && cm[0] == 1 {
+      root_toml = cand; break;
+    }
+    nxt := DMF_path_parent(dir);
+    if nxt == dir { break; }
+    dir = nxt;
+    guard += 1;
+  }
+  root_dir := ifx root_toml.count > 0 then DMF_path_parent(root_toml) else entry_dir;
+  if root_toml.count > 0 {
+    trf := HIO_read_file(mem, ar, root_toml);
+    if ar[0].need_grow { return HSL_GrantsLoad.{}; }
+    if trf.ok {
+      segs := HIO_strs(mem, ar, trf.val.count / 2 + 32);
+      garena := HIO_bytes(mem, ar, trf.val.count * 2 + 512);
+      if ar[0].need_grow { return HSL_GrantsLoad.{}; }
+      gr := DMF_parse_grants(true, trf.val, root_toml, segs, garena, grants_out, items_out);
+      if gr.overflow { return HSL_GrantsLoad.{}; }
+      if !gr.ok {
+        return HSL_GrantsLoad.{err_code = "E0601", err_msg = gr.err_msg, err_line = gr.err_line};
+      }
+      gcnt = gr.grant_count;
+      icnt = gr.item_count;
+    }
+  }
+  for pi: 0..<src.pkg_count {
+    pe := src.pkgs[pi];
+    pdir := DMF_trim_dir_slash(pe.dir);
+    pt1 := HIO_cat2(mem, ar, pdir, "/coax.toml");
+    c1 := HSL_check_nonroot_pkg_toml(mem, ar, pt1, root_toml, root_dir);
+    if !c1.ok { return c1; }
+    ppar := DMF_path_parent(pdir);
+    if ppar.count > 0 && ppar != pdir && ppar != root_dir {
+      pt2 := HIO_cat2(mem, ar, ppar, "/coax.toml");
+      c2 := HSL_check_nonroot_pkg_toml(mem, ar, pt2, root_toml, root_dir);
+      if !c2.ok { return c2; }
+    }
+  }
+  return HSL_GrantsLoad.{ok = true, items = items_out, gcnt = gcnt, icnt = icnt};
+}
+
 HSL_package_foreign_admit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_DiagState, src: HSL_Source, nodes: [] const AG_Node, procs: [] const int, generics: [] const int) -> bool #effects(foreign, io, reads, writes, traps) {
   if src.pkg_count == 0 { return true; }
+  grants: [128]DMF_GrantEntry;
+  gl := HSL_load_grants_local(mem, ar, src, grants[..]);
+  if !gl.ok {
+    if !ar[0].need_grow && gl.err_code.count > 0 {
+      HSL_error_at(mem, ar, ds, src, AG_Loc.{line = gl.err_line, column = 1, offset = 0}, gl.err_code, gl.err_msg, gl.err_fix);
+    }
+    return false;
+  }
   pols: [260] SU_PkgPolicy;
   pcnt := ifx src.pkg_count <= 260 then src.pkg_count else 260;
   for i: 0..<pcnt {
     pe := src.pkgs[i];
     pols[i] = SU_PkgPolicy.{name = pe.name, allow_foreign = pe.allow_foreign, has_foreign_symbols = pe.has_foreign_symbols, sym_offset = pe.sym_offset, sym_count = pe.sym_count};
   }
+  chains: [64]HSL_HopChain;
   ok := true;
   for pass_k: 0..<2 {
     list := ifx pass_k == 0 then procs else generics;
@@ -1284,20 +1577,154 @@ HSL_package_foreign_admit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, ds: [] HSL_Di
       for ui: 0..<src.unit_count {
         if pn.loc.offset >= src.units[ui].begin_off && pn.loc.offset <= src.units[ui].end_off { u = ui; }
       }
-      if u < 0 || src.units[u].pkg_cnt == 0 { continue; }
-      up := src.unit_pkgs[src.units[u].pkg_off ..< src.units[u].pkg_off + src.units[u].pkg_cnt];
-      for pkg_nm: up {
-        verdict := SU_pkg_admit_foreign(pols[0..<pcnt], src.pkg_syms, pkg_nm, pn.name);
-        if verdict == 0 { continue; }
+      if u <= 0 { continue; }
+      hl := HSL_unit_all_pkg_hops(mem, ar, src, u, chains[..]);
+      ccnt := hl.ccnt;
+      flat_hops := hl.flat;
+      if ar[0].need_grow { return false; }
+      if hl.overflow {
         ok = false;
-        mb := HIO_bytes(mem, ar, pkg_nm.count + pn.name.count + 256);
-        fb := HIO_bytes(mem, ar, pkg_nm.count + pn.name.count + 256);
-        if ar[0].need_grow { return false; }
-        dg := DMF_format_e0617(verdict, pkg_nm, pn.name, mb, fb);
-        HSL_error_at(mem, ar, ds, src, pn.loc, "E0617", cast(string)mb[0..<dg.msg_len], cast(string)fb[0..<dg.fix_len]);
-        break;
+        HSL_error_at(mem, ar, ds, src, pn.loc, "E0618", "package hop graph exceeds transitive capability admission limits (max 16 hops, 64 distinct chains)", "simplify cross-package #load chains");
+        continue;
+      }
+      if ccnt == 0 {
+        if src.units[u].pkg_cnt == 0 { continue; }
+        up := src.unit_pkgs[src.units[u].pkg_off ..< src.units[u].pkg_off + src.units[u].pkg_cnt];
+        for pkg_nm: up {
+          verdict := SU_pkg_admit_foreign(pols[0..<pcnt], src.pkg_syms, pkg_nm, pn.name);
+          if verdict == 0 { continue; }
+          ok = false;
+          mb := HIO_bytes(mem, ar, pkg_nm.count + pn.name.count + 256);
+          fb := HIO_bytes(mem, ar, pkg_nm.count + pn.name.count + 256);
+          if ar[0].need_grow { return false; }
+          dg := DMF_format_e0617(verdict, pkg_nm, pn.name, mb, fb);
+          HSL_error_at(mem, ar, ds, src, pn.loc, "E0617", cast(string)mb[0..<dg.msg_len], cast(string)fb[0..<dg.fix_len]);
+          break;
+        }
+        continue;
+      }
+      for ci: 0..<ccnt {
+        ch := chains[ci];
+        hops := flat_hops[ch.off ..< ch.off + ch.cnt];
+        leaf_pkg := hops[hops.count - 1];
+        if hops.count >= 2 {
+          if !DMF_admit_pkg_capability(src.pkgs[0..<pcnt], src.pkg_syms, grants[0..<gl.gcnt], gl.items[0..<gl.icnt], hops, pn.name, true) {
+            ok = false;
+            mb := HIO_bytes(mem, ar, 512);
+            fb := HIO_bytes(mem, ar, 512);
+            if ar[0].need_grow { return false; }
+            dg := DMF_format_e0618(hops, pn.name, true, mb, fb);
+            HSL_error_at(mem, ar, ds, src, pn.loc, "E0618", cast(string)mb[0..<dg.msg_len], cast(string)fb[0..<dg.fix_len]);
+            break;
+          }
+          // Transitive foreign capability granted by root coax.toml: still honor explicit foreign_symbols allowlist if set on leaf_pkg
+          verdict := SU_pkg_admit_foreign(pols[0..<pcnt], src.pkg_syms, leaf_pkg, pn.name);
+          if verdict == 2 {
+            ok = false;
+            mb := HIO_bytes(mem, ar, leaf_pkg.count + pn.name.count + 256);
+            fb := HIO_bytes(mem, ar, leaf_pkg.count + pn.name.count + 256);
+            if ar[0].need_grow { return false; }
+            dg := DMF_format_e0617(verdict, leaf_pkg, pn.name, mb, fb);
+            HSL_error_at(mem, ar, ds, src, pn.loc, "E0617", cast(string)mb[0..<dg.msg_len], cast(string)fb[0..<dg.fix_len]);
+            break;
+          }
+        } else {
+          verdict := SU_pkg_admit_foreign(pols[0..<pcnt], src.pkg_syms, leaf_pkg, pn.name);
+          if verdict == 1 && DMF_admit_pkg_capability(src.pkgs[0..<pcnt], src.pkg_syms, grants[0..<gl.gcnt], gl.items[0..<gl.icnt], hops, pn.name, true) {
+            verdict = 0;
+          }
+          if verdict != 0 {
+            ok = false;
+            mb := HIO_bytes(mem, ar, leaf_pkg.count + pn.name.count + 256);
+            fb := HIO_bytes(mem, ar, leaf_pkg.count + pn.name.count + 256);
+            if ar[0].need_grow { return false; }
+            dg := DMF_format_e0617(verdict, leaf_pkg, pn.name, mb, fb);
+            HSL_error_at(mem, ar, ds, src, pn.loc, "E0617", cast(string)mb[0..<dg.msg_len], cast(string)fb[0..<dg.fix_len]);
+            break;
+          }
+        }
       }
     }
   }
   return ok;
+}
+
+HSL_SvcAdmitRes :: struct {
+  ok: bool;
+  loc: AG_Loc;
+  code: string;
+  msg: string;
+  fix: string;
+}
+
+HSL_package_svc_admit :: (mem: CDRV_HostMem, ar: [] HIO_Alloc, src: HSL_Source, efs: [] const EFS_State) -> HSL_SvcAdmitRes #effects(foreign, io, reads, writes, traps) {
+  if src.pkg_count == 0 || !efs[0].active || efs[0].svc_cnt == 0 { return HSL_SvcAdmitRes.{ok = true}; }
+  grants: [128]DMF_GrantEntry;
+  gl := HSL_load_grants_local(mem, ar, src, grants[..]);
+  if !gl.ok {
+    return HSL_SvcAdmitRes.{loc = AG_Loc.{line = gl.err_line, column = 1, offset = 0}, code = gl.err_code, msg = gl.err_msg, fix = gl.err_fix};
+  }
+  pcnt := ifx src.pkg_count <= 260 then src.pkg_count else 260;
+  unit_seen := HIO_u64s(mem, ar, src.unit_count + 1);
+  if ar[0].need_grow { return HSL_SvcAdmitRes.{}; }
+  for u: 0..<unit_seen.count { unit_seen[u] = 0; }
+
+  orig_toks := mem.ps_tokens[src.ps_tok_off ..< src.ps_tok_off + src.ps_tok_cnt];
+  chains: [64]HSL_HopChain;
+  for ti: 0..<orig_toks.count {
+    if ti + 3 >= orig_toks.count { break; }
+    if orig_toks[ti].kind != EFL_TK_IDENT || orig_toks[ti + 1].kind != EFL_TK_DOT || orig_toks[ti + 2].kind != EFL_TK_IDENT || orig_toks[ti + 3].kind != EFL_TK_LPAREN {
+      continue;
+    }
+    if ti > 0 && orig_toks[ti - 1].kind == EFL_TK_DOT { continue; }
+    si := EFS_find_service(efs, orig_toks[ti].text);
+    if si < 0 || si >= 64 { continue; }
+    tloc := AG_Loc.{line = orig_toks[ti].loc.line, column = orig_toks[ti].loc.column, offset = orig_toks[ti].loc.offset};
+    u := -1;
+    for k: 0..<src.unit_count {
+      if tloc.offset >= src.units[k].begin_off && tloc.offset < src.units[k].end_off { u = k; break; }
+    }
+    if u <= 0 { continue; }
+    bit := cast(u64)1 << cast(u64)si;
+    if (unit_seen[u] & bit) != 0 { continue; }
+    unit_seen[u] |= bit;
+
+    hl := HSL_unit_all_pkg_hops(mem, ar, src, u, chains[..]);
+    ccnt := hl.ccnt;
+    flat_hops := hl.flat;
+    if ar[0].need_grow { return HSL_SvcAdmitRes.{}; }
+    if hl.overflow {
+      return HSL_SvcAdmitRes.{loc = tloc, code = "E0618", msg = "package hop graph exceeds transitive capability admission limits (max 16 hops, 64 distinct chains)", fix = "simplify cross-package #load chains"};
+    }
+    if ccnt == 0 {
+      if src.units[u].pkg_cnt == 0 { continue; }
+      up := src.unit_pkgs[src.units[u].pkg_off ..< src.units[u].pkg_off + src.units[u].pkg_cnt];
+      if up.count == 0 {
+        return HSL_SvcAdmitRes.{loc = tloc, code = "E0618", msg = "unable to resolve owning package hop chain for #service capability check", fix = "declare the package directory in root coax.toml"};
+      }
+      for pkg_nm: up {
+        one_hop := [1]string.[pkg_nm];
+        if !DMF_admit_pkg_capability(src.pkgs[0..<pcnt], src.pkg_syms, grants[0..<gl.gcnt], gl.items[0..<gl.icnt], one_hop[..], orig_toks[ti].text, false) {
+          mb := HIO_bytes(mem, ar, 512);
+          fb := HIO_bytes(mem, ar, 512);
+          if ar[0].need_grow { return HSL_SvcAdmitRes.{}; }
+          dg := DMF_format_e0618(one_hop[..], orig_toks[ti].text, false, mb, fb);
+          return HSL_SvcAdmitRes.{loc = tloc, code = "E0618", msg = cast(string)mb[0..<dg.msg_len], fix = cast(string)fb[0..<dg.fix_len]};
+        }
+      }
+      continue;
+    }
+    for ci: 0..<ccnt {
+      ch := chains[ci];
+      hops := flat_hops[ch.off ..< ch.off + ch.cnt];
+      if !DMF_admit_pkg_capability(src.pkgs[0..<pcnt], src.pkg_syms, grants[0..<gl.gcnt], gl.items[0..<gl.icnt], hops, orig_toks[ti].text, false) {
+        mb := HIO_bytes(mem, ar, 512);
+        fb := HIO_bytes(mem, ar, 512);
+        if ar[0].need_grow { return HSL_SvcAdmitRes.{}; }
+        dg := DMF_format_e0618(hops, orig_toks[ti].text, false, mb, fb);
+        return HSL_SvcAdmitRes.{loc = tloc, code = "E0618", msg = cast(string)mb[0..<dg.msg_len], fix = cast(string)fb[0..<dg.fix_len]};
+      }
+    }
+  }
+  return HSL_SvcAdmitRes.{ok = true};
 }

@@ -4,6 +4,7 @@
 #load "host/io-mem.coax";
 #load "host/jobs-cache.coax";
 #load "host/standalone-cmds.coax";
+#load "host/effect-lower.coax";
 #load "host/sources-load.coax";
 #load "host/frontend-passes.coax";
 #load "host/serve-daemon.coax";

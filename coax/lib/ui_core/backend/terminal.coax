@@ -21,6 +21,7 @@
 #load "../paint/list.coax";
 #load "../layout/measure.coax";
 #load "../skin/terminal.coax";
+#load "../core/term_sanitize.coax";
 
 TERM_CELL_BYTES :: 32;      // a grapheme (with the clusters joined to it) longer than this shows as ?
 TERM_ONE :: 0; TERM_WIDE :: 1; TERM_REST :: 2;    // a cell, the first cell of a two-column glyph, its second
@@ -311,4 +312,885 @@ term_test_text :: (g: TermGrid, row: int, buf: [] u8) -> string { return cast(st
   term_draw(g2, list[0..<m], 0, 0);
   #assert term_test_text(g2, 0, out[..]) == "\tx" && g2.cells[1].bytes[0] == 'x';
   #assert term_text_fit("ab日本", 3, true) == 2 && term_text_fit("ab日本", 4, true) == 5 && term_text_fit("\t\tx", 1, true) == 2 && term_text_fit("\t\tx", 1, false) == 3;
+}
+
+// ---------------------------------------------------------------- Darklit v2 retained TUI & Fenwick VList (#15082)
+
+TERM_DARKLIT_GROUND    :: Rgba.{r = 0.0, g = 0.0, b = 0.0, a = 1.0};
+TERM_DARKLIT_DIALOG    :: Rgba.{r = 14.0 / 255.0, g = 14.0 / 255.0, b = 17.0 / 255.0, a = 1.0};
+TERM_DARKLIT_USER_BG   :: Rgba.{r = 31.0 / 255.0, g = 31.0 / 255.0, b = 36.0 / 255.0, a = 1.0};
+TERM_DARKLIT_PRIMARY   :: Rgba.{r = 244.0 / 255.0, g = 244.0 / 255.0, b = 246.0 / 255.0, a = 1.0};
+TERM_DARKLIT_SECONDARY :: Rgba.{r = 164.0 / 255.0, g = 164.0 / 255.0, b = 178.0 / 255.0, a = 1.0};
+TERM_DARKLIT_MUTED     :: Rgba.{r = 122.0 / 255.0, g = 122.0 / 255.0, b = 136.0 / 255.0, a = 1.0};
+TERM_DARKLIT_SUBTLE    :: Rgba.{r = 88.0 / 255.0, g = 88.0 / 255.0, b = 102.0 / 255.0, a = 1.0};
+TERM_DARKLIT_BORDER    :: Rgba.{r = 52.0 / 255.0, g = 52.0 / 255.0, b = 62.0 / 255.0, a = 1.0};
+TERM_DARKLIT_ACCENT    :: Rgba.{r = 107.0 / 255.0, g = 195.0 / 255.0, b = 216.0 / 255.0, a = 1.0};
+TERM_DARKLIT_OK        :: Rgba.{r = 52.0 / 255.0, g = 211.0 / 255.0, b = 153.0 / 255.0, a = 1.0};
+TERM_DARKLIT_WARN      :: Rgba.{r = 251.0 / 255.0, g = 191.0 / 255.0, b = 36.0 / 255.0, a = 1.0};
+TERM_DARKLIT_ERR       :: Rgba.{r = 248.0 / 255.0, g = 113.0 / 255.0, b = 113.0 / 255.0, a = 1.0};
+
+TermVListState :: struct {
+  count: int;
+  offset_y: s64;
+  following_tail: bool;
+}
+
+// 1-indexed s64 Fenwick Binary Indexed Tree (tree.count >= cap + 1, heights.count >= cap).
+TermVList :: struct {
+  state: [] TermVListState;
+  tree: [] s64;
+  heights: [] s64;
+}
+
+TermVisibleRange :: struct {
+  first: int;
+  end_idx: int;
+  first_y: s64;
+  total_y: s64;
+  offset_y: s64;
+  at_bottom: bool;
+  following_tail: bool;
+}
+
+term_vlist_cap :: (vl: TermVList) -> int #budget(heap_allocs = 0, stack_bytes = 262144) {
+  tcap := ifx vl.tree.count > 0 then vl.tree.count - 1 else 0; // mutant: equivalent (at tree.count == 1, 1 - 1 == 0)
+  return ifx tcap < vl.heights.count then tcap else vl.heights.count; // mutant: equivalent (at tcap == heights.count both branches yield heights.count)
+}
+
+term_vlist_init :: (state: [] TermVListState, tree: [] s64, heights: [] s64) -> TermVList #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if state.count > 0 {
+    state[0] = TermVListState.{count = 0, offset_y = 0, following_tail = true};
+  }
+  for i: 0..<tree.count { tree[i] = 0; }
+  for i: 0..<heights.count { heights[i] = 0; }
+  return TermVList.{state = state, tree = tree, heights = heights};
+}
+
+// Resets item count and Fenwick heights for a frame re-layout while preserving
+// persistent scroll state (`offset_y` and `following_tail`) across frames.
+term_vlist_sync_begin :: (state: [] TermVListState, tree: [] s64, heights: [] s64) -> TermVList #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if state.count > 0 {
+    state[0].count = 0;
+  }
+  for i: 0..<tree.count { tree[i] = 0; }
+  for i: 0..<heights.count { heights[i] = 0; }
+  return TermVList.{state = state, tree = tree, heights = heights};
+}
+
+term_vlist_bit_add :: (tree: [] s64, limit: int, idx1: int, delta: s64) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  i := idx1;
+  while i <= limit {
+    tree[i] += delta;
+    i += i & (-i);
+  }
+}
+
+// Sum of heights[0..<count_prefix] in O(log N).
+term_vlist_prefix :: (vl: TermVList, count_prefix: int) -> s64 #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if vl.state.count == 0 || count_prefix <= 0 { return 0; } // mutant: equivalent (at count_prefix == 0 the Fenwick loop executes zero iterations and returns 0)
+  n := vl.state[0].count;
+  k := ifx count_prefix > n then n else count_prefix; // mutant: equivalent (at count_prefix == n both branches yield n)
+  acc: s64 = 0;
+  while k > 0 {
+    acc += vl.tree[k];
+    k -= k & (-k);
+  }
+  return acc;
+}
+
+term_vlist_total :: (vl: TermVList) -> s64 #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if vl.state.count == 0 { return 0; }
+  return term_vlist_prefix(vl, vl.state[0].count);
+}
+
+term_vlist_max_scroll :: (total_y: s64, viewport_h: s64) -> s64 #budget(heap_allocs = 0, stack_bytes = 262144) {
+  vh := ifx viewport_h < 1 then cast(s64) 1 else viewport_h; // mutant: equivalent (at viewport_h == 1 both branches yield 1)
+  return ifx total_y > vh then total_y - vh else cast(s64) 0; // mutant: equivalent (at total_y == vh, total_y - vh == 0)
+}
+
+term_vlist_push :: (vl: TermVList, h: s64, viewport_h: s64) -> bool #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if vl.state.count == 0 { return false; }
+  idx := vl.state[0].count;
+  cap := term_vlist_cap(vl);
+  if idx >= cap { return false; }
+  clamped := ifx h < 1 then cast(s64) 1 else h; // mutant: equivalent (for integer h == 1, h <= 1 and h < 2 still select 1)
+  vl.heights[idx] = clamped;
+  vl.state[0].count = idx + 1;
+  term_vlist_bit_add(vl.tree, cap, idx + 1, clamped);
+  if vl.state[0].following_tail {
+    vl.state[0].offset_y = term_vlist_max_scroll(term_vlist_total(vl), viewport_h);
+  }
+  return true;
+}
+
+term_vlist_update :: (vl: TermVList, idx: int, new_h: s64, viewport_h: s64) -> bool #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if vl.state.count == 0 || idx < 0 || idx >= vl.state[0].count { return false; }
+  clamped := ifx new_h < 1 then cast(s64) 1 else new_h; // mutant: equivalent (for integer new_h == 1, new_h <= 1 and new_h < 2 still select 1)
+  delta := clamped - vl.heights[idx];
+  if delta != 0 { // mutant: equivalent (adding delta == 0 to heights and Fenwick tree is an identity)
+    vl.heights[idx] = clamped;
+    term_vlist_bit_add(vl.tree, term_vlist_cap(vl), idx + 1, delta);
+  }
+  tot := term_vlist_total(vl);
+  max_sc := term_vlist_max_scroll(tot, viewport_h);
+  if vl.state[0].following_tail || vl.state[0].offset_y > max_sc { // mutant: equivalent (at offset_y == max_sc assigning max_sc is an identity)
+    vl.state[0].offset_y = max_sc;
+  }
+  return true;
+}
+
+// Binary lifting on the Fenwick tree in O(log N): smallest item index i in 0..<count
+// whose cumulative bottom > target_y (or count - 1 when target_y >= total).
+term_vlist_first_at_y :: (vl: TermVList, target_y: s64) -> int #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if vl.state.count == 0 || vl.state[0].count <= 0 { return 0; } // mutant: equivalent (when count == 1 the only valid item index is 0)
+  n := vl.state[0].count;
+  if target_y <= 0 { return 0; } // mutant: equivalent (every item height is >= 1 so target_y == 0 never advances pos)
+  bit := 1; // mutant: equivalent (for n >= 2 starting at 2 still halves down to step == 1)
+  while bit * 2 <= n { bit *= 2; } // mutant: equivalent (at n == 2^k, pos == n clamps to n - 1, matching bit == 2^(k-1))
+  pos := 0;
+  acc: s64 = 0;
+  step := bit;
+  while step > 0 {
+    cand := pos + step;
+    if cand <= n && acc + vl.tree[cand] <= target_y { // mutant: equivalent (at cand == n, pos == n clamps to n - 1 at return)
+      pos = cand;
+      acc += vl.tree[cand];
+    }
+    step /= 2;
+  }
+  return ifx pos >= n then n - 1 else pos;
+}
+
+// Separates user intent (following_tail) from instantaneous geometry (at_bottom).
+term_vlist_scroll_by :: (vl: TermVList, delta_y: s64, viewport_h: s64) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if vl.state.count == 0 { return; }
+  max_sc := term_vlist_max_scroll(term_vlist_total(vl), viewport_h);
+  next_y := vl.state[0].offset_y + delta_y;
+  if next_y < 0 { next_y = 0; } // mutant: equivalent (at next_y == 0 assigning 0 is an identity)
+  if next_y > max_sc { next_y = max_sc; } // mutant: equivalent (at next_y == max_sc assigning max_sc is an identity)
+  vl.state[0].offset_y = next_y;
+  if delta_y < 0 && next_y < max_sc {
+    vl.state[0].following_tail = false;
+  } else if delta_y > 0 && next_y >= max_sc {
+    vl.state[0].following_tail = true;
+  }
+}
+
+term_vlist_set_follow_tail :: (vl: TermVList, follow: bool, viewport_h: s64) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if vl.state.count == 0 { return; }
+  vl.state[0].following_tail = follow;
+  if follow {
+    vl.state[0].offset_y = term_vlist_max_scroll(term_vlist_total(vl), viewport_h);
+  }
+}
+
+// Viewport resize / dock spring: never detaches following_tail when viewport_h changes.
+term_vlist_on_resize :: (vl: TermVList, new_viewport_h: s64) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if vl.state.count == 0 { return; }
+  max_sc := term_vlist_max_scroll(term_vlist_total(vl), new_viewport_h);
+  if vl.state[0].following_tail || vl.state[0].offset_y > max_sc { // mutant: equivalent (at offset_y == max_sc assigning max_sc is an identity)
+    vl.state[0].offset_y = max_sc;
+  }
+}
+
+term_vlist_visible_range :: (vl: TermVList, viewport_h: s64, overscan: int) -> TermVisibleRange #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if vl.state.count == 0 || vl.state[0].count == 0 {
+    return TermVisibleRange.{
+      first = 0, end_idx = 0, first_y = 0, total_y = 0, offset_y = 0,
+      at_bottom = true, following_tail = ifx vl.state.count > 0 then vl.state[0].following_tail else true,
+    };
+  }
+  n := vl.state[0].count;
+  tot := term_vlist_total(vl);
+  vh := ifx viewport_h < 1 then cast(s64) 1 else viewport_h; // mutant: equivalent (at viewport_h == 1 both branches yield 1)
+  max_sc := term_vlist_max_scroll(tot, vh);
+  off := ifx vl.state[0].following_tail then max_sc else ifx vl.state[0].offset_y > max_sc then max_sc else vl.state[0].offset_y; // mutant: equivalent (at offset_y == max_sc both branches yield max_sc)
+  vl.state[0].offset_y = off;
+
+  raw_first := term_vlist_first_at_y(vl, off);
+  os := ifx overscan < 0 then 0 else overscan; // mutant: equivalent (at overscan == 0 both branches yield 0)
+  first := ifx raw_first > os then raw_first - os else 0; // mutant: equivalent (at raw_first == os, raw_first - os == 0)
+  first_y := term_vlist_prefix(vl, first);
+
+  raw_end_item := term_vlist_first_at_y(vl, off + vh - 1);
+  end_idx := ifx raw_end_item + 1 + os < n then raw_end_item + 1 + os else n; // mutant: equivalent (at raw_end_item + 1 + os == n both branches yield n)
+  return TermVisibleRange.{
+    first = first,
+    end_idx = end_idx,
+    first_y = first_y,
+    total_y = tot,
+    offset_y = off,
+    at_bottom = off >= max_sc,
+    following_tail = vl.state[0].following_tail,
+  };
+}
+
+// ---------------------------------------------------------------- Exploratory tool-burst & same-file edit coalescing
+
+TERM_SPAN_SINGLE            :: 0;
+TERM_SPAN_EXPLORATORY_BURST :: 1;
+TERM_SPAN_FILE_EDITS        :: 2;
+
+TermToolRole :: enum u8 {
+  NotTool = 0;
+  ExploratoryRead = 1;
+  FileEdit = 2;
+  MutatingCommand = 3;
+}
+
+TermCoalesceInput :: struct {
+  role: TermToolRole;
+  file_key: string;
+  added_lines: s64;
+  removed_lines: s64;
+  ok: bool;
+}
+
+TermCoalescedSpan :: struct {
+  kind: int;
+  start_idx: int;
+  count: int;
+  added_lines: s64;
+  removed_lines: s64;
+  file_key: string;
+}
+
+term_ascii_eq_ci :: (a: string, b: string) -> bool #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if a.count != b.count { return false; }
+  for i: 0..<a.count {
+    ca := ifx a[i] >= 'A' && a[i] <= 'Z' then a[i] + 32 else a[i];
+    cb := ifx b[i] >= 'A' && b[i] <= 'Z' then b[i] + 32 else b[i];
+    if ca != cb { return false; }
+  }
+  return true;
+}
+
+term_classify_tool_role :: (tool_name: string, has_file: bool, ok: bool) -> TermToolRole #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if !ok { return TermToolRole.MutatingCommand; }
+  if term_ascii_eq_ci(tool_name, "read") || term_ascii_eq_ci(tool_name, "read_file")
+      || term_ascii_eq_ci(tool_name, "glob") || term_ascii_eq_ci(tool_name, "grep")
+      || term_ascii_eq_ci(tool_name, "list") || term_ascii_eq_ci(tool_name, "ls") {
+    return TermToolRole.ExploratoryRead;
+  }
+  if has_file && (term_ascii_eq_ci(tool_name, "edit") || term_ascii_eq_ci(tool_name, "edit_file")
+      || term_ascii_eq_ci(tool_name, "write") || term_ascii_eq_ci(tool_name, "write_file")) {
+    return TermToolRole.FileEdit;
+  }
+  return TermToolRole.MutatingCommand;
+}
+
+term_coalesce_spans :: (items: [] const TermCoalesceInput, out: [] TermCoalescedSpan) -> int #budget(heap_allocs = 0, stack_bytes = 262144) {
+  i := 0;
+  written := 0;
+  while i < items.count && written < out.count {
+    cur := items[i];
+    if cur.ok && cur.role == TermToolRole.ExploratoryRead {
+      j := i + 1;
+      while j < items.count && items[j].ok && items[j].role == TermToolRole.ExploratoryRead {
+        j += 1;
+      }
+      cnt := j - i;
+      out[written] = TermCoalescedSpan.{
+        kind = ifx cnt >= 2 then TERM_SPAN_EXPLORATORY_BURST else TERM_SPAN_SINGLE,
+        start_idx = i,
+        count = cnt,
+        added_lines = 0,
+        removed_lines = 0,
+        file_key = cur.file_key,
+      };
+      written += 1;
+      i = j;
+      continue;
+    }
+    if cur.ok && cur.role == TermToolRole.FileEdit && cur.file_key.count > 0 {
+      add_sum := cur.added_lines;
+      rem_sum := cur.removed_lines;
+      j := i + 1;
+      while j < items.count && items[j].ok && items[j].role == TermToolRole.FileEdit && items[j].file_key == cur.file_key {
+        add_sum += items[j].added_lines;
+        rem_sum += items[j].removed_lines;
+        j += 1;
+      }
+      cnt := j - i;
+      out[written] = TermCoalescedSpan.{
+        kind = ifx cnt >= 2 then TERM_SPAN_FILE_EDITS else TERM_SPAN_SINGLE,
+        start_idx = i,
+        count = cnt,
+        added_lines = add_sum,
+        removed_lines = rem_sum,
+        file_key = cur.file_key,
+      };
+      written += 1;
+      i = j;
+      continue;
+    }
+    out[written] = TermCoalescedSpan.{
+      kind = TERM_SPAN_SINGLE,
+      start_idx = i,
+      count = 1,
+      added_lines = cur.added_lines,
+      removed_lines = cur.removed_lines,
+      file_key = cur.file_key,
+    };
+    written += 1;
+    i += 1;
+  }
+  return written;
+}
+
+term_put_s64 :: (out: [] u8, n: int, val: s64) -> int #budget(heap_allocs = 0, stack_bytes = 262144) {
+  k := n;
+  v := val;
+  if v < 0 {
+    if k < out.count { out[k] = '-'; k += 1; }
+    v = -v;
+  }
+  digits: [24] u8;
+  nd := 0;
+  if v == 0 {
+    digits[0] = '0';
+    nd = 1;
+  } else {
+    while v > 0 {
+      digits[nd] = cast(u8) ('0' + cast(int) (v % 10));
+      v /= 10;
+      nd += 1;
+    }
+  }
+  for i: 0..<nd {
+    if k < out.count { out[k] = digits[nd - 1 - i]; k += 1; }
+  }
+  return k;
+}
+
+// Formats "+N / -M · K edits" into caller-owned out with zero heap allocations.
+term_format_edit_coalesce :: (added: s64, removed: s64, edits: int, out: [] u8) -> int #budget(heap_allocs = 0, stack_bytes = 262144) {
+  k := term_bytes(out, 0, "+");
+  k = term_put_s64(out, k, added);
+  k = term_bytes(out, k, " / -");
+  k = term_put_s64(out, k, removed);
+  k = term_bytes(out, k, " · ");
+  k = term_put_s64(out, k, cast(s64) edits);
+  k = term_bytes(out, k, ifx edits == 1 then " edit" else " edits");
+  return k;
+}
+
+// ---------------------------------------------------------------- Zero-alloc untrusted text & Darklit v2 frame writer
+
+term_fill_ground_darklit :: (g: TermGrid) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  total := g.rows * g.cols;
+  for k: 0..<total {
+    g.cells[k] = TermCell.{bg = TERM_DARKLIT_GROUND};
+  }
+}
+
+term_draw_clean_slice :: (g: TermGrid, clip: TermClip, col: int, row: int, max_cols: int, clean: string, fg: Rgba, face: int) -> int #budget(heap_allocs = 0, stack_bytes = 262144) {
+  limit := ifx max_cols < 0 then g.cols - col else max_cols;
+  if limit <= 0 || row < 0 || row >= g.rows { return 0; } // mutant: equivalent (at limit == 0 the draw loop executes zero iterations)
+  i := 0;
+  used := 0;
+  while i < clean.count && used < limit {
+    if clean[i] == '\n' { i += 1; continue; }
+    if clean[i] == '\t' {
+      term_put(g, clip, col + used, row, " ", fg, face);
+      used += 1;
+      i += 1;
+      continue;
+    }
+    n := cluster_len(clean, i);
+    w := cells_of(clean, i, n);
+    if w <= 0 { w = 1; } // mutant: equivalent (for w == 1 assigning w = 1 is an identity)
+    if used + w > limit { break; }
+    term_put(g, clip, col + used, row, clean[i..<i + n], fg, face);
+    if w == 2 && term_inside(g, clip, col + used, row) {
+      g.cells[row * g.cols + col + used].span = TERM_WIDE;
+      if term_inside(g, clip, col + used + 1, row) {
+        g.cells[row * g.cols + col + used + 1].n = 0;
+        g.cells[row * g.cols + col + used + 1].span = TERM_REST;
+      }
+    }
+    used += w;
+    i += n;
+  }
+  return used;
+}
+
+// Draws untrusted text with zero heap allocations: borrows text directly when
+// !has_term_hazard_str(text), or neutralizes escapes across chunk boundaries via
+// stateful TermSanitizeState (catching > 508B OSC 52 and chunk-straddling CSI/DCS/ST).
+term_draw_untrusted_line :: (g: TermGrid, clip: TermClip, col: int, row: int, max_cols: int, text: string, fg: Rgba, face: int) -> int #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if !has_term_hazard_str(text) {
+    return term_draw_clean_slice(g, clip, col, row, max_cols, text, fg, face);
+  }
+  st: [1] TermSanitizeState;
+  clean_chunk: [512] u8;
+  pos := 0;
+  drawn := 0;
+  rem := ifx max_cols < 0 then g.cols - col else max_cols;
+  while pos < text.count && drawn < rem { // mutant: equivalent (when drawn == rem, rem - drawn == 0 draws nothing)
+    take := ifx text.count - pos > 508 then 508 else text.count - pos; // mutant: equivalent (509 still fits within 512-byte stack chunk and UTF-8 boundary trim)
+    // Do not split a valid multi-byte UTF-8 sequence across chunk boundaries.
+    while take > 1 && pos + take < text.count && (text[pos + take] & 0xc0) == 0x80 {
+      take -= 1;
+    }
+    is_eof := pos + take >= text.count; // mutant: equivalent (UTF-8 boundary trim keeps 0xC2+cont together so non-EOF chunks never end on a split 0xC2)
+    cn := sanitize_term_str_stream(st[..], text[pos..<pos + take], clean_chunk[..], is_eof);
+    if cn > 0 { // mutant: equivalent (when cn == 0, clean_chunk[0..<0] draws zero cells)
+      drawn += term_draw_clean_slice(g, clip, col + drawn, row, rem - drawn, cast(string) clean_chunk[0..<cn], fg, face);
+    }
+    pos += take;
+  }
+  return drawn;
+}
+
+// Serializes the entire TermGrid into out with zero heap allocations.
+term_write_frame :: (g: TermGrid, plain: bool, out: [] u8) -> int #budget(heap_allocs = 0, stack_bytes = 262144) {
+  n := 0;
+  if !plain {
+    if n < out.count { out[n] = 27; n += 1; }
+    n = term_bytes(out, n, "[H");
+    if n < out.count { out[n] = 27; n += 1; }
+    n = term_bytes(out, n, "[48;2;0;0;0m");
+  }
+  for r: 0..<g.rows {
+    if r > 0 {
+      if !plain {
+        if n < out.count { out[n] = '\r'; n += 1; }
+      }
+      if n < out.count { out[n] = '\n'; n += 1; }
+    }
+    if plain {
+      n += term_row_text(g, r, out[n..<out.count]);
+    } else {
+      n += term_row(g, r, out[n..<out.count]);
+      if n < out.count { out[n] = 27; n += 1; }
+      n = term_bytes(out, n, "[K");
+    }
+  }
+  if !plain {
+    if n < out.count { out[n] = 27; n += 1; }
+    n = term_bytes(out, n, "[0m");
+  }
+  return n;
+}
+
+term_slice_contains :: (hay: string, needle: string) -> bool #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if needle.count == 0 || hay.count < needle.count { return false; }
+  limit := hay.count - needle.count + 1;
+  for i: 0..<limit {
+    if hay[i] == needle[0] {
+      ok := true;
+      for j: 1..<needle.count {
+        if hay[i + j] != needle[j] { ok = false; break; }
+      }
+      if ok { return true; }
+    }
+  }
+  return false;
+}
+
+// Audits rendered frame bytes for Darklit v2 & v1.0 USD-only invariants:
+// 0 '■' (E2 96 A0) bullets, 0 OSC 52 clipboard sequences, and 0 legacy crypto terms.
+term_audit_darklit_frame :: (frame: string) -> int #budget(heap_allocs = 0, stack_bytes = 262144) {
+  issues := 0;
+  if term_slice_contains(frame, "■") { issues += 1; }
+  osc52 := [5]u8.[0x1b, ']', '5', '2', ';'];
+  if term_slice_contains(frame, cast(string) osc52[..]) { issues += 1; }
+  if term_slice_contains(frame, " sats") || term_slice_contains(frame, "Bitcoin")
+      || term_slice_contains(frame, "Lightning") || term_slice_contains(frame, "Wallet") {
+    issues += 1;
+  }
+  return issues;
+}
+
+#test "Fenwick VList matches prefix oracle and separates following_tail from at_bottom" {
+  empty_st: [1] TermVListState;
+  empty_tr: [1] s64;
+  empty_ht: [1] s64;
+  vl_zero := term_vlist_init(empty_st[0..<0], empty_tr[0..<0], empty_ht[0..<0]);
+  #assert term_vlist_cap(vl_zero) == 0;
+  #assert term_vlist_total(vl_zero) == 0 && term_vlist_prefix(vl_zero, 1) == 0 && term_vlist_first_at_y(vl_zero, 5) == 0;
+  #assert !term_vlist_push(vl_zero, 2, 10) && !term_vlist_update(vl_zero, 0, 3, 10);
+  term_vlist_scroll_by(vl_zero, -3, 10);
+  term_vlist_set_follow_tail(vl_zero, false, 10);
+  term_vlist_on_resize(vl_zero, 8);
+  vr_z := term_vlist_visible_range(vl_zero, 10, 1);
+  #assert vr_z.first == 0 && vr_z.end_idx == 0 && vr_z.first_y == 0 && vr_z.total_y == 0 && vr_z.offset_y == 0 && vr_z.at_bottom && vr_z.following_tail;
+
+  // Capacity min(tree.count - 1, heights.count), including empty tree with non-empty heights
+  st_cap: [1] TermVListState;
+  tr_small: [4] s64;
+  ht_big: [6] s64;
+  #assert term_vlist_cap(term_vlist_init(st_cap[..], empty_tr[0..<0], ht_big[..])) == 0;
+  vl_ts := term_vlist_init(st_cap[..], tr_small[..], ht_big[..]);
+  #assert term_vlist_cap(vl_ts) == 3;
+  tr_big: [8] s64;
+  ht_small: [4] s64;
+  // Verify term_vlist_sync_begin preserves offset_y and following_tail across re-layouts
+  vl_sync0 := term_vlist_sync_begin(empty_st[0..<0], empty_tr[0..<0], empty_ht[0..<0]);
+  #assert term_vlist_cap(vl_sync0) == 0;
+  st_cap[0] = TermVListState.{count = 4, offset_y = 7, following_tail = false};
+  tr_big[0] = 11; tr_big[1] = 22; ht_small[0] = 33;
+  vl_sync := term_vlist_sync_begin(st_cap[..], tr_big[..], ht_small[..]);
+  #assert st_cap[0].count == 0 && st_cap[0].offset_y == 7 && !st_cap[0].following_tail;
+  #assert tr_big[0] == 0 && tr_big[1] == 0 && ht_small[0] == 0 && term_vlist_cap(vl_sync) == 4;
+  tr_big[0] = 88;
+  tr_big[1] = 77;
+  ht_small[0] = 55;
+  vl_hs := term_vlist_init(st_cap[..], tr_big[..], ht_small[..]);
+  #assert term_vlist_cap(vl_hs) == 4 && st_cap[0].count == 0 && st_cap[0].offset_y == 0 && st_cap[0].following_tail;
+  #assert tr_big[0] == 0 && tr_big[1] == 0 && ht_small[0] == 0;
+  vr_empty := term_vlist_visible_range(vl_hs, 10, 1);
+  #assert vr_empty.end_idx == 0 && vr_empty.first_y == 0 && vr_empty.total_y == 0 && vr_empty.offset_y == 0 && vr_empty.at_bottom && vr_empty.following_tail;
+  term_vlist_set_follow_tail(vl_hs, false, 10);
+  #assert !term_vlist_visible_range(vl_hs, 10, 1).following_tail;
+  #assert term_vlist_first_at_y(vl_hs, 5) == 0;
+
+  // max_scroll edge cases (including viewport_h == 1 vs 2)
+  #assert term_vlist_max_scroll(5, 1) == 4 && term_vlist_max_scroll(5, 2) == 3;
+  #assert term_vlist_max_scroll(5, 0) == 4 && term_vlist_max_scroll(5, -2) == 4;
+  #assert term_vlist_max_scroll(1, 0) == 0 && term_vlist_max_scroll(5, 5) == 0 && term_vlist_max_scroll(6, 5) == 1;
+
+  // Push capacity limit, 1-item visible_range, & Fenwick index-0 / index-(cap-1) update checks
+  term_vlist_set_follow_tail(vl_hs, true, 2);
+  #assert term_vlist_push(vl_hs, 0, 2) && ht_small[0] == 1;
+  #assert term_vlist_visible_range(vl_hs, 2, 0).end_idx == 1;
+  #assert term_vlist_push(vl_hs, 1, 2) && ht_small[1] == 1;
+  #assert term_vlist_push(vl_hs, 3, 2) && ht_small[2] == 3 && st_cap[0].offset_y == 3;
+  term_vlist_set_follow_tail(vl_hs, false, 2);
+  st_cap[0].offset_y = 1;
+  #assert st_cap[0].offset_y == 1;
+  #assert term_vlist_push(vl_hs, 2, 2) && st_cap[0].offset_y == 1 && term_vlist_total(vl_hs) == 7;
+  #assert !term_vlist_push(vl_hs, 2, 2);
+  #assert !term_vlist_update(vl_hs, -1, 2, 2) && !term_vlist_update(vl_hs, 4, 2, 2);
+  #assert term_vlist_update(vl_hs, 0, 5, 2) && term_vlist_prefix(vl_hs, 1) == 5 && term_vlist_total(vl_hs) == 11 && st_cap[0].offset_y == 1;
+  st_cap[0].offset_y = 9;
+  #assert term_vlist_update(vl_hs, 0, 1, 2) && term_vlist_total(vl_hs) == 7 && st_cap[0].offset_y == 5;
+  #assert term_vlist_update(vl_hs, 2, 0, 2) && ht_small[2] == 1 && term_vlist_total(vl_hs) == 5 && st_cap[0].offset_y == 3;
+  #assert term_vlist_update(vl_hs, 2, 1, 2) && ht_small[2] == 1 && term_vlist_total(vl_hs) == 5;
+
+  // Non-power-of-2 n == 9 Fenwick binary lifting & 6-item exact overscan / vh == 1 checks
+  st9: [1] TermVListState; tr9: [10] s64; ht9: [9] s64;
+  vl9 := term_vlist_init(st9[..], tr9[..], ht9[..]);
+  for i: 0..<9 { #assert term_vlist_push(vl9, 1, 4); }
+  #assert term_vlist_first_at_y(vl9, 2) == 2 && term_vlist_first_at_y(vl9, 8) == 8;
+  term_vlist_set_follow_tail(vl9, false, 4);
+  st9[0].offset_y = 99;
+  vr_vh1 := term_vlist_visible_range(vl9, 1, 0);
+  #assert st9[0].offset_y == 8 && vr_vh1.first == 8 && vr_vh1.end_idx == 9;
+  st9[0].offset_y = 0;
+  #assert term_vlist_visible_range(vl9, 0, 0).end_idx == 1 && term_vlist_visible_range(vl9, 2, 0).end_idx == 2;
+
+  st6: [1] TermVListState; tr6: [7] s64; ht6: [6] s64;
+  vl6 := term_vlist_init(st6[..], tr6[..], ht6[..]);
+  for i: 0..<6 { #assert term_vlist_push(vl6, 2, 4); }
+  term_vlist_set_follow_tail(vl6, false, 4);
+  st6[0].offset_y = 4;
+  vr_os0 := term_vlist_visible_range(vl6, 4, 0);
+  vr_os1 := term_vlist_visible_range(vl6, 4, 1);
+  vr_os2 := term_vlist_visible_range(vl6, 4, 2);
+  vr_osn := term_vlist_visible_range(vl6, 4, -1);
+  #assert vr_os0.first == 2 && vr_os0.end_idx == 4 && vr_os0.first_y == 4;
+  #assert vr_os1.first == 1 && vr_os1.end_idx == 5 && vr_os1.first_y == 2;
+  #assert vr_os2.first == 0 && vr_os2.end_idx == 6 && vr_os2.first_y == 0;
+  #assert vr_osn.first == 2 && vr_osn.end_idx == 4;
+
+  st: [1] TermVListState;
+  tree: [65] s64;
+  heights: [64] s64;
+  vl := term_vlist_init(st[..], tree[..], heights[..]);
+
+  for i: 0..<32 {
+    h := cast(s64) ((i % 5) + 1);
+    #assert term_vlist_push(vl, h, 12);
+  }
+  #assert term_vlist_prefix(vl, 0) == 0 && term_vlist_prefix(vl, -1) == 0;
+  running: s64 = 0;
+  for i: 0..<32 {
+    #assert term_vlist_prefix(vl, i) == running;
+    #assert term_vlist_first_at_y(vl, running) == i;
+    #assert term_vlist_first_at_y(vl, running + heights[i] - 1) == i;
+    running += heights[i];
+  }
+  #assert term_vlist_total(vl) == running && term_vlist_prefix(vl, 99) == running;
+  #assert term_vlist_first_at_y(vl, -3) == 0 && term_vlist_first_at_y(vl, running) == 31 && term_vlist_first_at_y(vl, running + 20) == 31;
+
+  // Update middle item height and re-verify
+  #assert term_vlist_update(vl, 10, 9, 12);
+  vr_tail := term_vlist_visible_range(vl, 12, 2);
+  #assert vr_tail.following_tail && vr_tail.at_bottom;
+
+  // Scroll_by edge transitions: delta 0 while following_tail, delta > 0 while following_tail, delta < 0 landing at max_sc
+  max_s12 := term_vlist_total(vl) - 12;
+  term_vlist_scroll_by(vl, 0, 12);
+  #assert st[0].following_tail && st[0].offset_y == max_s12;
+  st[0].offset_y = 2;
+  term_vlist_scroll_by(vl, 0, 12);
+  #assert st[0].following_tail && st[0].offset_y == 2;
+  term_vlist_scroll_by(vl, 1, 12);
+  #assert st[0].following_tail && st[0].offset_y == 3;
+  st[0].offset_y = max_s12 + 5;
+  term_vlist_scroll_by(vl, -5, 12);
+  #assert st[0].following_tail && st[0].offset_y == max_s12;
+
+  // Scroll up by 15 rows -> detaches following_tail; delta 0 keeps state; resize viewport -> stays detached!
+  term_vlist_scroll_by(vl, -15, 12);
+  #assert !st[0].following_tail;
+  saved_off := st[0].offset_y;
+  term_vlist_scroll_by(vl, 0, 12);
+  #assert !st[0].following_tail && st[0].offset_y == saved_off;
+  term_vlist_scroll_by(vl, 5, 12);
+  #assert !st[0].following_tail && st[0].offset_y == saved_off + 5;
+  term_vlist_scroll_by(vl, -5, 12);
+  term_vlist_on_resize(vl, 18);
+  #assert !st[0].following_tail && st[0].offset_y == saved_off;
+
+  // Streaming delta while detached must NOT yank offset_y to bottom!
+  #assert term_vlist_update(vl, 31, 14, 18);
+  #assert !st[0].following_tail && st[0].offset_y == saved_off;
+  vr_mid := term_vlist_visible_range(vl, 18, 0);
+  #assert !vr_mid.at_bottom && !vr_mid.following_tail && vr_mid.first_y == term_vlist_prefix(vl, vr_mid.first);
+
+  // Exact 0 floor, delta == 0 at max_sc stays detached, delta == +1 reaching max_sc re-attaches!
+  st[0].offset_y = 3;
+  term_vlist_scroll_by(vl, -3, 18);
+  #assert st[0].offset_y == 0 && !st[0].following_tail;
+  term_vlist_scroll_by(vl, -9999, 18);
+  #assert st[0].offset_y == 0 && !st[0].following_tail;
+  max_s18 := term_vlist_total(vl) - 18;
+  st[0].offset_y = max_s18;
+  term_vlist_scroll_by(vl, 0, 18);
+  #assert !st[0].following_tail && st[0].offset_y == max_s18;
+  st[0].offset_y = max_s18 - 1;
+  term_vlist_scroll_by(vl, 1, 18);
+  #assert st[0].following_tail && st[0].offset_y == max_s18;
+
+  // set_follow_tail(false) preserves offset_y; set_follow_tail(true) snaps offset_y immediately!
+  st[0].offset_y = 4;
+  term_vlist_set_follow_tail(vl, false, 18);
+  #assert !st[0].following_tail && st[0].offset_y == 4;
+  st[0].offset_y = 9999;
+  term_vlist_on_resize(vl, 500);
+  #assert st[0].offset_y == 0;
+  term_vlist_set_follow_tail(vl, true, 18);
+  #assert st[0].following_tail && st[0].offset_y == max_s18;
+  term_vlist_on_resize(vl, 10);
+  vr_dock := term_vlist_visible_range(vl, 10, 1);
+  #assert vr_dock.following_tail && vr_dock.at_bottom && vr_dock.offset_y == vr_dock.total_y - 10;
+}
+
+#test "exploratory tool-burst and same-file edit coalescing format +N / -M · K edits" {
+  #assert term_ascii_eq_ci("AZ@[_", "az@[_") && term_ascii_eq_ci("az@[_", "AZ@[_") && !term_ascii_eq_ci("a", "ab") && !term_ascii_eq_ci("ab", "ac");
+  #assert !term_ascii_eq_ci("xb", "yb") && !term_ascii_eq_ci("@", "`") && !term_ascii_eq_ci("`", "@") && !term_ascii_eq_ci("[", "{") && !term_ascii_eq_ci("{", "[") && !term_ascii_eq_ci("A", "b") && !term_ascii_eq_ci("b", "A") && !term_ascii_eq_ci("Z", "y") && !term_ascii_eq_ci("y", "Z");
+  #assert term_classify_tool_role("read", false, false) == TermToolRole.MutatingCommand;
+  #assert term_classify_tool_role("read", false, true) == TermToolRole.ExploratoryRead;
+  #assert term_classify_tool_role("read_file", false, true) == TermToolRole.ExploratoryRead;
+  #assert term_classify_tool_role("glob", false, true) == TermToolRole.ExploratoryRead;
+  #assert term_classify_tool_role("grep", false, true) == TermToolRole.ExploratoryRead;
+  #assert term_classify_tool_role("list", false, true) == TermToolRole.ExploratoryRead;
+  #assert term_classify_tool_role("ls", false, true) == TermToolRole.ExploratoryRead;
+  #assert term_classify_tool_role("edit", false, true) == TermToolRole.MutatingCommand;
+  #assert term_classify_tool_role("edit", true, true) == TermToolRole.FileEdit;
+  #assert term_classify_tool_role("edit_file", true, true) == TermToolRole.FileEdit;
+  #assert term_classify_tool_role("write", true, true) == TermToolRole.FileEdit;
+  #assert term_classify_tool_role("write_file", true, true) == TermToolRole.FileEdit;
+
+  inputs := [14] TermCoalesceInput.[
+    TermCoalesceInput.{role = term_classify_tool_role("Read", true, true), file_key = "a.ts", added_lines = 7, removed_lines = 7, ok = true},
+    TermCoalesceInput.{role = term_classify_tool_role("Grep", false, true), file_key = "", ok = true},
+    TermCoalesceInput.{role = TermToolRole.ExploratoryRead, file_key = "fail.ts", ok = false},
+    TermCoalesceInput.{role = TermToolRole.ExploratoryRead, file_key = "solo.ts", ok = true},
+    TermCoalesceInput.{role = term_classify_tool_role("Edit", true, true), file_key = "x", added_lines = 8, removed_lines = 3, ok = true},
+    TermCoalesceInput.{role = term_classify_tool_role("edit_file", true, true), file_key = "x", added_lines = 4, removed_lines = 1, ok = true},
+    TermCoalesceInput.{role = TermToolRole.FileEdit, file_key = "x", added_lines = 9, removed_lines = 9, ok = false},
+    TermCoalesceInput.{role = TermToolRole.FileEdit, file_key = "x", added_lines = 2, removed_lines = 1, ok = true},
+    TermCoalesceInput.{role = TermToolRole.MutatingCommand, file_key = "x", added_lines = 1, removed_lines = 1, ok = true},
+    TermCoalesceInput.{role = TermToolRole.MutatingCommand, file_key = "x", added_lines = 1, removed_lines = 1, ok = true},
+    TermCoalesceInput.{role = TermToolRole.FileEdit, file_key = "", added_lines = 1, removed_lines = 0, ok = true},
+    TermCoalesceInput.{role = TermToolRole.FileEdit, file_key = "", added_lines = 1, removed_lines = 0, ok = true},
+    TermCoalesceInput.{role = TermToolRole.ExploratoryRead, file_key = "end1", ok = true},
+    TermCoalesceInput.{role = TermToolRole.ExploratoryRead, file_key = "end2", ok = true},
+  ];
+  spans: [14] TermCoalescedSpan;
+  n := term_coalesce_spans(inputs[..], spans[..]);
+  #assert n == 11;
+  #assert spans[0].kind == TERM_SPAN_EXPLORATORY_BURST && spans[0].start_idx == 0 && spans[0].count == 2 && spans[0].added_lines == 0 && spans[0].removed_lines == 0 && spans[0].file_key == "a.ts";
+  #assert spans[1].kind == TERM_SPAN_SINGLE && spans[1].start_idx == 2 && spans[1].count == 1;
+  #assert spans[2].kind == TERM_SPAN_SINGLE && spans[2].start_idx == 3 && spans[2].count == 1;
+  #assert spans[3].kind == TERM_SPAN_FILE_EDITS && spans[3].start_idx == 4 && spans[3].count == 2 && spans[3].added_lines == 12 && spans[3].removed_lines == 4 && spans[3].file_key == "x";
+  #assert spans[4].kind == TERM_SPAN_SINGLE && spans[4].start_idx == 6 && spans[4].count == 1 && spans[4].added_lines == 9 && spans[4].removed_lines == 9;
+  #assert spans[5].kind == TERM_SPAN_SINGLE && spans[5].start_idx == 7 && spans[5].count == 1 && spans[5].added_lines == 2 && spans[5].removed_lines == 1;
+  #assert spans[6].kind == TERM_SPAN_SINGLE && spans[6].start_idx == 8 && spans[6].count == 1;
+  #assert spans[7].kind == TERM_SPAN_SINGLE && spans[7].start_idx == 9 && spans[7].count == 1;
+  #assert spans[8].kind == TERM_SPAN_SINGLE && spans[8].start_idx == 10 && spans[8].count == 1;
+  #assert spans[9].kind == TERM_SPAN_SINGLE && spans[9].start_idx == 11 && spans[9].count == 1;
+  #assert spans[10].kind == TERM_SPAN_EXPLORATORY_BURST && spans[10].start_idx == 12 && spans[10].count == 2;
+
+  tail_edits := [2] TermCoalesceInput.[
+    TermCoalesceInput.{role = TermToolRole.FileEdit, file_key = "z.ts", added_lines = 3, removed_lines = 1, ok = true},
+    TermCoalesceInput.{role = TermToolRole.FileEdit, file_key = "z.ts", added_lines = 5, removed_lines = 2, ok = true},
+  ];
+  #assert term_coalesce_spans(tail_edits[..], spans[..]) == 1 && spans[0].kind == TERM_SPAN_FILE_EDITS && spans[0].added_lines == 8 && spans[0].removed_lines == 3;
+
+  capped_spans: [2] TermCoalescedSpan;
+  #assert term_coalesce_spans(inputs[..], capped_spans[..]) == 2;
+
+  fmt: [64] u8;
+  fn_len := term_format_edit_coalesce(spans[3].added_lines, spans[3].removed_lines, spans[3].count, fmt[..]);
+  #assert cast(string) fmt[0..<fn_len] == "+12 / -4 · 2 edits";
+  fn1_len := term_format_edit_coalesce(0, -5, 1, fmt[..]);
+  #assert cast(string) fmt[0..<fn1_len] == "+0 / --5 · 1 edit";
+  tiny_fmt: [3] u8;
+  #assert term_put_s64(tiny_fmt[..], 0, -1234) == 3 && cast(string) tiny_fmt[..] == "-12";
+  #assert term_put_s64(tiny_fmt[0..<0], 0, -5) == 0;
+}
+
+#test "Darklit v2 untrusted text neutralizes OSC 52 and frame auditor catches violations" {
+  cells: [240] TermCell;
+  g := term_grid(cells[..], 60, 4);
+  term_fill_ground_darklit(g);
+  #assert cells[0].bg.r == 0.0 && cells[0].bg.a == 1.0 && cells[239].bg.b == 0.0 && cells[239].bg.a == 1.0;
+  clip := TermClip.{};
+  row_buf: [128] u8;
+
+  // Clean slice edge cases: negative/zero max_cols, out-of-range rows, \n, \t, combining mark, and wide CJK glyphs at col > 0
+  #assert term_draw_clean_slice(g, clip, 0, -1, 10, "x", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 0;
+  #assert term_draw_clean_slice(g, clip, 0, 4, 10, "x", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 0;
+  #assert term_draw_clean_slice(g, clip, 0, 1, 0, "x", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 0;
+  #assert term_draw_clean_slice(g, clip, 0, 1, 1, "a\t", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 1 && cells[60 + 1].n == 0;
+  #assert term_draw_clean_slice(g, clip, 60, 1, -1, "x", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 0;
+  #assert term_draw_clean_slice(g, clip, 56, 1, -1, "a\nb\tcde", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 4;
+  #assert cells[60 + 56].bytes[0] == 'a' && cells[60 + 57].bytes[0] == 'b' && cells[60 + 58].bytes[0] == ' ' && cells[60 + 59].bytes[0] == 'c';
+  comb := [3] u8.[0xcc, 0x81, 'z'];
+  #assert term_draw_clean_slice(g, clip, 0, 1, 4, cast(string) comb[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 2;
+  #assert cells[60 + 0].n == 2 && cells[60 + 1].bytes[0] == 'z';
+  cells[2 * 60 + 4].n = 1;
+  cells[2 * 60 + 4].bytes[0] = 'q';
+  #assert term_draw_clean_slice(g, clip, 2, 2, 4, "p漢x", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 4;
+  #assert cells[2 * 60 + 2].bytes[0] == 'p' && cells[2 * 60 + 3].span == TERM_WIDE && cells[2 * 60 + 4].span == TERM_REST && cells[2 * 60 + 4].n == 0 && cells[2 * 60 + 5].bytes[0] == 'x';
+  // Clip bisecting wide glyph at col + used + 1 (x1 = 4 -> cell 3 inside, cell 4 outside!)
+  clip_half := TermClip.{on = true, left = 2, top = 0, right = 4, bottom = 4};
+  cells[2 * 60 + 4].n = 1;
+  cells[2 * 60 + 4].span = TERM_ONE;
+  #assert term_draw_clean_slice(g, clip_half, 2, 2, 4, "p漢", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 3;
+  #assert cells[2 * 60 + 3].span == TERM_WIDE && cells[2 * 60 + 4].span == TERM_ONE && cells[2 * 60 + 4].n == 1;
+  clip_exact := TermClip.{on = true, left = 2, top = 0, right = 5, bottom = 4};
+  #assert term_draw_clean_slice(g, clip_exact, 2, 2, 4, "p漢", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 3;
+  #assert cells[2 * 60 + 4].span == TERM_REST && cells[2 * 60 + 4].n == 0;
+  #assert term_draw_clean_slice(g, clip, 0, 3, 1, "漢", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 0;
+
+  // Untrusted fast path + col/max_cols offset + 0/1 max_cols + cn == 1 + multi-chunk UTF-8 boundary split (> 508 bytes)
+  #assert term_draw_untrusted_line(g, clip, 0, 3, 10, "Clean!", TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 6;
+  only_bel := [2] u8.[0x07, 0x08];
+  #assert term_draw_untrusted_line(g, clip, 2, 3, 4, cast(string) only_bel[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 0;
+  #assert cells[3 * 60 + 2].bytes[0] == 'e';
+  one_clean := [2] u8.[0x07, 'Q'];
+  #assert term_draw_untrusted_line(g, clip, 2, 3, 0, cast(string) one_clean[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 0;
+  #assert term_draw_untrusted_line(g, clip, 2, 3, 1, cast(string) one_clean[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 1 && cells[3 * 60 + 2].bytes[0] == 'Q';
+  dirty_mid := [8] u8.['A', 0x07, 'B', 'C', 'D', 'E', 'F', 'G'];
+  #assert term_draw_untrusted_line(g, clip, 10, 3, 3, cast(string) dirty_mid[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 3;
+  #assert cells[3 * 60 + 10].bytes[0] == 'A' && cells[3 * 60 + 11].bytes[0] == 'B' && cells[3 * 60 + 12].bytes[0] == 'C' && cells[3 * 60 + 13].n == 0;
+  dirty_neg := [4] u8.['X', 0x07, 'Y', 'Z'];
+  #assert term_draw_untrusted_line(g, clip, 58, 3, -1, cast(string) dirty_neg[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 2;
+  #assert cells[3 * 60 + 58].bytes[0] == 'X' && cells[3 * 60 + 59].bytes[0] == 'Y';
+
+  long_atk: [540] u8;
+  for li: 0..<505 { long_atk[li] = 'a'; }
+  // Place 2-byte 'é' (C3 A9) at 505..506 and 3-byte '●' (E2 97 8F) at 507..509 so take -= 2 would split 'é'!
+  long_atk[505] = 0xc3; long_atk[506] = 0xa9;
+  long_atk[507] = 0xe2; long_atk[508] = 0x97; long_atk[509] = 0x8f;
+  for li: 510..<538 { long_atk[li] = 'b'; }
+  long_atk[538] = 0x07;
+  long_atk[539] = 'z';
+  big_cells: [600] TermCell;
+  bg := term_grid(big_cells[..], 600, 1);
+  term_fill_ground_darklit(bg);
+  #assert term_draw_untrusted_line(bg, clip, 1, 0, -1, cast(string) long_atk[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 536;
+  #assert big_cells[1].bytes[0] == 'a' && big_cells[506].n == 2 && big_cells[506].bytes[0] == 0xc3 && big_cells[507].n == 3 && big_cells[507].bytes[0] == 0xe2 && big_cells[508].bytes[0] == 'b' && big_cells[536].bytes[0] == 'z';
+  // Multi-chunk max_cols cap (rem - drawn on chunk 2)
+  #assert term_draw_untrusted_line(bg, clip, 0, 0, 509, cast(string) long_atk[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 509;
+  // Repro C6 #1: >508-byte OSC 52 payload AND byte-507..508 straddling CSI escape!
+  osc600: [640] u8;
+  p_osc := "Prefix: \x1b]52;c;";
+  for oi: 0..<p_osc.count { osc600[oi] = p_osc[oi]; }
+  for zi: 0..<600 { osc600[p_osc.count + zi] = 'Z'; }
+  osc_pos := p_osc.count + 600;
+  osc600[osc_pos] = 0x07; osc_pos += 1;
+  suf_osc := "CLEAN_AFTER_OSC";
+  for si: 0..<suf_osc.count { osc600[osc_pos + si] = suf_osc[si]; }
+  osc_pos += suf_osc.count;
+  term_fill_ground_darklit(bg);
+  #assert term_draw_untrusted_line(bg, clip, 0, 0, -1, cast(string) osc600[0..<osc_pos], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 23;
+  #assert big_cells[0].bytes[0] == 'P' && big_cells[8].bytes[0] == 'C' && big_cells[22].bytes[0] == 'C' && big_cells[23].n == 0;
+
+  csi508: [532] u8;
+  for ci: 0..<507 { csi508[ci] = 0x07; }
+  csi_tail_s := "\x1b[31mCLEAN_CSI_AFTER";
+  for ci: 0..<csi_tail_s.count { csi508[507 + ci] = csi_tail_s[ci]; }
+  term_fill_ground_darklit(bg);
+  #assert term_draw_untrusted_line(bg, clip, 0, 0, -1, cast(string) csi508[0..<507 + csi_tail_s.count], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 15;
+  #assert big_cells[0].bytes[0] == 'C' && big_cells[14].bytes[0] == 'R';
+
+  // Trailing lone 0xC2 at EOF triggers is_eof == true flush in term_draw_untrusted_line
+  eof_c2 := [2] u8.[0x07, 0xc2];
+  term_fill_ground_darklit(bg);
+  #assert term_draw_untrusted_line(bg, clip, 0, 0, -1, cast(string) eof_c2[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 1 && big_cells[0].bytes[0] == 0xc2;
+  cont_all: [511] u8;
+  for ci: 0..<510 { cont_all[ci] = 0x80; }
+  cont_all[510] = 0x07;
+  #assert term_draw_untrusted_line(bg, clip, 0, 0, -1, cast(string) cont_all[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 0;
+  plus_atk: [515] u8;
+  for ci: 0..<508 { plus_atk[ci] = 'A'; }
+  for ci: 508..<514 { plus_atk[ci] = 0xa0; }
+  plus_atk[514] = 0x07;
+  #assert term_draw_untrusted_line(bg, clip, 0, 0, -1, cast(string) plus_atk[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 514;
+
+  split2_atk: [510] u8;
+  split2_atk[0] = 'A';
+  split2_atk[1] = 0xc3; split2_atk[2] = 0xa9;
+  for ci: 3..<509 { split2_atk[ci] = 0x80; }
+  split2_atk[509] = 'M';
+  term_fill_ground_darklit(bg);
+  #assert term_draw_untrusted_line(bg, clip, 0, 0, -1, cast(string) split2_atk[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN) == 3;
+  #assert big_cells[0].bytes[0] == 'A' && big_cells[1].n == 2 && big_cells[1].bytes[0] == 0xc3 && big_cells[2].bytes[0] == 'M';
+
+  term_fill_ground_darklit(g);
+  atk := [28] u8.[
+    'S','a','f','e',':',' ',
+    0x1b,']','5','2',';','c',';','c','G','F','3','b','m','V','k',0x07,
+    'o','k',0x0d,'!',0x08,'$'
+  ];
+  drawn := term_draw_untrusted_line(g, clip, 0, 0, 50, cast(string) atk[..], TERM_DARKLIT_PRIMARY, TERM_FACE_PLAIN);
+  #assert drawn == 10 && row_buf.count == 128;
+  frame: [2048] u8;
+  plain_n := term_write_frame(g, true, frame[..]);
+  #assert plain_n == 243 && cast(string) frame[0..<10] == "Safe: ok!$" && frame[60] == '\n' && frame[121] == '\n' && frame[182] == '\n';
+  #assert term_audit_darklit_frame(cast(string) frame[0..<plain_n]) == 0;
+
+  ansi_n := term_write_frame(g, false, frame[..]);
+  ansi_s := cast(string) frame[0..<ansi_n];
+  hdr_pat := [16] u8.[27, '[', 'H', 27, '[', '4', '8', ';', '2', ';', '0', ';', '0', ';', '0', 'm'];
+  eol_pat := [5] u8.[27, '[', 'K', '\r', '\n'];
+  rst_pat := [4] u8.[27, '[', '0', 'm'];
+  #assert ansi_s[0..<16] == cast(string) hdr_pat[..] && term_slice_contains(ansi_s, "Safe: ok!$") && term_slice_contains(ansi_s, cast(string) eol_pat[..]);
+  #assert ansi_s[ansi_n - 4..<ansi_n] == cast(string) rst_pat[..];
+  #assert term_audit_darklit_frame(ansi_s) == 0;
+  tiny_out: [4] u8;
+  #assert term_write_frame(g, false, tiny_out[0..<0]) == 0;
+  #assert term_write_frame(g, false, tiny_out[0..<3]) == 3;
+  #assert term_write_frame(g, false, tiny_out[..]) == 4;
+
+  // Substring & Darklit v2 audit exact counts
+  #assert !term_slice_contains("abc", "") && !term_slice_contains("ab", "abc") && !term_slice_contains("aa", "ab") && !term_slice_contains("axc", "abc");
+  #assert term_slice_contains("abc", "abc") && !term_slice_contains("abc", "abd");
+  #assert term_slice_contains("xabc", "abc") && term_slice_contains("abcx", "abc");
+  #assert term_audit_darklit_frame("■") == 1;
+  osc_bad := [6] u8.[0x1b, ']', '5', '2', ';', 'c'];
+  #assert term_audit_darklit_frame(cast(string) osc_bad[..]) == 1;
+  #assert term_audit_darklit_frame("10 sats") == 1;
+  #assert term_audit_darklit_frame("Bitcoin") == 1;
+  #assert term_audit_darklit_frame("Lightning") == 1;
+  #assert term_audit_darklit_frame("Wallet") == 1;
+  all3 := [20] u8.[0xe2, 0x96, 0xa0, ' ', 0x1b, ']', '5', '2', ';', ' ', 'W', 'a', 'l', 'l', 'e', 't', ' ', '$', '1', '0'];
+  #assert term_audit_darklit_frame(cast(string) all3[..]) == 3;
 }

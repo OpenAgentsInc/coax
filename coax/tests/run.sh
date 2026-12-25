@@ -350,13 +350,46 @@ unit_spatial() {
   return 1
 }
 
+unit_effect_in_coax() {
+  local mod suite
+  "$COAX" test lib/gpu/shader.coax --library || return 1
+  for mod in \
+    lib/compiler/cache/store.coax \
+    lib/compiler/passes/effect-services.coax \
+    lib/sim/sim_clock.coax \
+    lib/sim/mem_fs.coax \
+    lib/sim/sim_disk.coax \
+    lib/sim/sim_gpu.coax \
+    lib/effect/linear_handles.coax \
+    lib/effect/tasks.coax \
+    lib/effect/signal.coax \
+    lib/effect/channel.coax; do
+    "$COAX" test "$mod" --library && "$COAX" mutate "$mod" --library --root-only --jobs 4 || return 1
+  done
+  for suite in \
+    tests/effect_contracts.coax \
+    tests/layers.coax \
+    tests/budgets.coax \
+    tests/grants.coax \
+    tests/grants_pkgs/main.coax \
+    tests/pure_cache.coax \
+    tests/effect_transactions.coax \
+    tests/effect_handles.coax; do
+    COAX_COMPTIME_DIFF=1 "$COAX" test "$suite" || return 1
+  done
+  for suite in tests/effect_contracts.coax tests/layers.coax tests/grants_pkgs/main.coax; do
+    "$COAX" mutate "$suite" --root-only --jobs 4 || return 1
+  done
+  COAX="$COAX_ABS" tests/effect_in_coax_cli.sh
+}
+
 # Every unit, in the order the whole suite runs them.
 UNITS=(pass fail examples pulse python native strict_math native_checks lexer parser budget strings traversal
   provenance query packages steps library_checks authority_cache check_reuse serve parallel_checks job_budget loaded release mutation_schedule
   build_profiles semantic_profiles freestanding lease contracts bpf checker systemone results book sources reflection library_tools
   sequence bounded kept clock debugging nostr constant_time wrapping inline integer_ops nominal_ids handles effect_contracts script_profile transactions compat mul_wide cuda ref_of proto_cap proto proto_policy
   proto_message verify wire_checks generated_checks wire_core importer_checks fingerprint_checks
-  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide linear struct_invariants sandbox prove goals_shrink concurrency ctir_tv redteam soundness_gate)
+  unit_algebra unit_forms spatial_policy borrow_summary spatial_operators spatial proto_json native_mutants eval_lend trap_elide linear struct_invariants sandbox prove goals_shrink concurrency ctir_tv redteam soundness_gate effect_in_coax)
 
 usage() { echo "usage: tests/run.sh [--list | --only UNIT... | --part I/N]" >&2; exit 2; }
 selected=()

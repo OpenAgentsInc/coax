@@ -1,0 +1,140 @@
+// Single-Source 120 Hz 16-Bar Dot Scope Shader (`dot_scope.coax`, #15079, SPEC.md §2.4.B.3).
+// Compiles cleanly to Metal MSL (`coax metal`), Vulkan SPIR-V (`coax spirv`),
+// and WebGPU WGSL (`coax wgsl`), with pure CPU `#test` + `#forall` checks.
+//
+// Zero `bool` fields in GPU structs (E0707) and zero hardcoded color literals.
+
+#load "../../ui_core/backend/gpu.coax";
+#load "../camera.coax";
+
+DotScopeVaryings :: struct {
+  pos: V4;
+  // x = frag_x_pt, y = frag_y_pt, z = instance_id_f32, w = bar_level
+  uv: V4;
+}
+
+ds_quad_corner :: (vid: u32) -> V2 #pure {
+  ux: f32 = ifx vid == 1 || vid == 4 || vid == 5 then 1.0 else 0.0;
+  uy: f32 = ifx vid == 2 || vid == 3 || vid == 5 then 1.0 else 0.0;
+  return v2(ux, uy);
+}
+
+ds_sd_capsule :: (local_pt: V2, half_ext: V2) -> f32 #pure {
+  r := min_f32(half_ext.x, half_ext.y);
+  qx := abs(local_pt.x) - half_ext.x + r;
+  qy := abs(local_pt.y) - half_ext.y + r;
+  out_d := v2_len(v2(max_f32(qx, 0.0), max_f32(qy, 0.0)));
+  in_d := min_f32(max_f32(qx, qy), 0.0);
+  return out_d + in_d - r;
+}
+
+ds_eval_bar :: (pt: V2, g: ThemeGpuGlobals, inst: Ui3dInstance) -> V4 #pure {
+  if pt.x < inst.clip_rect.x || pt.x > inst.clip_rect.z || pt.y < inst.clip_rect.y || pt.y > inst.clip_rect.w {
+    return v4(0.0, 0.0, 0.0, 0.0);
+  }
+  dpr := clamp_f32(g.viewport_and_dpr.z, 1.0, 4.0);
+  aa := clamp_f32(0.80 / dpr, 0.25, 0.90);
+
+  w := max_f32(inst.rect.z, 2.0);
+  h := max_f32(inst.rect.w, 2.0);
+  half_ext := v2(w * 0.5, h * 0.5);
+  center := v2(inst.rect.x + half_ext.x, inst.rect.y + half_ext.y);
+  local := v2_sub(pt, center);
+
+  sdf := ds_sd_capsule(local, half_ext);
+  cov := 1.0 - smoothstep_f32(-aa, aa, sdf);
+  if cov <= 0.0001 {
+    return v4(0.0, 0.0, 0.0, 0.0);
+  }
+
+  lvl := saturate_f32(inst.extra.x);
+  rms := max_f32(saturate_f32(inst.extra.z), saturate_f32(g.timing_and_theme.w));
+  ink := v3(saturate_f32(g.ink_primary.x), saturate_f32(g.ink_primary.y), saturate_f32(g.ink_primary.z));
+  muted := v3(saturate_f32(g.ink_muted.x), saturate_f32(g.ink_muted.y), saturate_f32(g.ink_muted.z));
+  accent := v3(saturate_f32(g.accent_tint.x), saturate_f32(g.accent_tint.y), saturate_f32(g.accent_tint.z));
+
+  theme_code := g.timing_and_theme.z;
+  active_col := ifx theme_code < 0.5 then ink else v3_lerp(accent, ink, 0.28 * lvl);
+  bar_col := v3_lerp(muted, active_col, saturate_f32(0.25 + 0.75 * max_f32(lvl, rms * 0.5)));
+
+  alpha := saturate_f32(cov * (0.45 + 0.55 * lvl));
+  premul := v3_scale(bar_col, alpha);
+  return v4(
+    clamp_f32(premul.x, 0.0, alpha),
+    clamp_f32(premul.y, 0.0, alpha),
+    clamp_f32(premul.z, 0.0, alpha),
+    alpha
+  );
+}
+
+dot_scope_vs :: (
+  vid: u32,
+  iid: u32,
+  globals: [] ThemeGpuGlobals,
+  instances: [] Ui3dInstance
+) -> DotScopeVaryings #effects(reads, traps) {
+  z0: u32 = 0;
+  g := globals[z0];
+  inst := instances[iid];
+  dpr := clamp_f32(g.viewport_and_dpr.z, 1.0, 4.0);
+  vw_pt := max_f32(g.viewport_and_dpr.x / dpr, 1.0);
+  vh_pt := max_f32(g.viewport_and_dpr.y / dpr, 1.0);
+
+  c := ds_quad_corner(vid);
+  pad: f32 = 2.0;
+  px := (inst.rect.x - pad) + c.x * (inst.rect.z + pad * 2.0);
+  py := (inst.rect.y - pad) + c.y * (inst.rect.w + pad * 2.0);
+  ndc := screen_pt_to_ndc(v2(px, py), v2(vw_pt, vh_pt));
+  return DotScopeVaryings.{
+    pos = v4(ndc.x, ndc.y, 0.0, 1.0),
+    uv = v4(px, py, cast(f32)iid, inst.extra.x)
+  };
+}
+
+dot_scope_fs :: (
+  vin: DotScopeVaryings,
+  globals: [] ThemeGpuGlobals,
+  instances: [] Ui3dInstance
+) -> V4 #effects(reads, traps) {
+  if vin.uv.z < 0.0 {
+    return v4(0.0, 0.0, 0.0, 0.0);
+  }
+  z0: u32 = 0;
+  idx: u32 = cast(u32)(vin.uv.z + 0.5);
+  return ds_eval_bar(v2(vin.uv.x, vin.uv.y), globals[z0], instances[idx]);
+}
+
+#test "dot_scope_vs and dot_scope_fs evaluate capsule bars cleanly" {
+  g := [1]ThemeGpuGlobals.[gpu_theme_globals(GPU_THEME_PSIONIC, 800.0, 400.0, 2.0, 0.5, 0.0083, 0, 0.8)];
+  insts := [1]Ui3dInstance.[Ui3dInstance.{
+    rect = v4(40.0, 60.0, 6.0, 40.0),
+    clip_rect = v4(0.0, 0.0, 400.0, 200.0),
+    fill_color = g[0].ink_muted,
+    accent_color = g[0].accent_tint,
+    params = v4(3.0, 0.0, 0.0, 7.0),
+    extra = v4(0.85, 0.5, 0.8, 1.0)
+  }];
+  v0 := dot_scope_vs(0, 0, g[..], insts[..]);
+  v5 := dot_scope_vs(5, 0, g[..], insts[..]);
+  #assert v5.pos.x > v0.pos.x && v5.pos.y < v0.pos.y;
+  inside := dot_scope_fs(DotScopeVaryings.{ pos = v4(0.0, 0.0, 0.0, 1.0), uv = v4(43.0, 80.0, 0.0, 0.85) }, g[..], insts[..]);
+  outside := dot_scope_fs(DotScopeVaryings.{ pos = v4(0.0, 0.0, 0.0, 1.0), uv = v4(10.0, 10.0, 0.0, 0.85) }, g[..], insts[..]);
+  #assert inside.w > 0.7 && outside.w == 0.0;
+}
+
+#forall "ds_eval_bar is NaN-free and premultiplied RGBA stays in [0, 1]" lvl_i: 0..<5, theme_i: 0..<3, px_i: 0..<4 {
+  g := gpu_theme_globals(cast(u32)theme_i, 600.0, 300.0, 2.0, 0.3, 0.0083, 0, 0.5);
+  lvl := cast(f32)lvl_i / 4.0;
+  inst := Ui3dInstance.{
+    rect = v4(20.0, 20.0, 8.0, 32.0),
+    clip_rect = v4(0.0, 0.0, 300.0, 150.0),
+    fill_color = g.ink_muted,
+    accent_color = g.accent_tint,
+    params = v4(4.0, 0.0, 0.0, 7.0),
+    extra = v4(lvl, 0.25, 0.5, 1.0)
+  };
+  c := ds_eval_bar(v2(18.0 + cast(f32)px_i * 4.0, 36.0), g, inst);
+  #assert c.x == c.x && c.y == c.y && c.z == c.z && c.w == c.w;
+  #assert c.w >= 0.0 && c.w <= 1.0;
+  #assert c.x >= 0.0 && c.x <= c.w && c.y >= 0.0 && c.y <= c.w && c.z >= 0.0 && c.z <= c.w;
+}

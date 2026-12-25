@@ -1,0 +1,173 @@
+// Single-Source Instanced Tiled Glyph Atlas Quad Shader (`glyph_quad.coax`, #15079, SPEC.md §2.4.A).
+// Compiles cleanly to Metal MSL (`coax metal`), Vulkan SPIR-V (`coax spirv`),
+// and WebGPU WGSL (`coax wgsl`), with pure CPU `#test` + `#forall` checks.
+//
+// Zero `bool` fields in GPU structs (E0707) and zero hardcoded color literals.
+
+#load "../../ui_core/backend/gpu.coax";
+#load "../camera.coax";
+
+GlyphVaryings :: struct {
+  pos: V4;
+  // x = frag_x_pt, y = frag_y_pt, z = instance_id_f32, w = reserved
+  uv: V4;
+}
+
+gq_quad_corner :: (vid: u32) -> V2 #pure {
+  ux: f32 = ifx vid == 1 || vid == 4 || vid == 5 then 1.0 else 0.0;
+  uy: f32 = ifx vid == 2 || vid == 3 || vid == 5 then 1.0 else 0.0;
+  return v2(ux, uy);
+}
+
+glyph_quad_vs :: (
+  vid: u32,
+  iid: u32,
+  globals: [] ThemeGpuGlobals,
+  quads: [] GlyphQuadInstance
+) -> GlyphVaryings #effects(reads, traps) {
+  z0: u32 = 0;
+  g := globals[z0];
+  q := quads[iid];
+  dpr := clamp_f32(g.viewport_and_dpr.z, 1.0, 4.0);
+  vw_pt := max_f32(g.viewport_and_dpr.x / dpr, 1.0);
+  vh_pt := max_f32(g.viewport_and_dpr.y / dpr, 1.0);
+
+  c := gq_quad_corner(vid);
+  px := q.dst_rect.x + c.x * q.dst_rect.z;
+  py := q.dst_rect.y + c.y * q.dst_rect.w;
+
+  ndc := screen_pt_to_ndc(v2(px, py), v2(vw_pt, vh_pt));
+  return GlyphVaryings.{
+    pos = v4(ndc.x, ndc.y, 0.0, 1.0),
+    uv = v4(px, py, cast(f32)iid, 0.0)
+  };
+}
+
+gq_unpack_rgba8 :: (packed: u32) -> V4 #effects(traps) {
+  r := cast(f32)(packed & 255) / 255.0;
+  g := cast(f32)((packed >> 8) & 255) / 255.0;
+  b := cast(f32)((packed >> 16) & 255) / 255.0;
+  a := cast(f32)((packed >> 24) & 255) / 255.0;
+  return v4(r, g, b, a);
+}
+
+gq_sample_bilinear_buf :: (atlas_texels: [] u32, dim_u: u32, u: f32, v: f32) -> V4 #effects(reads, traps) {
+  safe_dim: u32 = ifx dim_u > 1 then dim_u else 1;
+  dim_f := cast(f32)safe_dim;
+  max_c: u32 = safe_dim - 1;
+
+  fx := clamp_f32(u * dim_f - 0.5, 0.0, max_f32(dim_f - 1.0, 0.0));
+  fy := clamp_f32(v * dim_f - 0.5, 0.0, max_f32(dim_f - 1.0, 0.0));
+  ix0 := cast(u32)fx;
+  iy0 := cast(u32)fy;
+  ix1: u32 = ifx ix0 < max_c then ix0 + 1 else max_c;
+  iy1: u32 = ifx iy0 < max_c then iy0 + 1 else max_c;
+  sx := saturate_f32(fx - cast(f32)ix0);
+  sy := saturate_f32(fy - cast(f32)iy0);
+
+  c00 := gq_unpack_rgba8(atlas_texels[iy0 * safe_dim + ix0]);
+  c10 := gq_unpack_rgba8(atlas_texels[iy0 * safe_dim + ix1]);
+  c01 := gq_unpack_rgba8(atlas_texels[iy1 * safe_dim + ix0]);
+  c11 := gq_unpack_rgba8(atlas_texels[iy1 * safe_dim + ix1]);
+
+  top := v4(
+    lerp_f32(c00.x, c10.x, sx),
+    lerp_f32(c00.y, c10.y, sx),
+    lerp_f32(c00.z, c10.z, sx),
+    lerp_f32(c00.w, c10.w, sx)
+  );
+  bot := v4(
+    lerp_f32(c01.x, c11.x, sx),
+    lerp_f32(c01.y, c11.y, sx),
+    lerp_f32(c01.z, c11.z, sx),
+    lerp_f32(c01.w, c11.w, sx)
+  );
+  return v4(
+    lerp_f32(top.x, bot.x, sy),
+    lerp_f32(top.y, bot.y, sy),
+    lerp_f32(top.z, bot.z, sy),
+    lerp_f32(top.w, bot.w, sy)
+  );
+}
+
+glyph_quad_fs :: (
+  vin: GlyphVaryings,
+  globals: [] ThemeGpuGlobals,
+  quads: [] GlyphQuadInstance,
+  atlas: [] u32
+) -> V4 #effects(reads, traps) {
+  z0: u32 = 0;
+  safe_iid: f32 = max_f32(vin.uv.z, 0.0);
+  idx: u32 = cast(u32)(safe_iid + 0.5);
+  q := quads[idx];
+  tx := saturate_f32((vin.uv.x - q.dst_rect.x) / max_f32(q.dst_rect.z, 0.001));
+  ty := saturate_f32((vin.uv.y - q.dst_rect.y) / max_f32(q.dst_rect.w, 0.001));
+  u := lerp_f32(q.uv_rect.x, q.uv_rect.z, tx);
+  v := lerp_f32(q.uv_rect.y, q.uv_rect.w, ty);
+  texel := gq_sample_bilinear_buf(atlas, 1024, u, v);
+  valid_vp: f32 = ifx globals[z0].viewport_and_dpr.x > 0.0 && vin.uv.z >= 0.0 then 1.0 else 0.0;
+  in_clip: f32 = ifx vin.uv.x >= q.clip_rect.x && vin.uv.x <= q.clip_rect.z && vin.uv.y >= q.clip_rect.y && vin.uv.y <= q.clip_rect.w then 1.0 else 0.0;
+  cov := saturate_f32(texel.w);
+  raw_a := saturate_f32(cov * saturate_f32(q.color.w)) * valid_vp * in_clip;
+  alpha: f32 = ifx raw_a <= 0.0001 then 0.0 else raw_a;
+  // Support both single-channel/alpha glyph masks (RGB=1,1,1 in atlas) and full-color emoji tiles
+  r := saturate_f32(q.color.x) * saturate_f32(ifx texel.x > 0.0 then texel.x else 1.0);
+  gr := saturate_f32(q.color.y) * saturate_f32(ifx texel.y > 0.0 then texel.y else 1.0);
+  b := saturate_f32(q.color.z) * saturate_f32(ifx texel.z > 0.0 then texel.z else 1.0);
+  premul := v3_scale(v3(r, gr, b), alpha);
+  return v4(
+    clamp_f32(premul.x, 0.0, alpha),
+    clamp_f32(premul.y, 0.0, alpha),
+    clamp_f32(premul.z, 0.0, alpha),
+    alpha
+  );
+}
+
+#test "glyph_quad_vs and glyph_quad_fs project TextRun.shifted quads and enforce scissor clip" {
+  #assert size_of(GlyphQuadInstance) == 64;
+  #assert size_of(GlyphVaryings) == 32;
+
+  g := [1]ThemeGpuGlobals.[gpu_theme_globals(GPU_THEME_PSIONIC, 800.0, 600.0, 2.0, 0.0, 0.016, 0, 0.0)];
+  qs := [1]GlyphQuadInstance.[GlyphQuadInstance.{
+    dst_rect = v4(40.0, 80.0, 12.0, 18.0),
+    uv_rect = v4(0.0, 0.0, 0.002, 0.002),
+    color = g[0].ink_primary,
+    clip_rect = v4(20.0, 60.0, 200.0, 120.0)
+  }];
+  v0 := glyph_quad_vs(0, 0, g[..], qs[..]);
+  v5 := glyph_quad_vs(5, 0, g[..], qs[..]);
+  #assert v5.pos.x > v0.pos.x && v5.pos.y < v0.pos.y;
+
+  tex_buf: [4096]u32;
+  for ti: 0..<4096 {
+    tex_buf[ti] = 4294967295;
+  }
+  inside := glyph_quad_fs(v5, g[..], qs[..], tex_buf[..]);
+  clipped := glyph_quad_fs(GlyphVaryings.{
+    pos = v4(0.0, 0.0, 0.0, 1.0),
+    uv = v4(5.0, 5.0, 0.0, 0.0)
+  }, g[..], qs[..], tex_buf[..]);
+  #assert inside.w > 0.9 && clipped.w == 0.0;
+}
+
+#forall "glyph_quad_fs is NaN-free and premultiplied RGBA stays in [0, 1]" ui: 0..<4, vi: 0..<4, ai: 0..<3 {
+  g := [1]ThemeGpuGlobals.[gpu_theme_globals(GPU_THEME_PSIONIC, 800.0, 600.0, 2.0, 0.0, 0.016, 0, 0.0)];
+  qs := [1]GlyphQuadInstance.[GlyphQuadInstance.{
+    dst_rect = v4(10.0, 10.0, 20.0, 20.0),
+    uv_rect = v4(0.0, 0.0, 0.002, 0.002),
+    color = v4(0.42, 0.765, 0.847, cast(f32)ai * 0.5),
+    clip_rect = v4(0.0, 0.0, 400.0, 300.0)
+  }];
+  tex_buf: [4096]u32;
+  for ti: 0..<4096 {
+    tex_buf[ti] = 4294967295;
+  }
+  vin := GlyphVaryings.{
+    pos = v4(0.0, 0.0, 0.0, 1.0),
+    uv = v4(10.0 + cast(f32)ui * 5.0, 10.0 + cast(f32)vi * 5.0, 0.0, 0.0)
+  };
+  c := glyph_quad_fs(vin, g[..], qs[..], tex_buf[..]);
+  #assert c.x == c.x && c.y == c.y && c.z == c.z && c.w == c.w;
+  #assert c.w >= 0.0 && c.w <= 1.0;
+  #assert c.x >= 0.0 && c.x <= c.w && c.y >= 0.0 && c.y <= c.w && c.z >= 0.0 && c.z <= c.w;
+}

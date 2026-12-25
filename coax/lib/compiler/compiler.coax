@@ -44,6 +44,7 @@
 #load "cache-cutoff.coax";
 #load "cache/canon-hash.coax";
 #load "cache/records.coax";
+#load "cache/store.coax";
 #load "eval.coax";
 #load "eval/exec.coax";
 #load "verify.coax";
@@ -76,3 +77,4 @@
 #load "passes/effects-render.coax";
 #load "passes/stack-su.coax";
 #load "passes/sandbox-emit.coax";
+#load "passes/effect-services.coax";

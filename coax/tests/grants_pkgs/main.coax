@@ -1,0 +1,71 @@
+// Multi-package transitive capability grant verification (#15078, §2.1.C).
+#authority;
+#load "@coax/sim/sim_clock.coax";
+#load "@coax/sim/mem_fs.coax";
+#load "@pkg_a/bridge.coax";
+
+Clock :: #service {
+  now_ns :: () -> s64 #effects(Clock);
+  advance_ns :: (delta: s64) -> s64 #effects(Clock);
+};
+
+Fs :: #service {
+  put_u32 :: (inode: int, val: u32) -> bool #effects(Fs);
+  get_u32 :: (inode: int) -> u32 #effects(Fs);
+};
+
+PkgSimClock :: #layer Clock {
+  clk: [1]SimClockState;
+  init :: () #effects(reads, writes, traps) {
+    _ = sim_clock_init(clk[..], 1000);
+  }
+  now_ns :: () -> s64 #effects(reads, traps) {
+    return sim_clock_now_ns(clk[..]);
+  }
+  advance_ns :: (delta: s64) -> s64 #effects(reads, writes, traps) {
+    _ = sim_clock_advance_ns(clk[..], delta);
+    return sim_clock_now_ns(clk[..]);
+  }
+};
+
+PkgMemFs :: #layer Fs {
+  fs: [1]MemFs;
+  init :: () #effects(reads, writes, traps) {
+    _ = mem_fs_init(fs[..]);
+  }
+  put_u32 :: (inode: int, val: u32) -> bool #effects(reads, writes, traps) {
+    name := [2]u8.[cast,trunc(u8)(65 + (inode & 15)), 49];
+    payload := [4]u8.[
+      cast,trunc(u8)(val & 255),
+      cast,trunc(u8)((val >> 8) & 255),
+      cast,trunc(u8)((val >> 16) & 255),
+      cast,trunc(u8)((val >> 24) & 255)
+    ];
+    return mem_fs_write(fs[..], cast(string)name[..], payload[..]) == MemFsErr.ok;
+  }
+  get_u32 :: (inode: int) -> u32 #effects(reads, writes, traps) {
+    name := [2]u8.[cast,trunc(u8)(65 + (inode & 15)), 49];
+    out: [4]u8;
+    rd := mem_fs_read(fs[..], cast(string)name[..], out[..]);
+    if rd.bytes != 4 { return 99; }
+    return cast(u32)out[0] | (cast(u32)out[1] << 8) | (cast(u32)out[2] << 16) | (cast(u32)out[3] << 24);
+  }
+};
+
+wasm_suite_verify :: (miss_inode: int, want: s64) -> s32 #export_c #effects(reads, writes, traps) {
+  got: s64;
+  miss: u32;
+  #provide(PkgSimClock, PkgMemFs) {
+    val2 := pkg_a_run_hop(2, 305419896);
+    miss = Fs.get_u32(miss_inode);
+    got = val2 + cast(s64)Fs.get_u32(2) + cast(s64)miss;
+  }
+  return ifx got == want && miss == 99 then cast(s32)0 else cast(s32)1;
+}
+
+#test "root coax.toml grants = [{ via = [pkg_a, pkg_b], services = [Clock, Fs] }] admits 2-hop cross-package capability chain" {
+  // t = 1000 + 305419896 = 305420896; pkg_b returns t + t = 610841792; + get_u32(2) = 916262688; + miss(99) = 916262787
+  #assert wasm_suite_verify(7, 916262787) == 0;
+  #assert wasm_suite_verify(7, 1) == 1;
+  #assert wasm_suite_verify(2, 1221683584) == 1;
+}

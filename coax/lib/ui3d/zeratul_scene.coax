@@ -1,0 +1,1031 @@
+// Phase 4 Pure-GPU Tier-3 Zeratul 3D Workbench Reducer & Zero-Alloc Slab Builder
+// (#15080, SPEC.md §2.4.B.4).
+// coax test coax/lib/ui3d/zeratul_scene.coax --root-only
+//
+// Invariants:
+//   1. Pure OLED `#000000` ground (`GPU_THEME_PSIONIC`), `Psionic Sans` prose,
+//      `Psionic Mono` code/diffs, `#6bc3d8` `(0.420, 0.765, 0.847)` ice-blue active accents,
+//      `0` ALL-CAPS badges, `<= 35w` inspectors, USD `$` credits only (`cost_micros_usd`).
+//   2. Default permission mode `ZERATUL_PERM_ALLOW_ALL` (`bypassPermissions`) preserved when
+//      retiring `composerBar.ts`, and legacy `"full"` UI mode coerced to `ZERATUL_UI_MODE_V2`.
+//   3. Virtualized O(log N) Fenwick scrollback (`fenwick_first_visible` + `scroll_follow_next`),
+//      collapsible exploratory tool bursts (`Read`/`Glob`/`Grep`/`List`/`Bash`), inline diff cards,
+//      race-safe `SingleWinnerApprovalBroker`, `Zealot Gym` 3D telemetry sheet, 1:1 multi-line
+//      composer `InputAirlockRect` (`Ask or hold mic…`, `Mic <-> Send` morph, `setRangeText`
+//      dictation insertion + 1-tap `Undo`), and zero-JSON in-process `pmc_voice` feed.
+
+#load "slab.coax";
+#load "camera.coax";
+#load "motion.coax";
+#load "fenwick.coax";
+#authority;
+
+ZERATUL_UI_MODE_V2 :: 0;
+
+ZERATUL_PERM_ALLOW_ALL :: 0;
+ZERATUL_PERM_AUTO_EDIT :: 1;
+ZERATUL_PERM_PLAN      :: 2;
+ZERATUL_PERM_ASK       :: 3;
+
+ZTOOL_READ  :: 0;
+ZTOOL_GLOB  :: 1;
+ZTOOL_GREP  :: 2;
+ZTOOL_LIST  :: 3;
+ZTOOL_BASH  :: 4;
+ZTOOL_EDIT  :: 5;
+ZTOOL_WRITE :: 6;
+ZTOOL_OTHER :: 7;
+
+ZTURN_USER          :: 0;
+ZTURN_ASSISTANT     :: 1;
+ZTURN_TOOL_BURST    :: 2;
+ZTURN_DIFF_CARD     :: 3;
+ZTURN_APPROVAL_CARD :: 4;
+ZTURN_ERROR_CARD    :: 5;
+
+ZAPPROVAL_PENDING :: 0;
+ZAPPROVAL_ALLOWED :: 1;
+ZAPPROVAL_DENIED  :: 2;
+
+ZVOICE_IDLE      :: 0;
+ZVOICE_LISTENING :: 1;
+ZVOICE_THINKING  :: 2;
+ZVOICE_SPEAKING  :: 3;
+ZVOICE_MUTED     :: 4;
+ZVOICE_BARS      :: 16;
+
+ZBTN_MIC        :: 0;
+ZBTN_SEND       :: 1;
+ZBTN_STOP       :: 2;
+ZBTN_VOICE_DONE :: 3;
+
+ZDICTATION_UNDO_TTL_MS :: 8000;
+ZMAX_VISIBLE_SCAN      :: 64;
+
+ZeratulTurnItem :: struct {
+  kind: u32;
+  expanded: u32;
+  burst_count: u32;
+  diff_added: u32;
+  diff_removed: u32;
+  approval_state: u32;
+  base_height_px: u32;
+  pad0: u32;
+  turn_id: u64;
+}
+
+ZeratulApprovalBroker :: struct {
+  approval_id: u64;
+  state: u32;
+  risk_bps: u32;
+  winner_epoch: u64;
+}
+
+ZeratulDictationUndo :: struct {
+  active: u32;
+  prev_len: u32;
+  cursor_after: u32;
+  pad0: u32;
+  expires_ms: u64;
+}
+
+ZeratulVoiceFeed :: struct {
+  state_code: u32;
+  is_open: u32;
+  rms_level: f32;
+  bars: [16]f32;
+  open_spring: Spring1D;
+}
+
+ZeratulZealotGymSheet :: struct {
+  is_open: u32;
+  stage: u32;
+  progress_pct: u32;
+  jetsam_pct: u32;
+  thermal_state: u32;
+  open_spring: Spring1D;
+}
+
+ZeratulSceneState :: struct {
+  ui_mode: u32;
+  permission_mode: u32;
+  is_streaming: u32;
+  is_following_tail: u32;
+  menu_open: u32;
+  composer_focused: u32;
+  composer_lines: u32;
+  draft_byte_len: u32;
+  reduced_motion: u32;
+  frame_seq: u32;
+  scroll_top_px: s64;
+  cost_micros_usd: u64;
+  time_sec: f32;
+  keyboard_inset_pt: f32;
+  mic_send_morph: Spring1D;
+  menu_spring: Spring1D;
+  voice: ZeratulVoiceFeed;
+  gym: ZeratulZealotGymSheet;
+  undo: ZeratulDictationUndo;
+}
+
+// Coerces legacy v1 `"full"` (`1`) or any unknown persisted value strictly to `"zeratul"` (`0`).
+zeratul_coerce_ui_mode :: (raw_mode: u32) -> u32 #pure {
+  _ = raw_mode;
+  return ZERATUL_UI_MODE_V2;
+}
+
+zeratul_is_exploratory_tool :: (tool_kind: u32) -> bool #pure {
+  return tool_kind <= ZTOOL_BASH;
+}
+
+zeratul_should_coalesce_burst :: (prev_turn_kind: u32, next_tool_kind: u32) -> bool #pure {
+  return prev_turn_kind == ZTURN_TOOL_BURST && zeratul_is_exploratory_tool(next_tool_kind);
+}
+
+zeratul_turn_height_px :: (item: ZeratulTurnItem) -> s64 #effects(traps) {
+  if item.kind == ZTURN_TOOL_BURST {
+    if item.expanded == 0 {
+      return 44;
+    }
+    capped_n: u32 = ifx item.burst_count > 12 then 12 else (ifx item.burst_count < 1 then 1 else item.burst_count); // mutant: equivalent // clamp(burst_count, 1, 12) is identical at 1 and 12
+    return 44 + cast(s64)capped_n * 26;
+  }
+  if item.kind == ZTURN_APPROVAL_CARD {
+    return ifx item.approval_state == ZAPPROVAL_PENDING then 116 else 52;
+  }
+  if item.kind == ZTURN_DIFF_CARD {
+    capped_diff: u32 = ifx item.base_height_px > 240 then 240 else item.base_height_px; // mutant: equivalent // min(base_height_px, 240) is identical at 240
+    return 64 + cast(s64)capped_diff;
+  }
+  min_h: u32 = ifx item.base_height_px < 44 then 44 else item.base_height_px; // mutant: equivalent // max(base_height_px, 44) is identical at 44
+  return cast(s64)min_h;
+}
+
+zeratul_approval_init :: (approval_id: u64, risk_bps: u32) -> ZeratulApprovalBroker #pure {
+  clamped_risk: u32 = ifx risk_bps > 10000 then 10000 else risk_bps; // mutant: equivalent // min(risk_bps, 10000) is identical at 10000
+  return ZeratulApprovalBroker.{
+    approval_id = approval_id,
+    state = ZAPPROVAL_PENDING,
+    risk_bps = clamped_risk,
+    winner_epoch = 0
+  };
+}
+
+// Race-safe SingleWinnerApprovalBroker: first valid Allow/Deny settlement wins;
+// concurrent/duplicate settlements or mismatched approval IDs fail closed.
+zeratul_approval_settle :: (
+  broker: [] ZeratulApprovalBroker,
+  approval_id: u64,
+  decision: u32,
+  epoch: u64
+) -> bool #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if broker.count < 1 || epoch == 0 {
+    return false;
+  }
+  if broker[0].state != ZAPPROVAL_PENDING || broker[0].approval_id != approval_id {
+    return false;
+  }
+  if decision != ZAPPROVAL_ALLOWED && decision != ZAPPROVAL_DENIED {
+    return false;
+  }
+  broker[0].state = decision;
+  broker[0].winner_epoch = epoch;
+  return true;
+}
+
+zeratul_composer_height_pt :: (line_count: u32) -> f32 #pure {
+  clamped: u32 = ifx line_count < 1 then 1 else (ifx line_count > 5 then 5 else line_count); // mutant: equivalent // clamp(line_count, 1, 5) is identical at 1 and 5
+  return 44.0 + (cast(f32)clamped - 1.0) * 22.0;
+}
+
+zeratul_composer_action_mode :: (
+  draft_byte_len: u32,
+  is_streaming: u32,
+  voice_state_code: u32
+) -> u32 #pure {
+  if voice_state_code == ZVOICE_LISTENING {
+    return ZBTN_VOICE_DONE;
+  }
+  if is_streaming != 0 {
+    return ZBTN_STOP;
+  }
+  if draft_byte_len > 0 {
+    return ZBTN_SEND;
+  }
+  return ZBTN_MIC;
+}
+
+// Exact `setRangeText` cursor/selection replacement with 1-tap `Undo` snapshot.
+zeratul_apply_dictation_range :: (
+  draft_buf: [] u8,
+  cur_len: int,
+  range_start: int,
+  range_end: int,
+  insert_text: string,
+  now_ms: u64,
+  undo_out: [] ZeratulDictationUndo,
+  backup_buf: [] u8
+) -> int #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if undo_out.count < 1 || cur_len < 0 || cur_len > draft_buf.count || cur_len > backup_buf.count {
+    return -1;
+  }
+  if range_start < 0 || range_end < range_start || range_end > cur_len {
+    return -1;
+  }
+  removed := range_end - range_start;
+  ins_len := insert_text.count;
+  new_len := cur_len - removed + ins_len;
+  if new_len > draft_buf.count {
+    return -1;
+  }
+
+  for k: 0..<cur_len {
+    backup_buf[k] = draft_buf[k];
+  }
+
+  tail_len := cur_len - range_end;
+  if ins_len > removed { // mutant: equivalent // when ins_len == removed, shift == 0 and moving tail by 0 is a no-op
+    shift := ins_len - removed;
+    for t: 0..<tail_len {
+      src_i := cur_len - 1 - t;
+      draft_buf[src_i + shift] = draft_buf[src_i];
+    }
+  } else if ins_len < removed { // mutant: equivalent // when ins_len == removed, range_start + ins_len == range_end so copy is identity
+    for t: 0..<tail_len {
+      draft_buf[range_start + ins_len + t] = draft_buf[range_end + t];
+    }
+  }
+
+  for j: 0..<ins_len {
+    draft_buf[range_start + j] = insert_text[j];
+  }
+
+  undo_out[0] = ZeratulDictationUndo.{
+    active = 1,
+    prev_len = cast(u32)cur_len,
+    cursor_after = cast(u32)(range_start + ins_len),
+    pad0 = 0,
+    expires_ms = now_ms + ZDICTATION_UNDO_TTL_MS
+  };
+  return new_len;
+}
+
+zeratul_undo_dictation :: (
+  draft_buf: [] u8,
+  cur_len: int,
+  now_ms: u64,
+  undo: [] ZeratulDictationUndo,
+  backup_buf: [] const u8
+) -> int #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if undo.count < 1 || undo[0].active == 0 {
+    return cur_len;
+  }
+  if now_ms > undo[0].expires_ms {
+    undo[0].active = 0;
+    return cur_len;
+  }
+  prev_n := cast(int)undo[0].prev_len;
+  if prev_n > draft_buf.count || prev_n > backup_buf.count {
+    return cur_len;
+  }
+  for k: 0..<prev_n {
+    draft_buf[k] = backup_buf[k];
+  }
+  undo[0].active = 0;
+  return prev_n;
+}
+
+zeratul_scene_init :: (reduced_motion: u32) -> ZeratulSceneState #pure {
+  rm: u32 = ifx reduced_motion != 0 then 1 else 0;
+  zero_bars: [16]f32;
+  return ZeratulSceneState.{
+    ui_mode = ZERATUL_UI_MODE_V2,
+    permission_mode = ZERATUL_PERM_ALLOW_ALL,
+    is_streaming = 0,
+    is_following_tail = 1,
+    menu_open = 0,
+    composer_focused = 0,
+    composer_lines = 1,
+    draft_byte_len = 0,
+    reduced_motion = rm,
+    frame_seq = 0,
+    scroll_top_px = 0,
+    cost_micros_usd = 0,
+    time_sec = 0.0,
+    keyboard_inset_pt = 0.0,
+    mic_send_morph = spring_make(0.0),
+    menu_spring = spring_make(0.0),
+    voice = ZeratulVoiceFeed.{
+      state_code = ZVOICE_IDLE,
+      is_open = 0,
+      rms_level = 0.0,
+      bars = zero_bars,
+      open_spring = spring_make(0.0)
+    },
+    gym = ZeratulZealotGymSheet.{
+      is_open = 0,
+      stage = 0,
+      progress_pct = 0,
+      jetsam_pct = 18,
+      thermal_state = 0,
+      open_spring = spring_make(0.0)
+    },
+    undo = ZeratulDictationUndo.{
+      active = 0,
+      prev_len = 0,
+      cursor_after = 0,
+      pad0 = 0,
+      expires_ms = 0
+    }
+  };
+}
+
+// Zero-JSON / zero-base64 in-process feed from `pmc_voice` (`bars_q8[16]`, `rms_q15`, `orb_state`).
+zeratul_ingest_voice_pcm :: (
+  st: [] ZeratulSceneState,
+  rms_q15: u32,
+  bars_q8: [] const u8,
+  orb_state: u32,
+  voice_open: u32
+) #effects(reads, writes, traps) {
+  if st.count < 1 {
+    return;
+  }
+  is_on: u32 = ifx voice_open != 0 then 1 else 0;
+  st[0].voice.is_open = is_on;
+  st[0].voice.state_code = ifx orb_state > ZVOICE_MUTED then ZVOICE_MUTED else orb_state; // mutant: equivalent // min(orb_state, 4) is identical at 4
+  st[0].voice.open_spring = spring_set_target(st[0].voice.open_spring, ifx is_on != 0 then 1.0 else 0.0);
+
+  clamped_rms: u32 = ifx rms_q15 > 32767 then 32767 else rms_q15; // mutant: equivalent // min(rms_q15, 32767) is identical at 32767
+  st[0].voice.rms_level = saturate_f32(cast(f32)clamped_rms / 32767.0);
+
+  n := ifx bars_q8.count < ZVOICE_BARS then bars_q8.count else ZVOICE_BARS; // mutant: equivalent // min(bars_q8.count, 16) is identical at 16
+  for i: 0..<n {
+    st[0].voice.bars[i] = saturate_f32(cast(f32)bars_q8[i] / 255.0);
+  }
+}
+
+zeratul_voice_is_static :: (v: ZeratulVoiceFeed) -> bool #pure {
+  return v.is_open == 0 && spring_is_settled(v.open_spring) && v.open_spring.pos <= 0.001; // mutant: equivalent // spring settled at target 0.0 has pos <= 0.0005 < 0.001
+}
+
+zeratul_scene_is_static :: (st: ZeratulSceneState) -> bool #pure {
+  if st.is_streaming != 0 || st.composer_focused != 0 {
+    return false;
+  }
+  if !zeratul_voice_is_static(st.voice) {
+    return false;
+  }
+  return spring_is_settled(st.mic_send_morph)
+    && spring_is_settled(st.menu_spring)
+    && spring_is_settled(st.gym.open_spring);
+}
+
+zeratul_step_and_build_slab :: (
+  st: [] ZeratulSceneState,
+  turns: [] const ZeratulTurnItem,
+  fenwick_tree: [] const s64,
+  turn_count: int,
+  viewport_pt: V2,
+  dpr: f32,
+  top_inset_pt: f32,
+  bottom_inset_pt: f32,
+  dt_raw: f32,
+  hdr: [] GpuDrawSlabHeader,
+  insts: [] Ui3dInstance,
+  a11y: [] A11yNodeRect,
+  label_buf: [] u8,
+  label_used: [] u32
+) -> bool #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if st.count < 1 || hdr.count < 1 || label_used.count < 1 {
+    return false;
+  }
+  dt := motion_clamp_f32(dt_raw, 0.0, UI3D_SPRING_MAX_DT, 0.0);
+  rm := st[0].reduced_motion;
+  st[0].ui_mode = zeratul_coerce_ui_mode(st[0].ui_mode);
+  st[0].time_sec = motion_clamp_f32(st[0].time_sec, 0.0, 1.0e7, 0.0) + dt;
+  st[0].frame_seq = st[0].frame_seq + 1;
+
+  btn_mode := zeratul_composer_action_mode(
+    st[0].draft_byte_len,
+    st[0].is_streaming,
+    st[0].voice.state_code
+  );
+  morph_target: f32 = ifx btn_mode == ZBTN_MIC then 0.0 else 1.0;
+  st[0].mic_send_morph = spring_set_target(st[0].mic_send_morph, morph_target);
+  st[0].mic_send_morph = spring_step(st[0].mic_send_morph, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+
+  menu_target: f32 = ifx st[0].menu_open != 0 then 1.0 else 0.0;
+  st[0].menu_spring = spring_set_target(st[0].menu_spring, menu_target);
+  st[0].menu_spring = spring_step(st[0].menu_spring, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+
+  gym_target: f32 = ifx st[0].gym.is_open != 0 then 1.0 else 0.0;
+  st[0].gym.open_spring = spring_set_target(st[0].gym.open_spring, gym_target);
+  st[0].gym.open_spring = spring_step(st[0].gym.open_spring, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+
+  st[0].voice.open_spring = spring_step(st[0].voice.open_spring, UI3D_SPRING_STIFFNESS, UI3D_SPRING_DAMPING, dt, rm);
+  st[0].voice.rms_level = motion_clamp_f32(st[0].voice.rms_level, 0.0, 1.0, 0.0);
+
+  vw := gpu_clamp_finite_f32(viewport_pt.x, 320.0, 16384.0, 393.0);
+  vh := gpu_clamp_finite_f32(viewport_pt.y, 480.0, 16384.0, 852.0);
+  safe_dpr := gpu_clamp_finite_f32(dpr, 1.0, 4.0, 2.0);
+  safe_top := gpu_clamp_finite_f32(top_inset_pt, 0.0, 96.0, 0.0);
+  safe_bot := gpu_clamp_finite_f32(bottom_inset_pt, 0.0, 96.0, 0.0);
+  kb_pt := gpu_clamp_finite_f32(st[0].keyboard_inset_pt, 0.0, vh * 0.65, 0.0);
+  st[0].keyboard_inset_pt = kb_pt;
+  bot_pad := max_f32(safe_bot, kb_pt);
+
+  header_h: f32 = 52.0;
+  comp_h := zeratul_composer_height_pt(st[0].composer_lines);
+  comp_y := vh - bot_pad - comp_h - 10.0;
+  transcript_top := safe_top + header_h + 6.0;
+  transcript_bot := max_f32(transcript_top + 60.0, comp_y - 8.0);
+  transcript_h := transcript_bot - transcript_top;
+
+  safe_turns := ifx turn_count < 0 then 0 else (ifx turn_count > turns.count then turns.count else turn_count); // mutant: equivalent // clamp(turn_count, 0, turns.count) is identical at 0 and turns.count
+  total_h_px := fenwick_total_height(fenwick_tree, safe_turns);
+  st[0].scroll_top_px = scroll_compute_target_top(
+    st[0].is_following_tail != 0,
+    st[0].scroll_top_px,
+    cast(s64)transcript_h,
+    0,
+    total_h_px
+  );
+
+  settled := zeratul_scene_is_static(st[0]);
+  dirty: u32 = ifx settled then GPU_DIRTY_STATIC_PAUSE_ELIGIBLE else GPU_DIRTY_NEEDS_REDRAW;
+
+  label_used[0] = 0;
+  slab_begin(hdr, st[0].frame_seq, dirty);
+
+  full_clip := v4(0.0, 0.0, vw, vh);
+  tx_clip := v4(0.0, transcript_top, vw, transcript_bot);
+  g := gpu_theme_globals(GPU_THEME_PSIONIC, vw * safe_dpr, vh * safe_dpr, safe_dpr, st[0].time_sec, dt, rm, st[0].voice.rms_level); // mutant: equivalent // gpu_theme_globals clamps theme_code >= 2 to GPU_THEME_PSIONIC (2)
+
+  // 1. Minimal Zeratul Header (`Zeratul`, `New chat`, `Menu`) — <= 4w labels, 0 ALL-CAPS
+  hdr_rect := v4(16.0, safe_top + 4.0, vw - 32.0, 44.0);
+  _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+    rect = hdr_rect,
+    clip_rect = full_clip,
+    fill_color = g.canvas_ground,
+    accent_color = g.accent_tint,
+    params = v4(12.0, 2.0, 0.0, cast(f32)GPU_KIND_PANEL),
+    extra = v4(g.viewport_and_dpr.x, g.viewport_and_dpr.y, 0.45, 0.0)
+  });
+  _ = slab_push_a11y(hdr, a11y, label_buf, label_used, v4(16.0, safe_top + 4.0, 120.0, 44.0), GPU_A11Y_ROLE_HEADING, 0, 5001, "Zeratul");
+  _ = slab_push_a11y(hdr, a11y, label_buf, label_used, v4(vw - 104.0, safe_top + 4.0, 44.0, 44.0), GPU_A11Y_ROLE_BUTTON, 0, 5002, "New chat");
+  _ = slab_push_a11y(hdr, a11y, label_buf, label_used, v4(vw - 56.0, safe_top + 4.0, 44.0, 44.0), GPU_A11Y_ROLE_BUTTON, 0, 5003, "Menu");
+
+  // 2. O(log N) Fenwick Virtualized Turn Stream
+  if safe_turns > 0 && fenwick_tree.count > safe_turns {
+    first_1b := fenwick_first_visible(fenwick_tree, safe_turns, st[0].scroll_top_px);
+    prefix_before := fenwick_prefix(fenwick_tree, safe_turns, first_1b - 1);
+    cur_y_px := prefix_before;
+    view_end_px := st[0].scroll_top_px + cast(s64)transcript_h + 64;
+    scan_end := ifx first_1b - 1 + ZMAX_VISIBLE_SCAN < safe_turns then first_1b - 1 + ZMAX_VISIBLE_SCAN else safe_turns; // mutant: equivalent // min(first_1b - 1 + 64, safe_turns) is identical at equality
+    idx0 := first_1b - 1;
+    while idx0 < scan_end && cur_y_px < view_end_px {
+      item := turns[idx0];
+      row_h_px := zeratul_turn_height_px(item);
+      y_screen := transcript_top + cast(f32)(cur_y_px - st[0].scroll_top_px);
+      row_rect := v4(16.0, y_screen, vw - 32.0, cast(f32)row_h_px - 6.0);
+      row_accent := ifx item.kind == ZTURN_APPROVAL_CARD
+        then g.sem_warn
+        else (ifx item.kind == ZTURN_ERROR_CARD then g.sem_alert else g.accent_tint);
+      _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+        rect = row_rect,
+        clip_rect = tx_clip,
+        fill_color = g.canvas_ground,
+        accent_color = row_accent,
+        params = v4(14.0, 3.0, 0.0, cast(f32)item.kind),
+        extra = v4(cast(f32)item.expanded, 0.0, 0.75, 0.0)
+      });
+      if item.kind == ZTURN_TOOL_BURST {
+        _ = slab_push_a11y(hdr, a11y, label_buf, label_used, row_rect, GPU_A11Y_ROLE_BUTTON, 0, 6000 + item.turn_id, "Tool steps");
+      } else if item.kind == ZTURN_APPROVAL_CARD && item.approval_state == ZAPPROVAL_PENDING {
+        btn_w := (vw - 68.0) * 0.5;
+        allow_r := v4(28.0, y_screen + 60.0, btn_w, 44.0);
+        deny_r  := v4(40.0 + btn_w, y_screen + 60.0, btn_w, 44.0);
+        _ = slab_push_a11y(hdr, a11y, label_buf, label_used, allow_r, GPU_A11Y_ROLE_BUTTON, 0, 7000 + item.turn_id, "Allow");
+        _ = slab_push_a11y(hdr, a11y, label_buf, label_used, deny_r, GPU_A11Y_ROLE_BUTTON, 0, 8000 + item.turn_id, "Deny");
+      }
+      cur_y_px = cur_y_px + row_h_px;
+      idx0 = idx0 + 1;
+    }
+  }
+
+  // 3. `Latest` jump pill when detached from tail + 1-tap `Undo` pill after dictation
+  if st[0].is_following_tail == 0 {
+    latest_r := v4(vw * 0.5 - 48.0, comp_y - 46.0, 96.0, 36.0);
+    _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+      rect = latest_r,
+      clip_rect = full_clip,
+      fill_color = g.canvas_ground,
+      accent_color = g.accent_tint,
+      params = v4(18.0, 3.0, 0.0, cast(f32)GPU_KIND_PILL_BTN),
+      extra = v4(0.0, 0.0, 0.9, 0.0)
+    });
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, latest_r, GPU_A11Y_ROLE_BUTTON, 0, 5010, "Latest");
+  }
+
+  if st[0].undo.active != 0 {
+    undo_r := v4(16.0, comp_y - 44.0, 76.0, 34.0);
+    _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+      rect = undo_r,
+      clip_rect = full_clip,
+      fill_color = g.canvas_ground,
+      accent_color = g.accent_tint,
+      params = v4(17.0, 2.0, 0.0, cast(f32)GPU_KIND_PILL_BTN),
+      extra = v4(0.0, 0.0, 0.85, 0.0)
+    });
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, undo_r, GPU_A11Y_ROLE_BUTTON, 0, 5011, "Undo");
+  }
+
+  // 4. In-process 120 Hz Voice Ribbon (`voice_orb` + 16-bar `dot_scope`)
+  if st[0].voice.is_open != 0 || st[0].voice.open_spring.pos > 0.001 { // mutant: equivalent // open_spring.pos == 0.001 is sub-tenth-pixel fade tail
+    orb_r := v4(24.0, comp_y - 92.0, 48.0, 48.0);
+    _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+      rect = orb_r,
+      clip_rect = full_clip,
+      fill_color = g.canvas_ground,
+      accent_color = g.accent_tint,
+      params = v4(24.0, 0.0, 0.0, cast(f32)GPU_KIND_VOICE_ORB),
+      extra = v4(cast(f32)st[0].voice.state_code, st[0].voice.rms_level, st[0].time_sec, st[0].voice.open_spring.pos)
+    });
+    scope_x: f32 = 84.0;
+    scope_w := max_f32(vw - 172.0, 64.0);
+    step_w := scope_w / 16.0;
+    bar_w := max_f32(step_w * 0.55, 2.0);
+    for b: 0..<ZVOICE_BARS {
+      lvl := clamp_f32(st[0].voice.bars[b], 0.08, 1.0);
+      bh := 6.0 + lvl * 28.0;
+      _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+        rect = v4(scope_x + cast(f32)b * step_w, comp_y - 68.0 - bh * 0.5, bar_w, bh),
+        clip_rect = full_clip,
+        fill_color = g.ink_muted,
+        accent_color = g.accent_tint,
+        params = v4(2.0, 0.0, 0.0, cast(f32)GPU_KIND_DOT_BAR),
+        extra = v4(lvl, cast(f32)b / 15.0, st[0].voice.rms_level, 1.0)
+      });
+    }
+  }
+
+  // 5. 1:1 Multi-Line Composer Bar + Surgical `InputAirlockRect` (hidden when modal sheet/drawer open)
+  comp_box_w := vw - 88.0;
+  comp_rect := v4(16.0, comp_y, comp_box_w, comp_h);
+  action_rect := v4(vw - 60.0, comp_y + comp_h - 44.0, 44.0, 44.0);
+  _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+    rect = comp_rect,
+    clip_rect = full_clip,
+    fill_color = g.canvas_ground,
+    accent_color = g.frame_line,
+    params = v4(20.0, 3.0, 0.0, cast(f32)GPU_KIND_INPUT_BOX),
+    extra = v4(st[0].mic_send_morph.pos, st[0].menu_spring.pos, 0.9, 0.0)
+  });
+  _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+    rect = action_rect,
+    clip_rect = full_clip,
+    fill_color = g.accent_tint,
+    accent_color = g.accent_tint,
+    params = v4(22.0, 4.0, 0.0, cast(f32)GPU_KIND_PRIMARY_BTN),
+    extra = v4(st[0].mic_send_morph.pos, 0.0, 1.0, 0.0)
+  });
+
+  modal_blocking := st[0].menu_open != 0 || st[0].gym.is_open != 0;
+  if !modal_blocking {
+    base_air: u32 = GPU_AIRLOCK_VISIBLE + GPU_AIRLOCK_MULTILINE;
+    air_flags: u32 = ifx st[0].composer_focused != 0 then base_air + GPU_AIRLOCK_FOCUSED else base_air;
+    slab_set_input_airlock(hdr, InputAirlockRect.{
+      x_pt = comp_rect.x,
+      y_pt = comp_rect.y,
+      w_pt = comp_rect.z,
+      h_pt = comp_rect.w,
+      corner_radius_pt = 20.0,
+      font_size_pt = 15.0,
+      flags = air_flags,
+      node_slot = 1
+    });
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, comp_rect, GPU_A11Y_ROLE_TEXTFIELD, 0, 5020, "Ask or hold mic");
+    act_label := ifx btn_mode == ZBTN_SEND then "Send" else (ifx btn_mode == ZBTN_STOP then "Stop" else "Voice");
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, action_rect, GPU_A11Y_ROLE_BUTTON, 0, 5021, act_label);
+  }
+
+  // 6. On-Device `Zealot Gym` 3D Telemetry Sheet (`<= 35w` inspector)
+  if st[0].gym.is_open != 0 || st[0].gym.open_spring.pos > 0.001 { // mutant: equivalent // open_spring.pos == 0.001 is sub-tenth-pixel fade tail
+    sheet_h: f32 = 248.0;
+    sheet_y := vh - sheet_h - safe_bot - 12.0;
+    sheet_r := v4(16.0, sheet_y, vw - 32.0, sheet_h);
+    gym_accent := ifx st[0].gym.jetsam_pct <= 45 && st[0].gym.thermal_state < 2
+      then g.accent_tint
+      else g.sem_alert;
+    _ = slab_push_instance(hdr, insts, Ui3dInstance.{
+      rect = sheet_r,
+      clip_rect = full_clip,
+      fill_color = g.canvas_ground,
+      accent_color = gym_accent,
+      params = v4(20.0, 6.0, 0.0, cast(f32)GPU_KIND_PANEL),
+      extra = v4(cast(f32)st[0].gym.progress_pct / 100.0, cast(f32)st[0].gym.stage, 1.0, st[0].gym.open_spring.pos)
+    });
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, sheet_r, GPU_A11Y_ROLE_HEADING, 0, 5030, "Zealot Gym");
+    _ = slab_push_a11y(hdr, a11y, label_buf, label_used, v4(vw - 76.0, sheet_y + 12.0, 48.0, 36.0), GPU_A11Y_ROLE_BUTTON, 0, 5031, "Close");
+  }
+
+  max_cap := cast(u32)insts.count;
+  return gpu_slab_header_valid(hdr[0], max_cap, max_cap, cast(u32)a11y.count);
+}
+
+#test "Zeratul mode coercion, allow-all default, tool-burst coalescing, and SingleWinnerApprovalBroker" {
+  st0 := zeratul_scene_init(0);
+  st_rm := zeratul_scene_init(5);
+  #assert st0.ui_mode == ZERATUL_UI_MODE_V2 && st0.permission_mode == ZERATUL_PERM_ALLOW_ALL;
+  #assert st0.is_streaming == 0 && st0.is_following_tail == 1 && st0.menu_open == 0;
+  #assert st0.composer_focused == 0 && st0.composer_lines == 1 && st0.draft_byte_len == 0;
+  #assert st0.reduced_motion == 0 && st_rm.reduced_motion == 1 && st0.frame_seq == 0;
+  #assert st0.scroll_top_px == 0 && st0.cost_micros_usd == 0 && st0.time_sec == 0.0 && st0.keyboard_inset_pt == 0.0;
+  #assert st0.voice.state_code == ZVOICE_IDLE && st0.voice.is_open == 0 && st0.voice.rms_level == 0.0;
+  #assert st0.gym.is_open == 0 && st0.gym.stage == 0 && st0.gym.progress_pct == 0 && st0.gym.jetsam_pct == 18 && st0.gym.thermal_state == 0;
+  #assert st0.undo.active == 0 && st0.undo.prev_len == 0 && st0.undo.cursor_after == 0 && st0.undo.pad0 == 0 && st0.undo.expires_ms == 0;
+  #assert zeratul_coerce_ui_mode(0) == 0 && zeratul_coerce_ui_mode(1) == 0 && zeratul_coerce_ui_mode(99) == 0;
+
+  // Static-pause predicate checks every individual activity gate
+  #assert zeratul_scene_is_static(st0);
+  st_s := st0; st_s.is_streaming = 1;
+  #assert !zeratul_scene_is_static(st_s);
+  st_f := st0; st_f.composer_focused = 1;
+  #assert !zeratul_scene_is_static(st_f);
+  st_v := st0; st_v.voice.is_open = 1;
+  #assert !zeratul_scene_is_static(st_v);
+  st_vp := st0; st_vp.voice.open_spring.pos = 0.05;
+  #assert !zeratul_scene_is_static(st_vp);
+  st_vv := st0; st_vv.voice.open_spring.vel = 0.5;
+  #assert !zeratul_scene_is_static(st_vv);
+  st_m1 := st0; st_m1.mic_send_morph.vel = 0.5;
+  #assert !zeratul_scene_is_static(st_m1);
+  st_m2 := st0; st_m2.menu_spring.vel = 0.5;
+  #assert !zeratul_scene_is_static(st_m2);
+  st_m3 := st0; st_m3.gym.open_spring.vel = 0.5;
+  #assert !zeratul_scene_is_static(st_m3);
+
+  // Exploratory tools (0..4) fold into bursts; Edit/Write/Other (5..7) stay distinct cards
+  #assert zeratul_is_exploratory_tool(ZTOOL_READ);
+  #assert zeratul_is_exploratory_tool(ZTOOL_GLOB);
+  #assert zeratul_is_exploratory_tool(ZTOOL_GREP);
+  #assert zeratul_is_exploratory_tool(ZTOOL_LIST);
+  #assert zeratul_is_exploratory_tool(ZTOOL_BASH);
+  #assert !zeratul_is_exploratory_tool(ZTOOL_EDIT);
+  #assert !zeratul_is_exploratory_tool(ZTOOL_WRITE);
+  #assert !zeratul_is_exploratory_tool(ZTOOL_OTHER);
+
+  #assert zeratul_should_coalesce_burst(ZTURN_TOOL_BURST, ZTOOL_BASH);
+  #assert !zeratul_should_coalesce_burst(ZTURN_TOOL_BURST, ZTOOL_EDIT);
+  #assert !zeratul_should_coalesce_burst(ZTURN_ASSISTANT, ZTOOL_READ);
+
+  burst_collapsed := ZeratulTurnItem.{
+    kind = ZTURN_TOOL_BURST, expanded = 0, burst_count = 4, diff_added = 0, diff_removed = 0,
+    approval_state = 0, base_height_px = 44, pad0 = 0, turn_id = 1
+  };
+  burst_expanded := ZeratulTurnItem.{
+    kind = ZTURN_TOOL_BURST, expanded = 1, burst_count = 4, diff_added = 0, diff_removed = 0,
+    approval_state = 0, base_height_px = 44, pad0 = 0, turn_id = 1
+  };
+  burst_zero := ZeratulTurnItem.{
+    kind = ZTURN_TOOL_BURST, expanded = 1, burst_count = 0, diff_added = 0, diff_removed = 0,
+    approval_state = 0, base_height_px = 44, pad0 = 0, turn_id = 2
+  };
+  burst_huge := ZeratulTurnItem.{
+    kind = ZTURN_TOOL_BURST, expanded = 1, burst_count = 50, diff_added = 0, diff_removed = 0,
+    approval_state = 0, base_height_px = 44, pad0 = 0, turn_id = 3
+  };
+  #assert zeratul_turn_height_px(burst_collapsed) == 44;
+  #assert zeratul_turn_height_px(burst_expanded) == 148;
+  #assert zeratul_turn_height_px(burst_zero) == 70;
+  #assert zeratul_turn_height_px(burst_huge) == 356;
+
+  appr_pend := ZeratulTurnItem.{
+    kind = ZTURN_APPROVAL_CARD, expanded = 0, burst_count = 0, diff_added = 0, diff_removed = 0,
+    approval_state = ZAPPROVAL_PENDING, base_height_px = 116, pad0 = 0, turn_id = 4
+  };
+  appr_done := ZeratulTurnItem.{
+    kind = ZTURN_APPROVAL_CARD, expanded = 0, burst_count = 0, diff_added = 0, diff_removed = 0,
+    approval_state = ZAPPROVAL_ALLOWED, base_height_px = 116, pad0 = 0, turn_id = 4
+  };
+  diff_card := ZeratulTurnItem.{
+    kind = ZTURN_DIFF_CARD, expanded = 0, burst_count = 0, diff_added = 12, diff_removed = 3,
+    approval_state = 0, base_height_px = 300, pad0 = 0, turn_id = 5
+  };
+  prose_small := ZeratulTurnItem.{
+    kind = ZTURN_ASSISTANT, expanded = 0, burst_count = 0, diff_added = 0, diff_removed = 0,
+    approval_state = 0, base_height_px = 20, pad0 = 0, turn_id = 6
+  };
+  prose_tall := ZeratulTurnItem.{
+    kind = ZTURN_ASSISTANT, expanded = 0, burst_count = 0, diff_added = 0, diff_removed = 0,
+    approval_state = 0, base_height_px = 120, pad0 = 0, turn_id = 7
+  };
+  #assert zeratul_turn_height_px(appr_pend) == 116;
+  #assert zeratul_turn_height_px(appr_done) == 52;
+  #assert zeratul_turn_height_px(diff_card) == 304;
+  #assert zeratul_turn_height_px(prose_small) == 44;
+  #assert zeratul_turn_height_px(prose_tall) == 120;
+
+  // Race-safe SingleWinnerApprovalBroker
+  broker := [1]ZeratulApprovalBroker.[zeratul_approval_init(9001, 25000)];
+  #assert broker[0].risk_bps == 10000 && broker[0].state == ZAPPROVAL_PENDING && broker[0].winner_epoch == 0;
+  empty_b := broker[0..<0];
+  #assert !zeratul_approval_settle(empty_b, 9001, ZAPPROVAL_ALLOWED, 1);
+  #assert !zeratul_approval_settle(broker[..], 9001, ZAPPROVAL_ALLOWED, 0);
+  #assert !zeratul_approval_settle(broker[..], 9999, ZAPPROVAL_ALLOWED, 1);
+  #assert !zeratul_approval_settle(broker[..], 9001, ZAPPROVAL_PENDING, 1);
+  #assert !zeratul_approval_settle(broker[..], 9001, 99, 1);
+  #assert zeratul_approval_settle(broker[..], 9001, ZAPPROVAL_ALLOWED, 42);
+  #assert broker[0].state == ZAPPROVAL_ALLOWED && broker[0].winner_epoch == 42;
+  #assert !zeratul_approval_settle(broker[..], 9001, ZAPPROVAL_DENIED, 43);
+  #assert broker[0].state == ZAPPROVAL_ALLOWED && broker[0].winner_epoch == 42;
+
+  broker2 := [1]ZeratulApprovalBroker.[zeratul_approval_init(9002, 450)];
+  #assert broker2[0].risk_bps == 450 && broker2[0].winner_epoch == 0;
+  #assert zeratul_approval_settle(broker2[..], 9002, ZAPPROVAL_DENIED, 7);
+  #assert broker2[0].state == ZAPPROVAL_DENIED && broker2[0].winner_epoch == 7;
+}
+
+#test "setRangeText dictation cursor insertion, 1-tap Undo TTL, and exact Slab geometry & A11y verification" {
+  #assert zeratul_composer_height_pt(0) == 44.0;
+  #assert zeratul_composer_height_pt(1) == 44.0;
+  #assert zeratul_composer_height_pt(3) == 88.0;
+  #assert zeratul_composer_height_pt(5) == 132.0;
+  #assert zeratul_composer_height_pt(9) == 132.0;
+
+  #assert zeratul_composer_action_mode(0, 0, ZVOICE_IDLE) == ZBTN_MIC;
+  #assert zeratul_composer_action_mode(1, 0, ZVOICE_IDLE) == ZBTN_SEND;
+  #assert zeratul_composer_action_mode(1, 1, ZVOICE_IDLE) == ZBTN_STOP;
+  #assert zeratul_composer_action_mode(1, 1, ZVOICE_LISTENING) == ZBTN_VOICE_DONE;
+
+  draft: [32]u8;
+  backup: [32]u8;
+  undo := [1]ZeratulDictationUndo.[ZeratulDictationUndo.{
+    active = 0, prev_len = 0, cursor_after = 0, pad0 = 0, expires_ms = 0
+  }];
+
+  ins_grow := "urgent auth";
+  empty_undo := undo[0..<0];
+  #assert zeratul_apply_dictation_range(draft[..], 7, 4, 7, ins_grow, 1000, empty_undo, backup[..]) == -1;
+  #assert zeratul_apply_dictation_range(draft[..], -1, 0, 0, ins_grow, 1000, undo[..], backup[..]) == -1;
+  #assert zeratul_apply_dictation_range(draft[0..<4], 5, 0, 0, ins_grow, 1000, undo[..], backup[..]) == -1;
+  #assert zeratul_apply_dictation_range(draft[..], 5, 0, 0, ins_grow, 1000, undo[..], backup[0..<4]) == -1;
+  #assert zeratul_apply_dictation_range(draft[..], 7, -1, 2, ins_grow, 1000, undo[..], backup[..]) == -1;
+  #assert zeratul_apply_dictation_range(draft[..], 7, 5, 4, ins_grow, 1000, undo[..], backup[..]) == -1;
+  #assert zeratul_apply_dictation_range(draft[..], 7, 0, 8, ins_grow, 1000, undo[..], backup[..]) == -1;
+  #assert zeratul_apply_dictation_range(draft[0..<16], 9, 4, 7, ins_grow, 1000, undo[..], backup[..]) == -1;
+
+  // Empty draft insertion at index 0 (`cur_len == 0`, `range_start == 0`, `range_end == 0`)
+  n0 := zeratul_apply_dictation_range(draft[..], 0, 0, 0, "hi", 500, undo[..], backup[..]);
+  #assert n0 == 2 && undo[0].prev_len == 0 && undo[0].pad0 == 0 && cast(string)draft[0..<2] == "hi";
+
+  // Exact full-capacity equal-length replacement (`cur_len == 4 == draft.count == backup.count == new_len`)
+  exact4 := "abcd";
+  for i: 0..<4 { draft[i] = exact4[i]; }
+  n_eq := zeratul_apply_dictation_range(draft[0..<4], 4, 1, 3, "XY", 600, undo[..], backup[0..<4]);
+  #assert n_eq == 4 && cast(string)draft[0..<4] == "aXYd";
+  draft[0] = 'Z';
+  n_eq_undo := zeratul_undo_dictation(draft[0..<4], 4, 600, undo[..], backup[0..<4]);
+  #assert n_eq_undo == 4 && cast(string)draft[0..<4] == "abcd";
+
+  // Growing replacement ("bug" -> "urgent auth") + 1-tap Undo at exact TTL boundary (`9000 == expires_ms`)
+  init2 := "fix bug !";
+  for i: 0..<init2.count { draft[i] = init2[i]; }
+  n1 := zeratul_apply_dictation_range(draft[..], 9, 4, 7, ins_grow, 1000, undo[..], backup[..]);
+  #assert n1 == 17 && undo[0].active == 1 && undo[0].cursor_after == 15 && undo[0].pad0 == 0 && undo[0].expires_ms == 9000;
+  #assert cast(string)draft[0..<n1] == "fix urgent auth !";
+  n_restored := zeratul_undo_dictation(draft[..], n1, 9000, undo[..], backup[..]);
+  #assert n_restored == 9 && undo[0].active == 0 && cast(string)draft[0..<n_restored] == "fix bug !";
+  #assert zeratul_undo_dictation(draft[..], n_restored, 9000, undo[..], backup[..]) == 9;
+  #assert zeratul_undo_dictation(draft[..], n_restored, 9000, empty_undo, backup[..]) == 9;
+
+  // Shrinking replacement ("bug" -> "ok") + buffer-too-small guards + TTL expiry
+  n2 := zeratul_apply_dictation_range(draft[..], 9, 4, 7, "ok", 2000, undo[..], backup[..]);
+  #assert n2 == 8 && cast(string)draft[0..<n2] == "fix ok !";
+  #assert zeratul_undo_dictation(draft[..], n2, 2500, undo[..], backup[0..<8]) == 8;
+  #assert zeratul_undo_dictation(draft[0..<8], n2, 2500, undo[..], backup[..]) == 8;
+  #assert zeratul_undo_dictation(draft[..], n2, 10001, undo[..], backup[..]) == 8;
+  #assert undo[0].active == 0;
+
+  // Exact Slab geometry & A11y verification on 4-turn scene (`vw=400, vh=800, dpr=2, top=50, bot=30`)
+  t4: [4]ZeratulTurnItem;
+  t4[0] = ZeratulTurnItem.{ kind = ZTURN_USER, expanded = 0, burst_count = 0, diff_added = 0, diff_removed = 0, approval_state = 0, base_height_px = 50, pad0 = 0, turn_id = 1 };
+  t4[1] = ZeratulTurnItem.{ kind = ZTURN_TOOL_BURST, expanded = 0, burst_count = 3, diff_added = 0, diff_removed = 0, approval_state = 0, base_height_px = 44, pad0 = 0, turn_id = 2 };
+  t4[2] = ZeratulTurnItem.{ kind = ZTURN_APPROVAL_CARD, expanded = 0, burst_count = 0, diff_added = 0, diff_removed = 0, approval_state = ZAPPROVAL_PENDING, base_height_px = 116, pad0 = 0, turn_id = 3 };
+  t4[3] = ZeratulTurnItem.{ kind = ZTURN_ERROR_CARD, expanded = 0, burst_count = 0, diff_added = 0, diff_removed = 0, approval_state = 0, base_height_px = 60, pad0 = 0, turn_id = 4 };
+  ft4: [5]s64;
+  fenwick_clear(ft4[..], 4);
+  for k: 0..<4 {
+    fenwick_update(ft4[..], 4, k + 1, zeratul_turn_height_px(t4[k]));
+  }
+
+  st := [1]ZeratulSceneState.[zeratul_scene_init(0)];
+  st[0].ui_mode = 1; // legacy `"full"` coerced to 0
+  hdr: [1]GpuDrawSlabHeader;
+  insts: [96]Ui3dInstance;
+  a11y: [48]A11yNodeRect;
+  labels: [1024]u8;
+  label_used := [1]u32.[99];
+
+  empty_st := st[0..<0];
+  empty_hdr := hdr[0..<0];
+  empty_lu := label_used[0..<0];
+  tiny_bars := [2]u8.[10, 20];
+  zeratul_ingest_voice_pcm(empty_st, 100, tiny_bars[..], ZVOICE_LISTENING, 1);
+  #assert !zeratul_step_and_build_slab(empty_st, t4[..], ft4[..], 4, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert !zeratul_step_and_build_slab(st[..], t4[..], ft4[..], 4, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, empty_hdr, insts[..], a11y[..], labels[..], label_used[..]);
+  #assert !zeratul_step_and_build_slab(st[..], t4[..], ft4[..], 4, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], empty_lu);
+
+  // Empty turns & short fenwick_tree guard checks
+  #assert zeratul_step_and_build_slab(st[..], t4[..], ft4[..], 0, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert st[0].ui_mode == 0 && st[0].frame_seq == 1 && abs(st[0].time_sec - 0.02) < 0.0001;
+  #assert st[0].mic_send_morph.pos == 0.0 && st[0].menu_spring.pos == 0.0;
+  #assert hdr[0].dirty_flags == GPU_DIRTY_STATIC_PAUSE_ELIGIBLE;
+  #assert hdr[0].instance_count == 3; // header + composer box + action btn
+  #assert insts[0].rect.y == 54.0 && insts[0].rect.z == 368.0 && insts[0].extra.x == 800.0 && insts[0].extra.y == 1600.0;
+  #assert a11y[0].label_offset == 0 && a11y[0].y_pt == 54.0 && a11y[0].role == GPU_A11Y_ROLE_HEADING && a11y[0].flags == 0 && a11y[0].node_id == 5001;
+  #assert a11y[1].x_pt == 296.0 && a11y[1].y_pt == 54.0 && a11y[1].role == GPU_A11Y_ROLE_BUTTON && a11y[1].flags == 0 && a11y[1].node_id == 5002;
+  #assert a11y[2].x_pt == 344.0 && a11y[2].y_pt == 54.0 && a11y[2].role == GPU_A11Y_ROLE_BUTTON && a11y[2].flags == 0 && a11y[2].node_id == 5003;
+  // Composer box & Voice button (`comp_y = 800 - 30 - 44 - 10 = 716`)
+  #assert insts[1].rect.x == 16.0 && insts[1].rect.y == 716.0 && insts[1].rect.z == 312.0 && insts[1].rect.w == 44.0;
+  #assert insts[2].rect.x == 340.0 && insts[2].rect.y == 716.0 && insts[2].rect.z == 44.0 && insts[2].rect.w == 44.0;
+  #assert hdr[0].input_airlock.flags == 5 && hdr[0].input_airlock.node_slot == 1;
+  #assert a11y[3].role == GPU_A11Y_ROLE_TEXTFIELD && a11y[3].flags == 0 && a11y[3].node_id == 5020;
+  #assert a11y[4].role == GPU_A11Y_ROLE_BUTTON && a11y[4].flags == 0 && a11y[4].node_id == 5021;
+  #assert cast(string)labels[cast(int)a11y[4].label_offset..<cast(int)(a11y[4].label_offset + a11y[4].label_len)] == "Voice";
+
+  // Single-turn scene (`turn_count == 1`) & compact height clamp (`transcript_bot == transcript_top + 60`)
+  #assert zeratul_step_and_build_slab(st[..], t4[..], ft4[..], 1, v2(400.0, 480.0), 2.0, 96.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert hdr[0].instance_count == 4;
+  st_tight := [1]ZeratulSceneState.[zeratul_scene_init(0)];
+  st_tight[0].composer_lines = 5;
+  st_tight[0].keyboard_inset_pt = 312.0;
+  #assert zeratul_step_and_build_slab(st_tight[..], t4[..], ft4[..], 1, v2(400.0, 480.0), 2.0, 96.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert insts[1].clip_rect.w == 214.0;
+
+  // Short fenwick_tree slice (`count == safe_turns`) skips turn emission safely
+  #assert zeratul_step_and_build_slab(st[..], t4[..], ft4[0..<4], 4, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert hdr[0].instance_count == 3 && st[0].frame_seq == 3;
+
+  // Full 4-turn emission (`transcript_top = 108`, `transcript_bot = 708`, `transcript_h = 600`, `total_h = 270 -> scroll_top = 0`)
+  st[0].composer_focused = 1;
+  st[0].draft_byte_len = 4;
+  st[0].menu_open = 0;
+  #assert zeratul_step_and_build_slab(st[..], t4[..], ft4[..], 4, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert hdr[0].instance_count == 7 && hdr[0].dirty_flags == GPU_DIRTY_NEEDS_REDRAW;
+  #assert st[0].mic_send_morph.pos > 0.0;
+  #assert insts[1].rect.y == 108.0 && insts[1].rect.z == 368.0 && insts[1].rect.w == 44.0 && insts[1].clip_rect.y == 108.0 && insts[1].clip_rect.w == 708.0;
+  #assert insts[2].rect.y == 158.0 && insts[2].rect.w == 38.0;
+  #assert insts[3].rect.y == 202.0 && insts[3].accent_color.x > 0.9 && insts[3].accent_color.y > 0.5; // sem_warn
+  #assert insts[4].rect.y == 318.0 && insts[4].accent_color.x > 0.9 && insts[4].accent_color.y < 0.5; // sem_alert
+  #assert hdr[0].input_airlock.flags == 7;
+  // Tool steps (6002), Allow (7003), Deny (8003), Composer (5020), Send (5021)
+  #assert a11y[3].role == GPU_A11Y_ROLE_BUTTON && a11y[3].flags == 0 && a11y[3].node_id == 6002;
+  #assert a11y[4].x_pt == 28.0 && a11y[4].y_pt == 262.0 && a11y[4].w_pt == 166.0 && a11y[4].role == GPU_A11Y_ROLE_BUTTON && a11y[4].flags == 0 && a11y[4].node_id == 7003;
+  #assert a11y[5].x_pt == 206.0 && a11y[5].y_pt == 262.0 && a11y[5].w_pt == 166.0 && a11y[5].role == GPU_A11Y_ROLE_BUTTON && a11y[5].flags == 0 && a11y[5].node_id == 8003;
+  #assert cast(string)labels[cast(int)a11y[7].label_offset..<cast(int)(a11y[7].label_offset + a11y[7].label_len)] == "Send";
+
+  // Streaming Stop label & settled approval suppresses Allow/Deny buttons
+  t4[2].approval_state = ZAPPROVAL_ALLOWED;
+  hs4 := [5]s64.[0, 50, 44, 116, 60];
+  fenwick_set_height(ft4[..], hs4[..], 4, 3, zeratul_turn_height_px(t4[2]));
+  st[0].is_streaming = 1;
+  #assert zeratul_step_and_build_slab(st[..], t4[..], ft4[..], 4, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert a11y[5].node_id == 5021;
+  #assert cast(string)labels[cast(int)a11y[5].label_offset..<cast(int)(a11y[5].label_offset + a11y[5].label_len)] == "Stop";
+
+  // Virtualized 1,000-turn scrollback + Latest pill + Undo pill + 120 Hz Voice + Zealot Gym thermal/Jetsam alerts
+  turns: [1000]ZeratulTurnItem;
+  ftree: [1001]s64;
+  fenwick_clear(ftree[..], 1000);
+  for t: 0..<1000 {
+    item := ZeratulTurnItem.{
+      kind = ZTURN_ASSISTANT, expanded = 0, burst_count = 0, diff_added = 0, diff_removed = 0,
+      approval_state = 0, base_height_px = 60, pad0 = 0, turn_id = cast(u64)(t + 1)
+    };
+    turns[t] = item;
+    fenwick_update(ftree[..], 1000, t + 1, 60);
+  }
+
+  // Tail-follow exact scroll_top_px (`60000 - 600 == 59400`), then exact `view_end_px == 720` boundary (`scroll_top_px == 56`)
+  st[0] = zeratul_scene_init(0);
+  #assert zeratul_step_and_build_slab(st[..], turns[..], ftree[..], 1000, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert st[0].scroll_top_px == 59400;
+
+  st[0].is_following_tail = 0;
+  st[0].scroll_top_px = 56; // `view_end_px == 56 + 600 + 64 == 720`: rows 0..11 (`0..720`) fit, row 12 (`cur_y_px == 720`) stops!
+  #assert zeratul_step_and_build_slab(st[..], turns[..], ftree[..], 1000, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert hdr[0].instance_count == 16; // 1 header + 12 rows + 1 Latest + 2 composer
+
+  st[0].scroll_top_px = 75; // first_1b == 2 (`prefix_before == 60 -> y_screen == 108 + (60 - 75) == 93`)
+  st[0].undo.active = 1;
+  bars_mid := [16]u8.[128, 51, 102, 153, 204, 255, 200, 180, 160, 140, 120, 100, 80, 60, 40, 255];
+  zeratul_ingest_voice_pcm(st[..], 16384, bars_mid[..], ZVOICE_LISTENING, 5);
+  #assert st[0].voice.is_open == 1 && st[0].voice.open_spring.target == 1.0;
+  #assert abs(st[0].voice.rms_level - (16384.0 / 32767.0)) < 0.005;
+  #assert abs(st[0].voice.bars[0] - (128.0 / 255.0)) < 0.005;
+
+  bars := [16]u8.[0, 51, 102, 153, 204, 255, 200, 180, 160, 140, 120, 100, 80, 60, 40, 255];
+  zeratul_ingest_voice_pcm(st[..], 50000, bars[..], 99, 1);
+  #assert st[0].voice.rms_level == 1.0 && st[0].voice.state_code == ZVOICE_MUTED;
+  #assert zeratul_step_and_build_slab(st[..], turns[..], ftree[..], 1000, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert st[0].scroll_top_px == 75 && insts[1].rect.y == 93.0;
+  // Exact boundary check on view_end_px (`75 + 600 + 64 = 739`, turns `1..12` cover `60..780` -> 12 visible rows!)
+  // Instances: 1 header + 12 rows + 1 Latest + 1 Undo + 1 VoiceOrb + 16 VoiceBars + 2 Composer = 34!
+  #assert hdr[0].instance_count == 34;
+  #assert insts[13].rect.x == 152.0 && insts[13].rect.y == 670.0; // Latest pill (`400*0.5 - 48 = 152`, `716 - 46 = 670`)
+  #assert insts[14].rect.x == 16.0 && insts[14].rect.y == 672.0;  // Undo pill (`716 - 44 = 672`)
+  #assert insts[15].rect.x == 24.0 && insts[15].rect.y == 624.0;  // Voice orb (`716 - 92 = 624`)
+  // Voice bar 0 & bar 15 (`scope_w = 228, step_w = 14.25, bar_w = 7.8375`)
+  #assert abs(insts[16].rect.x - 84.0) < 0.01 && abs(insts[16].rect.z - 7.8375) < 0.01 && abs(insts[16].rect.w - 8.24) < 0.01 && insts[16].extra.y == 0.0;
+  #assert abs(insts[31].rect.x - 297.75) < 0.01 && abs(insts[31].rect.w - 34.0) < 0.01 && abs(insts[31].rect.y - 631.0) < 0.01 && abs(insts[31].extra.y - 1.0) < 0.001;
+  // Latest & Undo a11y IDs
+  #assert a11y[3].role == GPU_A11Y_ROLE_BUTTON && a11y[3].flags == 0 && a11y[3].node_id == 5010;
+  #assert a11y[4].role == GPU_A11Y_ROLE_BUTTON && a11y[4].flags == 0 && a11y[4].node_id == 5011;
+
+  // Voice closing fade tail (`is_open == 0` while `open_spring.pos > 0.001`) + menu_open spring + huge keyboard clamp
+  zeratul_ingest_voice_pcm(st[..], 0, bars[..], ZVOICE_IDLE, 0);
+  #assert st[0].voice.is_open == 0 && st[0].voice.open_spring.target == 0.0;
+  st[0].menu_open = 1;
+  st[0].keyboard_inset_pt = 900.0; // clamped to `800 * 0.65 = 520`
+  #assert zeratul_step_and_build_slab(st[..], turns[..], ftree[..], 0, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert hdr[0].has_input_airlock == 0 && st[0].menu_spring.pos > 0.0;
+  #assert hdr[0].instance_count == 22; // header + Latest + Undo + 17 fading voice + 2 composer (comp_y = 800 - 520 - 44 - 10 = 226)
+  #assert insts[20].rect.y == 226.0 && insts[20].extra.y > 0.0;
+
+  // Zealot Gym 3D telemetry sheet: nominal (`jetsam == 45, thermal == 1`) vs Jetsam alert (`46`) vs Thermal alert (`2`) + closing tail
+  st[0] = zeratul_scene_init(0);
+  st[0].gym.is_open = 1;
+  st[0].gym.stage = 3;
+  st[0].gym.progress_pct = 75;
+  st[0].gym.jetsam_pct = 45;
+  st[0].gym.thermal_state = 1;
+  #assert zeratul_step_and_build_slab(st[..], turns[..], ftree[..], 0, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert hdr[0].has_input_airlock == 0 && hdr[0].instance_count == 4;
+  // sheet_y = 800 - 248 - 30 - 12 = 510, sheet_w = 368
+  #assert insts[3].rect.y == 510.0 && insts[3].rect.z == 368.0 && abs(insts[3].extra.x - 0.75) < 0.001 && insts[3].accent_color.x < 0.5;
+  #assert a11y[3].role == GPU_A11Y_ROLE_HEADING && a11y[3].flags == 0 && a11y[3].node_id == 5030;
+  #assert a11y[4].x_pt == 324.0 && a11y[4].y_pt == 522.0 && a11y[4].role == GPU_A11Y_ROLE_BUTTON && a11y[4].flags == 0 && a11y[4].node_id == 5031;
+
+  st[0].gym.jetsam_pct = 46;
+  _ = zeratul_step_and_build_slab(st[..], turns[..], ftree[..], 0, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert insts[3].accent_color.x > 0.9; // sem_alert on > 45% Jetsam
+
+  st[0].gym.jetsam_pct = 30;
+  st[0].gym.thermal_state = 2;
+  _ = zeratul_step_and_build_slab(st[..], turns[..], ftree[..], 0, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert insts[3].accent_color.x > 0.9; // sem_alert on Serious thermal
+
+  // Closing fade tail (`gym.is_open == 0` while `gym.open_spring.pos > 0.001`) still renders fading sheet while restoring InputAirlock
+  st[0].gym.is_open = 0;
+  _ = zeratul_step_and_build_slab(st[..], turns[..], ftree[..], 0, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.02, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert hdr[0].has_input_airlock == 1 && hdr[0].instance_count == 4;
+
+  // Non-finite state fields are sanitized in-place during step
+  st[0].voice.rms_level = -5.0;
+  st[0].keyboard_inset_pt = -20.0;
+  _ = zeratul_step_and_build_slab(st[..], turns[..], ftree[..], 0, v2(400.0, 800.0), 2.0, 50.0, 30.0, 0.016, hdr[..], insts[..], a11y[..], labels[..], label_used[..]);
+  #assert st[0].voice.rms_level == 0.0 && st[0].keyboard_inset_pt == 0.0;
+}
+
+#forall "Zeratul composer bounds, single-winner approval exclusivity, and airlock viewport confinement" vp_i: 0..<3, lines_i: 1..<6, kb_i: 0..<3, dec_a: 1..<3, dec_b: 1..<3 {
+  vw: f32 = ifx vp_i == 0 then 393.0 else (ifx vp_i == 1 then 844.0 else 1440.0);
+  vh: f32 = ifx vp_i == 0 then 852.0 else (ifx vp_i == 1 then 480.0 else 900.0);
+  st := [1]ZeratulSceneState.[zeratul_scene_init(0)];
+  st[0].composer_lines = cast(u32)lines_i;
+  st[0].keyboard_inset_pt = cast(f32)(kb_i * 120);
+
+  turns: [2]ZeratulTurnItem;
+  turns[0] = ZeratulTurnItem.{
+    kind = ZTURN_USER, expanded = 0, burst_count = 0, diff_added = 0, diff_removed = 0,
+    approval_state = 0, base_height_px = 52, pad0 = 0, turn_id = 1
+  };
+  turns[1] = ZeratulTurnItem.{
+    kind = ZTURN_DIFF_CARD, expanded = 0, burst_count = 0, diff_added = 8, diff_removed = 2,
+    approval_state = 0, base_height_px = 64, pad0 = 0, turn_id = 2
+  };
+  ftree: [3]s64;
+  fenwick_clear(ftree[..], 2);
+  fenwick_update(ftree[..], 2, 1, zeratul_turn_height_px(turns[0]));
+  fenwick_update(ftree[..], 2, 2, zeratul_turn_height_px(turns[1]));
+
+  hdr: [1]GpuDrawSlabHeader;
+  insts: [32]Ui3dInstance;
+  a11y: [16]A11yNodeRect;
+  labels: [256]u8;
+  label_used := [1]u32.[0];
+
+  #assert zeratul_step_and_build_slab(
+    st[..], turns[..], ftree[..], 2, v2(vw, vh), 2.0, 20.0, 20.0, 0.016,
+    hdr[..], insts[..], a11y[..], labels[..], label_used[..]
+  );
+  #assert hdr[0].has_input_airlock == 1;
+  #assert gpu_airlock_rect_valid(hdr[0].input_airlock, vw, vh);
+  #assert hdr[0].input_airlock.y_pt + hdr[0].input_airlock.h_pt <= vh;
+
+  brk := [1]ZeratulApprovalBroker.[zeratul_approval_init(77, 1200)];
+  ok_a := zeratul_approval_settle(brk[..], 77, cast(u32)dec_a, 10);
+  ok_b := zeratul_approval_settle(brk[..], 77, cast(u32)dec_b, 11);
+  #assert ok_a && !ok_b && brk[0].state == cast(u32)dec_a && brk[0].winner_epoch == 10;
+}

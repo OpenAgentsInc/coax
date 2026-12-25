@@ -1,0 +1,80 @@
+// Focused suite 3/7: #budget(heap_allocs = 0, copies = 0, stack_bytes = N), bounded integer
+// `where` refinements, range-exhaustive switch, and 1-byte Option niche packing (#15078, §2.1.C).
+
+MonthSlot :: u8 where self >= 1 && self <= 12;
+SignedBand :: s8 where self >= -2 && self <= 2;
+
+ErrBudgetCap :: struct { used: s64; cap: s64; }
+
+month_quarter :: (m: MonthSlot) -> s64 #effects(traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  switch m {
+    case 1, 2, 3 { return 1; }
+    case 4, 5, 6 { return 2; }
+    case 7, 8, 9 { return 3; }
+    case 10, 11, 12 { return 4; }
+  }
+}
+
+band_bias :: (b: SignedBand) -> s64 #effects(traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  switch b {
+    case -2 { return -20; }
+    case -1 { return -10; }
+    case 0 { return 0; }
+    case 1 { return 10; }
+    case 2 { return 20; }
+  }
+}
+
+reserve_stack_frame :: (slots: [] s64, m: MonthSlot, delta: s64, cap: s64) -> s64 #fails(ErrBudgetCap) #effects(reads, writes, traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  q := month_quarter(m);
+  need := q * 10 + delta;
+  #transaction {
+    slots[0] += need;
+    if slots[0] > cap {
+      return err(ErrBudgetCap.{used = slots[0], cap = cap});
+    }
+    slots[1] += q;
+  }
+  return ok(slots[0] + slots[1]);
+}
+
+wasm_suite_verify :: () -> s32 #export_c #effects(reads, writes, traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  if size_of(MonthSlot) != 1 || size_of(MonthSlot?) != 1 { return 1; }
+  if size_of(SignedBand) != 1 || size_of(SignedBand?) != 1 { return 2; }
+
+  empty_m: MonthSlot? = null;
+  oct_m: MonthSlot? = some(MonthSlot.{value = 10});
+  if !empty_m.is_none() || empty_m.is_some() { return 3; }
+  if !oct_m.is_some() || oct_m.is_none() || oct_m.unwrap().value != 10 { return 4; }
+
+  qsum := month_quarter(MonthSlot.{value = 2}) + month_quarter(MonthSlot.{value = 5}) +
+          month_quarter(MonthSlot.{value = 8}) + month_quarter(MonthSlot.{value = 12});
+  if qsum != 10 { return 5; }
+
+  bsum := band_bias(SignedBand.{value = -2}) + band_bias(SignedBand.{value = -1}) +
+          band_bias(SignedBand.{value = 0}) + band_bias(SignedBand.{value = 1}) +
+          band_bias(SignedBand.{value = 2});
+  if bsum != 0 || band_bias(SignedBand.{value = 2}) != 20 { return 6; }
+
+  slots := [2]s64.[50, 3];
+  r_fail := reserve_stack_frame(slots[..], MonthSlot.{value = 11}, 25, 100);
+  rolled_back := false;
+  switch r_fail {
+    case ok(v) { _ = v; return 7; }
+    case err(e) { rolled_back = (e.used == 115 && e.cap == 100); }
+  }
+  if !rolled_back || slots[0] != 50 || slots[1] != 3 { return 8; }
+
+  r_ok := try! reserve_stack_frame(slots[..], MonthSlot.{value = 4}, 15, 100);
+  // q = 2 -> need = 35 -> slots[0] = 85, slots[1] = 5 -> r_ok = 90
+  if r_ok != 90 || slots[0] != 85 || slots[1] != 5 { return 9; }
+
+  // Boundary equality: slots[0] + need == cap (100 == 100)
+  r_eq := try! reserve_stack_frame(slots[..], MonthSlot.{value = 1}, 5, 100);
+  if r_eq != 106 || slots[0] != 100 || slots[1] != 6 { return 10; }
+  return 0;
+}
+
+#test "zero-alloc #budget, 1-byte scalar Option niche packing, and range-exhaustive refined switches" #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  #assert wasm_suite_verify() == 0;
+}

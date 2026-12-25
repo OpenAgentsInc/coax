@@ -3,7 +3,7 @@
 #load "release-model.coax";
 IMPLEMENTATION_VERSION :: "0.54.2";
 STATUS_SCHEMA_VERSION :: 1;
-CATALOGUE :: [157]ReleaseFeature.[
+CATALOGUE :: [161]ReleaseFeature.[
   ReleaseFeature.{id="keywords.if",section="Keywords",name="`if` `else`",meaning="Conditional",status="works",introduced=""},
   ReleaseFeature.{id="keywords.while",section="Keywords",name="`while`",meaning="Loop",status="works",introduced=""},
   ReleaseFeature.{id="keywords.for",section="Keywords",name="`for` `break` `continue`",meaning="`for i: lo..<hi`, `for x, i: collection`; leave or skip an iteration",status="works",introduced=""},
@@ -59,6 +59,8 @@ CATALOGUE :: [157]ReleaseFeature.[
   ReleaseFeature.{id="directives.ref-of",section="Directives",name="`#ref_of(target_proc)`",meaning="Dual-body scalar-reference twin checked for boundary and mutation equivalence against optimized CPU, SIMD and GPU bodies (#22)",status="works",introduced="0.54.0"},
   ReleaseFeature.{id="directives.stack-bound",section="Directives",name="`#stack_bound(bytes)`",meaning="Machine-checked target-ABI call-DAG stack ceiling via `coax deps --stack` (`coax.stack.v1`) and host `-fstack-usage` verification (#23)",status="works",introduced="0.54.0"},
   ReleaseFeature.{id="directives.struct-invariant",section="Directives",name="`struct #invariant(expr)`",meaning="Zero-cost nominal data invariants checked at construction and mutation boundaries with verified stateful endpoint patterns (E0930-E0931, #28)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="directives.service-layer-provide",section="Directives",name="`#service` `#layer` `#provide(...)`",meaning="Signature-checked domain capability interfaces, compile-time monomorphized layer dependency graphs with reverse LIFO teardown, and shortest BFS call-path leak witnesses (E0958, E0963)",status="works",introduced="0.54.2"},
+  ReleaseFeature.{id="directives.fails-budget-must-consume",section="Directives",name="`#fails(E)` `#budget(...)` `#must_consume` `#move`",meaning="Unboxed recoverable error channels integrated with zero-allocation `#transaction` rollback, static heap/copy/stack budgets, and move-only linear return/parameter obligations (E0925-E0927, E0959)",status="works",introduced="0.54.2"},
   ReleaseFeature.{id="intrinsics.print-format",section="Intrinsics",name="`print(format, ...)`",meaning="Print with `%` slots checked at compile time; from `Basic`, which is imported by default",status="works",introduced=""},
   ReleaseFeature.{id="intrinsics.type-name-expr",section="Intrinsics",name="`type_name(expr)`",meaning="The expression's type name as a string; the operand isn't evaluated",status="works",introduced=""},
   ReleaseFeature.{id="intrinsics.size-of-t",section="Intrinsics",name="`size_of(T)`",meaning="The type's size in bytes (bootstrap LP64 CPU layout)",status="works",introduced=""},
@@ -107,6 +109,7 @@ CATALOGUE :: [157]ReleaseFeature.[
   ReleaseFeature.{id="types.optional",section="Types",name="`T?`",meaning="Interned none/some values, nested optionals, explicit some construction and none default; no implicit payload conversion",status="works",introduced="0.48.0"},
   ReleaseFeature.{id="types.result",section="Types",name="`Result(T,E)`",meaning="Compiler-owned ok/err values with checked direct-result handling and transfer; Result containment and general async ownership remain outside the initial profile",status="partial",introduced="0.48.0"},
   ReleaseFeature.{id="types.linear",section="Types",name="`@linear` resource tickets",meaning="Move-only linear capability tickets, view-holding struct region bounds and zero-OOM `#authority` slab/arena pools (E0925-E0928, #27)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="types.where-refinements",section="Types",name="Scalar `where` refinements",meaning="Bounded integer refinement types (`T :: u8 where self >= LO && self <= HI;`) driving range-exhaustive `switch` checking (E0904) and 1-byte `Option` niche packing",status="works",introduced="0.54.2"},
   ReleaseFeature.{id="compiler.result-handling",section="Capabilities",name="Checked recoverable error handling",meaning="Pending/consumed direct Results checked on branches, normal exits and implicit try exits; conservative loop/defer restrictions, active-payload borrows; canonical asynchronous ownership is a separate library protocol, not deep ownership",status="partial",introduced="0.48.0"},
   ReleaseFeature.{id="target.c-sums",section="Capabilities",name="Tagged native C values",meaning="Explicit native LP64 tag/payload layout, active-payload execution, versioned composed headers and invalid-tag traps; numeric-view/scalar foreign boundary remains",status="partial",introduced="0.48.0"},
   ReleaseFeature.{id="source.units",section="Capabilities",name="`#load` / `coax deps`",meaning="Bounded source composition and input inventory",status="works",introduced="0.11.0"},
@@ -161,6 +164,7 @@ CATALOGUE :: [157]ReleaseFeature.[
   ReleaseFeature.{id="verify.goals-shrinking",section="Capabilities",name="Typed synthesis holes (`?_` / `--goals`) and shrinking",meaning="Structured goal types and in-scope facts for agent synthesis (E0952) plus deterministic counterexample shrinking across `#forall`, `#prove` and `#ref_of` (#30)",status="works",introduced="0.54.0"},
   ReleaseFeature.{id="concurrency.deterministic",section="Capabilities",name="Deterministic `parallel_for` and lock-level DAG",meaning="Bit-deterministic parallel reductions and call-DAG lock-level deadlock-freedom verification (E0955-E0957, #31)",status="works",introduced="0.54.0"},
   ReleaseFeature.{id="verify.ctir-selfhost",section="Capabilities",name="Executable `CTIR`, `verify-codegen` and pure-C11 `#authority` self-hosting",meaning="Executable `CTIR` operational semantics and multi-target translation validation across LLVM IR, ARM64, x86-64, PTX and SPIR-V (`coax.tv.v1`, E0720-E0721, #33); 100% `#authority` Coax compiler over <2,000 LOC C11 host glue with `Stage 2 == Stage 3` fixed point and S1-S15 soundness gate (#34)",status="works",introduced="0.54.0"},
+  ReleaseFeature.{id="effects.services-store-cache",section="Capabilities",name="Package capability `grants`, virtual-time `PURE` simulation and sealed `.coax-store`",meaning="Root-only `coax.toml` transitive `grants` hop chains (E0618), deterministic virtual-time `#layer` memoization (`SimClock`, `MemFs`, `SimDisk`, `SimGpu`), sealed `CXST01` packfile test caching, `ct1_` counterexample tokens and `COAX_COMPTIME_DIFF=1` parity",status="works",introduced="0.54.2"},
 ];
 
 #test "the authored catalogue passes its validation model" {

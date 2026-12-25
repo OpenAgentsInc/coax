@@ -1,0 +1,332 @@
+// Deterministic in-memory bounded filesystem with atomic rename, slice I/O,
+// and programmable fault injection for pure Effect-in-Coax simulation (#15078).
+#module "coax.sim.mem_fs";
+#authority;
+
+MEM_FS_MAX_FILES :: 16;
+MEM_FS_MAX_PATH  :: 64;
+MEM_FS_MAX_DATA  :: 4096;
+
+MemFsErr :: enum u8 {
+  ok = 0;
+  bad_state = 1;
+  bad_path = 2;
+  not_found = 3;
+  no_space = 4;
+  fault_injected = 5;
+  is_readonly = 6;
+}
+
+MemFsFault :: enum u8 {
+  none = 0;
+  fail_writes = 1;
+  fail_reads = 2;
+  fail_renames = 3;
+  partial_write = 4;
+}
+
+MemFsSlot :: struct {
+  used: bool;
+  readonly: bool;
+  path_len: int;
+  data_len: int;
+  generation: u32;
+  path: [MEM_FS_MAX_PATH] u8;
+  data: [MEM_FS_MAX_DATA] u8;
+}
+
+MemFs :: struct {
+  initialized: bool;
+  live_files: int;
+  op_seq: u64;
+  fault: MemFsFault;
+  partial_limit: int;
+  slots: [MEM_FS_MAX_FILES] MemFsSlot;
+}
+
+MemFsRead :: struct {
+  status: MemFsErr;
+  bytes: int;
+  generation: u32;
+}
+
+mem_fs_valid :: (fs: [] const MemFs) -> bool #effects(reads, traps) {
+  return fs.count == 1 && fs[0].initialized;
+}
+
+mem_fs_init :: (fs: [] MemFs) -> MemFsErr #effects(writes, traps) {
+  if fs.count != 1 { return MemFsErr.bad_state; }
+  fs[0] = MemFs.{initialized = true};
+  return MemFsErr.ok;
+}
+
+// Rejects empty paths, oversize paths, NUL bytes, and ".." traversal segments.
+mem_fs_path_ok :: (path: string) -> bool #effects(reads, traps) {
+  if path.count < 1 || path.count > MEM_FS_MAX_PATH { return false; }
+  for i: 0..<path.count {
+    if path[i] == 0 { return false; }
+    if i + 1 < path.count && path[i] == '.' && path[i + 1] == '.' {
+      left_ok := i == 0 || path[i - 1] == '/';
+      right_ok := i + 2 == path.count || path[i + 2] == '/';
+      if left_ok && right_ok { return false; }
+    }
+  }
+  return true;
+}
+
+mem_fs_slot_matches :: (slot: MemFsSlot, path: string) -> bool #effects(reads, traps) {
+  if !slot.used || slot.path_len != path.count { return false; }
+  for i: 0..<path.count {
+    if slot.path[i] != path[i] { return false; }
+  }
+  return true;
+}
+
+mem_fs_find :: (fs: [] const MemFs, path: string) -> int #effects(reads, traps) {
+  for s: 0..<MEM_FS_MAX_FILES {
+    if mem_fs_slot_matches(fs[0].slots[s], path) { return s; }
+  }
+  return -1;
+}
+
+mem_fs_inject_fault :: (fs: [] MemFs, fault: MemFsFault, partial_limit: int) -> MemFsErr #effects(reads, writes, traps) {
+  if !mem_fs_valid(fs) { return MemFsErr.bad_state; }
+  fs[0].fault = fault;
+  fs[0].partial_limit = ifx partial_limit < 0 then 0 else partial_limit; // mutant: equivalent (at partial_limit == 0 both branches yield 0)
+  return MemFsErr.ok;
+}
+
+mem_fs_write :: (fs: [] MemFs, path: string, src: [] const u8) -> MemFsErr #effects(reads, writes, traps) {
+  if !mem_fs_valid(fs) { return MemFsErr.bad_state; }
+  if !mem_fs_path_ok(path) { return MemFsErr.bad_path; }
+  if src.count > MEM_FS_MAX_DATA { return MemFsErr.no_space; }
+  if fs[0].fault == MemFsFault.fail_writes { return MemFsErr.fault_injected; }
+
+  idx := mem_fs_find(fs, path);
+  if idx >= 0 && fs[0].slots[idx].readonly { return MemFsErr.is_readonly; }
+  if idx < 0 {
+    for s: 0..<MEM_FS_MAX_FILES {
+      if !fs[0].slots[s].used { idx = s; break; }
+    }
+    if idx < 0 { return MemFsErr.no_space; }
+    fs[0].slots[idx].used = true;
+    fs[0].slots[idx].path_len = path.count;
+    for i: 0..<path.count { fs[0].slots[idx].path[i] = path[i]; }
+    fs[0].live_files += 1;
+  }
+
+  write_n := src.count;
+  partial := false;
+  if fs[0].fault == MemFsFault.partial_write && write_n > fs[0].partial_limit {
+    write_n = fs[0].partial_limit;
+    partial = true;
+  }
+  for i: 0..<write_n { fs[0].slots[idx].data[i] = src[i]; }
+  fs[0].slots[idx].data_len = write_n;
+  fs[0].slots[idx].generation = add_sat(fs[0].slots[idx].generation, cast(u32) 1);
+  fs[0].op_seq = add_sat(fs[0].op_seq, cast(u64) 1);
+  return ifx partial then MemFsErr.fault_injected else MemFsErr.ok;
+}
+
+mem_fs_read :: (fs: [] const MemFs, path: string, dst: [] u8) -> MemFsRead #effects(reads, writes, traps) {
+  if !mem_fs_valid(fs) { return MemFsRead.{status = MemFsErr.bad_state}; }
+  if !mem_fs_path_ok(path) { return MemFsRead.{status = MemFsErr.bad_path}; }
+  if fs[0].fault == MemFsFault.fail_reads { return MemFsRead.{status = MemFsErr.fault_injected}; }
+  idx := mem_fs_find(fs, path);
+  if idx < 0 { return MemFsRead.{status = MemFsErr.not_found}; }
+  n := fs[0].slots[idx].data_len;
+  if dst.count < n { return MemFsRead.{status = MemFsErr.no_space}; }
+  for i: 0..<n { dst[i] = fs[0].slots[idx].data[i]; }
+  return MemFsRead.{status = MemFsErr.ok, bytes = n, generation = fs[0].slots[idx].generation};
+}
+
+mem_fs_exists :: (fs: [] const MemFs, path: string) -> bool #effects(reads, traps) {
+  if !mem_fs_valid(fs) || !mem_fs_path_ok(path) { return false; }
+  return mem_fs_find(fs, path) >= 0;
+}
+
+mem_fs_size :: (fs: [] const MemFs, path: string) -> int #effects(reads, traps) {
+  if !mem_fs_valid(fs) || !mem_fs_path_ok(path) { return -1; }
+  idx := mem_fs_find(fs, path);
+  return ifx idx < 0 then -1 else fs[0].slots[idx].data_len;
+}
+
+mem_fs_set_readonly :: (fs: [] MemFs, path: string, ro: bool) -> MemFsErr #effects(reads, writes, traps) {
+  if !mem_fs_valid(fs) { return MemFsErr.bad_state; }
+  if !mem_fs_path_ok(path) { return MemFsErr.bad_path; }
+  idx := mem_fs_find(fs, path);
+  if idx < 0 { return MemFsErr.not_found; }
+  fs[0].slots[idx].readonly = ro;
+  return MemFsErr.ok;
+}
+
+mem_fs_unlink :: (fs: [] MemFs, path: string) -> MemFsErr #effects(reads, writes, traps) {
+  if !mem_fs_valid(fs) { return MemFsErr.bad_state; }
+  if !mem_fs_path_ok(path) { return MemFsErr.bad_path; }
+  if fs[0].fault == MemFsFault.fail_writes { return MemFsErr.fault_injected; }
+  idx := mem_fs_find(fs, path);
+  if idx < 0 { return MemFsErr.not_found; }
+  if fs[0].slots[idx].readonly { return MemFsErr.is_readonly; }
+  saved_gen := fs[0].slots[idx].generation;
+  fs[0].slots[idx] = MemFsSlot.{generation = saved_gen};
+  fs[0].live_files -= 1;
+  fs[0].op_seq = add_sat(fs[0].op_seq, cast(u64) 1);
+  return MemFsErr.ok;
+}
+
+// Atomic POSIX-style rename: replaces dst_path in one step without losing dst_path on any refusal.
+mem_fs_rename_atomic :: (fs: [] MemFs, src_path: string, dst_path: string) -> MemFsErr #effects(reads, writes, traps) {
+  if !mem_fs_valid(fs) { return MemFsErr.bad_state; }
+  if !mem_fs_path_ok(src_path) || !mem_fs_path_ok(dst_path) { return MemFsErr.bad_path; }
+  if fs[0].fault == MemFsFault.fail_renames || fs[0].fault == MemFsFault.fail_writes {
+    return MemFsErr.fault_injected;
+  }
+  src_idx := mem_fs_find(fs, src_path);
+  if src_idx < 0 { return MemFsErr.not_found; }
+  if fs[0].slots[src_idx].readonly { return MemFsErr.is_readonly; }
+  dst_idx := mem_fs_find(fs, dst_path);
+  if dst_idx == src_idx { return MemFsErr.ok; }
+  if dst_idx >= 0 {
+    if fs[0].slots[dst_idx].readonly { return MemFsErr.is_readonly; }
+    saved_dst_gen := fs[0].slots[dst_idx].generation;
+    fs[0].slots[dst_idx] = MemFsSlot.{generation = saved_dst_gen};
+    fs[0].live_files -= 1;
+  }
+  fs[0].slots[src_idx].path_len = dst_path.count;
+  for i: 0..<dst_path.count { fs[0].slots[src_idx].path[i] = dst_path[i]; }
+  fs[0].slots[src_idx].generation = add_sat(fs[0].slots[src_idx].generation, cast(u32) 1);
+  fs[0].op_seq = add_sat(fs[0].op_seq, cast(u64) 1);
+  return MemFsErr.ok;
+}
+
+// ---- checks
+
+#forall "atomic rename replaces target cleanly or preserves target whole on fault" len_a: 1..<6, len_b: 1..<6, inject: 0..<2 {
+  fs: [1] MemFs;
+  #assert mem_fs_init(fs[..]) == MemFsErr.ok;
+  buf_a: [8] u8;
+  buf_b: [8] u8;
+  for i: 0..<len_a { buf_a[i] = cast(u8) ('a' + i); }
+  for i: 0..<len_b { buf_b[i] = cast(u8) ('A' + i); }
+  #assert mem_fs_write(fs[..], "live.pack", buf_a[0..<len_a]) == MemFsErr.ok;
+  #assert mem_fs_write(fs[..], "live.pack.tmp", buf_b[0..<len_b]) == MemFsErr.ok;
+  #assert fs[0].live_files == 2;
+
+  if inject == 1 {
+    #assert mem_fs_inject_fault(fs[..], MemFsFault.fail_renames, 0) == MemFsErr.ok;
+  }
+  rc := mem_fs_rename_atomic(fs[..], "live.pack.tmp", "live.pack");
+  out: [8] u8;
+  if inject == 1 {
+    #assert rc == MemFsErr.fault_injected && fs[0].live_files == 2;
+    rd := mem_fs_read(fs[..], "live.pack", out[..]);
+    #assert rd.status == MemFsErr.ok && rd.bytes == len_a && out[0] == 'a';
+  } else {
+    #assert rc == MemFsErr.ok && fs[0].live_files == 1 && mem_fs_exists(fs[..], "live.pack") && !mem_fs_exists(fs[..], "live.pack.tmp");
+    rd := mem_fs_read(fs[..], "live.pack", out[..]);
+    #assert rd.status == MemFsErr.ok && rd.bytes == len_b && out[0] == 'A';
+  }
+}
+
+#test "mem_fs validates paths, capacities, readonly locks, partial-write faults, and unlink reuse" {
+  empty_b: [1] MemFs;
+  empty_fs := empty_b[0..<0];
+  two_fs: [2] MemFs;
+  dst: [16] u8;
+  src := [4] u8.['t', 'e', 's', 't'];
+  #assert mem_fs_init(empty_fs) == MemFsErr.bad_state && mem_fs_init(two_fs[..]) == MemFsErr.bad_state;
+  #assert mem_fs_inject_fault(empty_fs, MemFsFault.none, 0) == MemFsErr.bad_state;
+  #assert mem_fs_write(empty_fs, "a", src[..]) == MemFsErr.bad_state;
+  #assert mem_fs_read(empty_fs, "a", dst[..]).status == MemFsErr.bad_state;
+  #assert !mem_fs_exists(empty_fs, "a") && mem_fs_size(empty_fs, "a") == -1;
+  #assert mem_fs_set_readonly(empty_fs, "a", true) == MemFsErr.bad_state;
+  #assert mem_fs_unlink(empty_fs, "a") == MemFsErr.bad_state;
+  #assert mem_fs_rename_atomic(empty_fs, "a", "b") == MemFsErr.bad_state;
+
+  uninit: [1] MemFs;
+  #assert mem_fs_write(uninit[..], "a", src[..]) == MemFsErr.bad_state;
+
+  // Path validation: empty, >64, NUL, "..", "../x", "x/..", "x/../y", while allowing "..hidden" and "a..b"
+  #assert !mem_fs_path_ok("");
+  long_p: [65] u8;
+  for i: 0..<65 { long_p[i] = 'x'; }
+  #assert mem_fs_path_ok(cast(string) long_p[0..<64]) && !mem_fs_path_ok(cast(string) long_p[..]);
+  nul_p := [3] u8.['a', 0, 'b'];
+  #assert !mem_fs_path_ok(cast(string) nul_p[..]);
+  #assert !mem_fs_path_ok("..") && !mem_fs_path_ok("../etc") && !mem_fs_path_ok("dir/..") && !mem_fs_path_ok("a/../b");
+  #assert mem_fs_path_ok(".") && mem_fs_path_ok(".a") && mem_fs_path_ok("a.") && mem_fs_path_ok("a/.") && mem_fs_path_ok("./a");
+  #assert mem_fs_path_ok("..cache") && mem_fs_path_ok("file..ext") && mem_fs_path_ok("dir/..ok") && mem_fs_path_ok("dir/ok..txt");
+
+  fs: [1] MemFs;
+  #assert mem_fs_init(fs[..]) == MemFsErr.ok;
+  #assert mem_fs_write(fs[..], "../bad", src[..]) == MemFsErr.bad_path;
+  #assert mem_fs_read(fs[..], "../bad", dst[..]).status == MemFsErr.bad_path;
+  #assert !mem_fs_exists(fs[..], "../bad") && mem_fs_size(fs[..], "../bad") == -1;
+  #assert mem_fs_set_readonly(fs[..], "../bad", true) == MemFsErr.bad_path;
+  #assert mem_fs_unlink(fs[..], "../bad") == MemFsErr.bad_path;
+  #assert mem_fs_rename_atomic(fs[..], "../bad", "ok") == MemFsErr.bad_path;
+  #assert mem_fs_rename_atomic(fs[..], "ok", "../bad") == MemFsErr.bad_path;
+
+  // Oversize payload & missing reads
+  huge: [4097] u8;
+  #assert mem_fs_write(fs[..], "huge", huge[..]) == MemFsErr.no_space;
+  #assert mem_fs_write(fs[..], "max", huge[0..<4096]) == MemFsErr.ok && mem_fs_size(fs[..], "max") == 4096;
+  #assert mem_fs_unlink(fs[..], "max") == MemFsErr.ok && fs[0].live_files == 0;
+  #assert mem_fs_read(fs[..], "missing", dst[..]).status == MemFsErr.not_found;
+  #assert mem_fs_size(fs[..], "missing") == -1;
+  #assert mem_fs_set_readonly(fs[..], "missing", true) == MemFsErr.not_found;
+  #assert mem_fs_unlink(fs[..], "missing") == MemFsErr.not_found;
+  #assert mem_fs_rename_atomic(fs[..], "missing", "dst") == MemFsErr.not_found;
+
+  // Readonly protection, slot-0 in-place overwrite, slot-1 lookup, and rename to fresh name
+  #assert mem_fs_write(fs[..], "cfg", src[..]) == MemFsErr.ok && fs[0].op_seq == 3 && fs[0].live_files == 1;
+  src2 := [4] u8.['n', 'e', 'x', 't'];
+  #assert mem_fs_write(fs[..], "cfg", src2[..]) == MemFsErr.ok && fs[0].live_files == 1;
+  #assert mem_fs_write(fs[..], "dfg", src[..]) == MemFsErr.ok && fs[0].live_files == 2;
+  #assert mem_fs_exists(fs[..], "cfg") && mem_fs_exists(fs[..], "dfg") && !mem_fs_exists(fs[..], "efg");
+  #assert mem_fs_unlink(fs[..], "dfg") == MemFsErr.ok && fs[0].live_files == 1;
+  #assert mem_fs_write(fs[..], "cfg", src[..]) == MemFsErr.ok && fs[0].live_files == 1;
+  #assert mem_fs_read(fs[..], "cfg", dst[0..<3]).status == MemFsErr.no_space;
+  r_ok := mem_fs_read(fs[..], "cfg", dst[0..<4]);
+  #assert r_ok.status == MemFsErr.ok && r_ok.bytes == 4 && r_ok.generation == 4 && cast(string) dst[0..<4] == "test";
+  seq_before_ren := fs[0].op_seq;
+  #assert mem_fs_rename_atomic(fs[..], "cfg", "zfg") == MemFsErr.ok && fs[0].op_seq == seq_before_ren + 1;
+  #assert !mem_fs_exists(fs[..], "cfg") && mem_fs_exists(fs[..], "zfg");
+  r_ren := mem_fs_read(fs[..], "zfg", dst[0..<4]);
+  #assert r_ren.status == MemFsErr.ok && r_ren.generation == 5;
+  #assert mem_fs_rename_atomic(fs[..], "zfg", "cfg") == MemFsErr.ok;
+  #assert mem_fs_rename_atomic(fs[..], "cfg", "cfg") == MemFsErr.ok && fs[0].live_files == 1;
+  #assert mem_fs_set_readonly(fs[..], "cfg", true) == MemFsErr.ok;
+  #assert mem_fs_write(fs[..], "cfg", src[..]) == MemFsErr.is_readonly;
+  #assert mem_fs_unlink(fs[..], "cfg") == MemFsErr.is_readonly;
+  #assert mem_fs_rename_atomic(fs[..], "cfg", "cfg2") == MemFsErr.is_readonly;
+  #assert mem_fs_write(fs[..], "other", src[..]) == MemFsErr.ok;
+  #assert mem_fs_rename_atomic(fs[..], "other", "cfg") == MemFsErr.is_readonly && fs[0].live_files == 2;
+  #assert mem_fs_set_readonly(fs[..], "cfg", false) == MemFsErr.ok;
+  #assert mem_fs_rename_atomic(fs[..], "other", "cfg") == MemFsErr.ok && fs[0].live_files == 1;
+
+  // Fault injection: fail_writes, fail_reads, partial_write (including negative partial_limit clamp)
+  #assert mem_fs_inject_fault(fs[..], MemFsFault.fail_writes, -5) == MemFsErr.ok && fs[0].partial_limit == 0;
+  #assert mem_fs_write(fs[..], "w", src[..]) == MemFsErr.fault_injected;
+  #assert mem_fs_unlink(fs[..], "cfg") == MemFsErr.fault_injected;
+  #assert mem_fs_rename_atomic(fs[..], "cfg", "cfg2") == MemFsErr.fault_injected;
+  #assert mem_fs_inject_fault(fs[..], MemFsFault.fail_reads, 0) == MemFsErr.ok;
+  #assert mem_fs_read(fs[..], "cfg", dst[..]).status == MemFsErr.fault_injected;
+  #assert mem_fs_inject_fault(fs[..], MemFsFault.partial_write, 2) == MemFsErr.ok;
+  #assert mem_fs_write(fs[..], "part", src[..]) == MemFsErr.fault_injected && mem_fs_size(fs[..], "part") == 2;
+  #assert mem_fs_write(fs[..], "short", src[0..<2]) == MemFsErr.ok && mem_fs_size(fs[..], "short") == 2;
+  #assert mem_fs_inject_fault(fs[..], MemFsFault.none, 0) == MemFsErr.ok;
+
+  // Fill all 16 slots and verify no_space then slot reuse with incremented generation
+  #assert mem_fs_init(fs[..]) == MemFsErr.ok;
+  nm: [2] u8;
+  nm[0] = 'f';
+  for i: 0..<MEM_FS_MAX_FILES {
+    nm[1] = cast(u8) ('a' + i);
+    #assert mem_fs_write(fs[..], cast(string) nm[..], src[..]) == MemFsErr.ok;
+  }
+  #assert fs[0].live_files == MEM_FS_MAX_FILES;
+  #assert mem_fs_write(fs[..], "overflow", src[..]) == MemFsErr.no_space;
+  #assert mem_fs_unlink(fs[..], "fa") == MemFsErr.ok && fs[0].live_files == MEM_FS_MAX_FILES - 1;
+  #assert mem_fs_write(fs[..], "reused", src[..]) == MemFsErr.ok && fs[0].slots[0].generation == 2;
+}

@@ -828,7 +828,7 @@ ECD_fs_expr :: (env: ECD_Env, w: ECD_Work, eid: int, ok: [] bool) #effects(reads
 ECD_fs_stmt :: (env: ECD_Env, w: ECD_Work, sid: int, ok: [] bool) #effects(reads, writes, traps) {
   if sid <= 0 { return; }
   s := env.nodes[sid];
-  if s.kind == AG_TAG_STMT_TRANSACTION {
+  if s.kind == AG_TAG_STMT_TRANSACTION && !AG_has_flag(s.flags, AG_F_NO_HEAP_ALLOCS) {
     mp := [1]string.["#transaction is not supported under --freestanding"];
     fp := [1]string.["remove #transaction or omit --freestanding"];
     ECD_add_diag(w, s.loc, "E0708", mp[..], fp[..]);
@@ -1702,6 +1702,11 @@ ECD_emit_debug_map :: (env: ECD_Env, w: ECD_Work) -> ERT_Span #effects(reads, wr
     s64_a = s64a[..], s64_b = s64b[..], str_d = sd[..]
   };
   #assert !ECD_freestanding_admit(env_fs, w) && st[0].diag_count >= 5 && dgs[0].code == "E0708";
+  prev_dc := st[0].diag_count;
+  ns[32].flags = AG_F_NO_HEAP_ALLOCS;
+  st[0] = ECD_State.{};
+  #assert !ECD_freestanding_admit(env_fs, w) && st[0].diag_count == prev_dc - 1;
+  ns[32].flags = 0;
 
   // bpf_admit: foreign helper rules, loop bounds (65536 vs 65537), while, uninit, string, recursion (E0709), and DAG stack > 512 (E0712)
   ns[40] = AG_Node.{kind = AG_TAG_PROC, name = "bad_for", type = 11, flags = AG_F_FLAG2}; // foreign without #bpf_helper

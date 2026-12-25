@@ -1,0 +1,37 @@
+// Focused suite 7/7: #must_consume linear handles (GpuTicket, AudioLease, SqlStmt, WipeGuard)
+// with explicit zeroization across AST evaluator, C11, and freestanding WASM (#15078, §2.1.B).
+#load "@coax/effect/linear_handles.coax";
+
+wasm_suite_verify :: () -> s32 #export_c #effects(foreign, reads, writes, traps) {
+  words := [2]u32.[0x11223344, 0x55667788];
+  gt := gpu_ticket_issue(9, 2, 64);
+  gw := gpu_ticket_words(gt);
+  gr := gpu_ticket_consume(gt, words[..]);
+
+  pcm := [2]s16.[1024, -1024];
+  al := audio_lease_acquire(1, 3, 240, 24000);
+  af := audio_lease_frames(al);
+  ar := audio_lease_release(al, pcm[..]);
+
+  sb := [2]u8.[7, 8];
+  st := sql_stmt_open(2, 3, 5);
+  sl := sql_stmt_is_live(st);
+  sr := sql_stmt_finalize_linear(st, sb[..]);
+
+  raw := [4]u8.[0xAA, 0xBB, 0xCC, 0xDD];
+  vault: [32]u8;
+  wg := wipe_guard_seal(raw[..], vault[..], 21);
+  wl := wipe_guard_len(wg);
+  v0_before := vault[0];
+  wr := wipe_guard_consume(wg, vault[..]);
+
+  ok_all := gw == 64 && gr.was_live && gr.retired_id == 9 && words[0] == 0 && words[1] == 0 &&
+            af == 240 && ar.was_live && pcm[0] == 0 && pcm[1] == 0 &&
+            sl && sr.was_live && sb[0] == 0 && sb[1] == 0 &&
+            wl == 4 && v0_before == 0xAA && wr.was_live && wr.retired_id == 21 && vault[0] == 0 && vault[3] == 0;
+  return ifx ok_all then cast(s32)0 else cast(s32)1;
+}
+
+#test "#must_consume GpuTicket, AudioLease, SqlStmt, and WipeGuard consume cleanly and zeroize buffers" {
+  #assert wasm_suite_verify() == 0;
+}

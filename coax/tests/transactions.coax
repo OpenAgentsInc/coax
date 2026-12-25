@@ -84,5 +84,63 @@ tx_exercise :: () -> int {
   #assert balance[0]==1;
   return 0;
 }
+TxOverdraft :: struct { needed: s64; avail: s64; }
+TxFrozen :: struct { account_id: u32; }
+
+tx_debit_checked :: (bal: [] s64, amt: s64) -> s64 #fails(TxOverdraft) #effects(reads, writes, traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  if amt > bal[0] {
+    return err(TxOverdraft.{needed = amt, avail = bal[0]});
+  }
+  bal[0] -= amt;
+  return ok(bal[0]);
+}
+
+tx_guard_active :: (frozen: bool, id: u32) -> u32 #fails(TxFrozen) #effects(traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  if frozen {
+    return err(TxFrozen.{account_id = id});
+  }
+  return ok(id);
+}
+
+tx_transfer_unboxed :: (src: [] s64, dst: [] s64, amt: s64, frozen: bool) -> s64 #fails(TxOverdraft | TxFrozen) #effects(reads, writes, traps) #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  rem: s64;
+  #transaction {
+    dst[0] += amt;
+    rem = tx_debit_checked(src, amt)?;
+    _ = try tx_guard_active(frozen, 9);
+  }
+  return ok(rem + dst[0]);
+}
+
 #test "area failure on the third target, ledger failure, none, defers and nested scopes roll back" { #assert tx_exercise() == 0; }
+#test "unboxed #fails(TxOverdraft | TxFrozen) with #budget(heap_allocs = 0) rolls back #transaction state" #budget(heap_allocs = 0, copies = 0, stack_bytes = 65536) {
+  s := [1]s64.[100];
+  d := [1]s64.[40];
+  r1 := tx_transfer_unboxed(s[..], d[..], 130, false);
+  switch r1 {
+    case ok(v) { _ = v; #assert false; }
+    case err(e) {
+      switch e {
+        case TxOverdraft(o) { #assert o.needed == 130 && o.avail == 100; }
+        case TxFrozen(f) { _ = f; #assert false; }
+      }
+    }
+  }
+  #assert s[0] == 100 && d[0] == 40;
+
+  r2 := tx_transfer_unboxed(s[..], d[..], 25, true);
+  switch r2 {
+    case ok(v) { _ = v; #assert false; }
+    case err(e) {
+      switch e {
+        case TxOverdraft(o) { _ = o; #assert false; }
+        case TxFrozen(f) { #assert f.account_id == 9; }
+      }
+    }
+  }
+  #assert s[0] == 100 && d[0] == 40;
+
+  committed := try! tx_transfer_unboxed(s[..], d[..], 25, false);
+  #assert committed == 140 && s[0] == 75 && d[0] == 65;
+}
 main :: () { #assert tx_exercise() == 0; print("transactions: ok\n"); }

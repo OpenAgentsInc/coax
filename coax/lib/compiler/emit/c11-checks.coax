@@ -12,7 +12,7 @@ ECD_put_opt_runtimes_pre :: (
   include_iv: bool
 ) #effects(reads, writes, traps) {
   if em.st[0].strict_math { ERT_put_strict_math_runtime(out, sc, env.strict_math_seed, fs_sm); }
-  if em.st[0].transactions { ERT_put_transaction_runtime(out, sc, env.transaction_seed); }
+  if em.st[0].transactions { ERT_put_transaction_runtime_ex(out, sc, env.transaction_seed, fs_sm); }
   if em.st[0].parallel_for_used { ERT_put_parallel_for_runtime(out, fs_pf); }
   if em.st[0].erasure { ERT_put_lines(out, ERT_ZERO_LINES[..]); }
   if em.st[0].barrier { ERT_put_lines(out, ERT_BARRIER_LINES[..]); }
@@ -1212,11 +1212,11 @@ ECD_emit_check_binary_c :: (
 
   r1 := ECD_emit_native_checks_c_plan(env, w, 1, procs[..], chks[..], doms[..], evals[..], elbls[..]);
   s1 := cast(string)out_b[0..<r1.c_src.len];
-  #assert r1.ok && r1.c_src.off == 0 && dst_st[0].out_len == 17742 && s1.count == 17742 && ECD_split_hash(s1) == 4881062858641897270 && r1.instance_c_bytes == 72;
+  #assert r1.ok && r1.c_src.off == 0 && dst_st[0].out_len == 18959 && s1.count == 18959 && ECD_split_hash(s1) == 14988620887023382417 && r1.instance_c_bytes == 72;
 
   r2 := ECD_emit_native_checks_c_plan(env, w, 2, procs[..], chks[..], doms[..], evals[..], elbls[..]);
   s2 := cast(string)out_b[0..<r2.c_src.len];
-  #assert r2.ok && dst_st[0].out_len == 19234 && s2.count == 19234 && ECD_split_hash(s2) == 9325436144080038298;
+  #assert r2.ok && dst_st[0].out_len == 20451 && s2.count == 20451 && ECD_split_hash(s2) == 14391314417493327569;
   w_ov := w; w_ov.out_bytes = out_b[0..<32];
   #assert !ECD_emit_native_checks_c_plan(env, w_ov, 2, procs[..], chks[..], doms[..], evals[..], elbls[..]).ok;
   w_tc := w; w_tc.em_loop_scopes = lsc[0..<0];
@@ -1316,17 +1316,17 @@ ECD_emit_check_binary_c :: (
   w_exact_sp := w; w_exact_sp.span_a = spa[0..<5];
   rc1 := ECD_emit_check_binary_c(env, w_exact_sp, 4, false, ms[0..<0], mem[0..<0], meidx[..], procs[..], chks[..], doms[0..<0], evals[0..<0], elbls[0..<0], psp[0..<4]);
   sc1 := cast(string)out_b[0..<dst_st[0].out_len];
-  #assert rc1.ok && rc1.part_count == 4 && rc1.instance_c_bytes == 0 && sc1.count == 23124 && ECD_split_hash(sc1) == 10299001333851174394;
+  #assert rc1.ok && rc1.part_count == 4 && rc1.instance_c_bytes == 0 && sc1.count == 24341 && ECD_split_hash(sc1) == 9975850791055172701;
   #assert psp[0].off == 0 && psp[0].len > 0 && psp[1].off == psp[0].len && psp[1].len > 0;
-  #assert psp[2].off == psp[1].off + psp[1].len && psp[2].len > 0 && psp[3].off == psp[2].off + psp[2].len && psp[3].off + psp[3].len == 23124;
+  #assert psp[2].off == psp[1].off + psp[1].len && psp[2].len > 0 && psp[3].off == psp[2].off + psp[2].len && psp[3].off + psp[3].len == 24341;
 
   // Mutant single-part (req_parts = 0 -> 1, non_empty == 1 -> use_hdr == false!, mut_sites > mut_emitted!)
   mem2 := [2]u8.[99, 88];
   ms3 := [3]ECB_MutSite.[ECB_MutSite.{id = 0, node_id = 99, kind = 2}, ECB_MutSite.{id = 1, node_id = 25, kind = 2}, ECB_MutSite.{id = 2, node_id = 98, kind = 2}];
   rc2 := ECD_emit_check_binary_c(env, w, 0, true, ms3[..], mem2[..], meidx[..], procs[..], chks[..], doms[0..<0], evals[0..<0], elbls[0..<0], psp[0..<2]);
   sc2 := cast(string)out_b[0..<dst_st[0].out_len];
-  #assert rc2.ok && rc2.part_count == 2 && mem2[0] == 0 && mem2[1] == 1 && sc2.count == 39585;
-  #assert psp[0].off == 0 && psp[1].off == psp[0].len && psp[1].off + psp[1].len == 39585;
+  #assert rc2.ok && rc2.part_count == 2 && mem2[0] == 0 && mem2[1] == 1 && sc2.count == 42019;
+  #assert psp[0].off == 0 && psp[1].off == psp[0].len && psp[1].off + psp[1].len == 42019;
 
   // Guard edges: np > span_a.count, part_spans_out too small (0..3), out_b overflow
   w_sp := w; w_sp.span_a = spa[0..<4];
@@ -1459,7 +1459,15 @@ ECD_emit_check_binary_c :: (
   dst_st[0] = ECD_State.{diag_count = 4, overflow = true};
   r_nc0 := ECD_emit_native_checks_c_plan(env, w, 2, nc_procs[..], chks_v[..], doms_v[..], evals_v[..], elbls_v[..]);
   s_nc0 := cast(string)out_b[0..<r_nc0.c_src.len];
-  #assert r_nc0.ok && r_nc0.instance_c_bytes == 0 && s_nc0.count == 26071 && ECD_split_hash(s_nc0) == 7077429397230968834;
+  #assert r_nc0.ok && r_nc0.instance_c_bytes == 0 && s_nc0.count == 27947 && ECD_split_hash(s_nc0) == 16554822751389830317;
+  // Also verify freestanding `fs_sm = true` transaction runtime omits malloc!
+  fs_out_b: [16384]u8;
+  fs_out := [1]ERT_Buf.[ERT_Buf.{bytes = fs_out_b[..]}];
+  fs_sc := [1]ERT_Buf.[ERT_Buf.{bytes = sc_b[..]}];
+  fs_ems := [1]ECB_State.[ECB_State.{transactions = true}];
+  fs_em := ECB_Emitter.{st = fs_ems[..]};
+  ECD_put_opt_runtimes_pre(fs_out[..], fs_sc[..], env, fs_em, true, true, false);
+  #assert ERT_find_from(cast(string)fs_out_b[0..<fs_out[0].len], "coax_heap_alloc_guarded", 0) < 0;
   env_no_en := env; env_no_en.enums = empty_i[0..<0];
   chks_empty0: [1]ECD_CheckEntry;
   cold0 := [4]int.[10, 14, 23, 26];
@@ -1577,7 +1585,7 @@ ECD_emit_check_binary_c :: (
   dst_st[0] = ECD_State.{diag_count = 3, overflow = true};
   rc_cold := ECD_emit_check_binary_c(env, w, 18, false, ms[0..<0], mem[0..<0], meidx[..], cold_only[..], chks_empty[0..<0], doms_v[0..<0], evals_v[0..<0], elbls_v[0..<0], psp[..]);
   s_cold := cast(string)out_b[0..<dst_st[0].out_len];
-  #assert rc_cold.ok && dst_st[0].diag_count == 0 && rc_cold.part_count == 2 && s_cold.count == 46533 && ECD_split_hash(s_cold) == 1093508089048161460;
+  #assert rc_cold.ok && dst_st[0].diag_count == 0 && rc_cold.part_count == 2 && s_cold.count == 50285 && ECD_split_hash(s_cold) == 1299717524595037992;
   w_tc := w; w_tc.em_loop_scopes = lsc[0..<0];
   #assert !ECD_emit_check_binary_c(env, w_tc, 2, false, ms[0..<0], mem[0..<0], meidx[..], cold_only[..], chks_empty[0..<0], doms_v[0..<0], evals_v[0..<0], elbls_v[0..<0], psp[..]).ok;
   w_tw := w; w_tw.int_a = ia[0..<0];

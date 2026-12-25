@@ -1,0 +1,8 @@
+// Leaf package @pkg_b requiring explicit transitive root grant via = ["pkg_a", "pkg_b"].
+#authority;
+
+pkg_b_checkpoint :: (inode: int, delta: s64) -> s64 #effects(traps, Clock, Fs) {
+  t := Clock.advance_ns(delta);
+  if !Fs.put_u32(inode, cast,trunc(u32)t) { return -1; }
+  return Clock.now_ns() + cast(s64)Fs.get_u32(inode);
+}

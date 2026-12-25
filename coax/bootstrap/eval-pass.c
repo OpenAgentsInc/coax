@@ -6,16 +6,16 @@ static const struct coax_source_range coax_source_ranges[] = {
   {2372,4430,1,0,"lib/compiler/eval/probe.coax"},
   {4431,11906,1,0,"lib/compiler/eval/core.coax"},
   {11907,15322,1,0,"lib/compiler/eval/state.coax"},
-  {15323,15817,1,0,"lib/compiler/ast-graph.coax"},
-  {15818,15950,1,0,"lib/compiler/eval.coax"},
-  {15951,17006,1,0,"lib/compiler/eval/memory.coax"},
-  {17007,17115,1,0,"lib/compiler/budget.coax"},
-  {17116,18059,1,0,"lib/compiler/eval/ops.coax"},
-  {18060,18268,1,0,"lib/compiler/strict-math.coax"},
-  {18269,20173,1,0,"lib/compiler/eval/shrink.coax"},
-  {20174,21966,1,0,"lib/compiler/eval/lend.coax"},
-  {21967,22169,1,0,"lib/compiler/check-domains.coax"},
-  {22170,22228,1,0,"lib/compiler/transaction-runtime.coax"},
+  {15323,15820,1,0,"lib/compiler/ast-graph.coax"},
+  {15821,15953,1,0,"lib/compiler/eval.coax"},
+  {15954,17009,1,0,"lib/compiler/eval/memory.coax"},
+  {17010,17118,1,0,"lib/compiler/budget.coax"},
+  {17119,18062,1,0,"lib/compiler/eval/ops.coax"},
+  {18063,18271,1,0,"lib/compiler/strict-math.coax"},
+  {18272,20176,1,0,"lib/compiler/eval/shrink.coax"},
+  {20177,21969,1,0,"lib/compiler/eval/lend.coax"},
+  {21970,22172,1,0,"lib/compiler/check-domains.coax"},
+  {22173,22231,1,0,"lib/compiler/transaction-runtime.coax"},
 };
 static const struct coax_source_range *coax_find_source(int line) {
   for (unsigned i=0;i<sizeof(coax_source_ranges)/sizeof(coax_source_ranges[0]);i++) if (line>=coax_source_ranges[i].first && line<=coax_source_ranges[i].last) return &coax_source_ranges[i];
@@ -44,16 +44,39 @@ typedef struct { const char *data; int64_t count; } coax_string;
 #define COAX_NORETURN [[noreturn]]
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define COAX_NORETURN _Noreturn
-#elif defined(__GNUC__)
+#elif defined(__GNUC__) || defined(__clang__)
 #define COAX_NORETURN __attribute__((noreturn))
 #else
 #define COAX_NORETURN
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define COAX_NO_HEAP_SCOPE() uint32_t coax_nh_g_ __attribute__((cleanup(coax_no_heap_cleanup))) = (++g_coax_no_heap_depth, 1u)
+#else
+#define COAX_NO_HEAP_SCOPE() ((void)0)
+#endif
+#ifndef COAX_BUF_GUARD_BYTES
+#define COAX_BUF_GUARD_BYTES 8u
 #endif
 
 COAX_NORETURN static void coax_trap(const char *what, int32_t line) {
   fflush(stdout);
   fprintf(stderr, "%s:%d: %s\n", coax_path_for(line), coax_line_for(line), what);
   abort();
+}
+static uint64_t g_coax_heap_allocs = 0;
+static uint32_t g_coax_no_heap_depth = 0;
+static inline void coax_no_heap_cleanup(uint32_t *g) { if (*g && g_coax_no_heap_depth > 0u) g_coax_no_heap_depth--; }
+COAX_NORETURN static void coax_budget_heap_fail(int32_t line) {
+  fprintf(stderr, "coax: error[E0959]: #budget(heap_allocs = 0) violated at C11 runtime (%s:%d, allocs=%llu)\n", coax_source_path, line, (unsigned long long)g_coax_heap_allocs);
+  _Exit(42);
+}
+static inline void *coax_heap_alloc_guarded(size_t n, int32_t line) {
+  g_coax_heap_allocs++;
+  if (g_coax_no_heap_depth > 0u) coax_budget_heap_fail(line);
+  return calloc(1u, n + COAX_BUF_GUARD_BYTES);
+}
+static inline void coax_drop_iter_list(void *head, size_t next_off, void (*drop_fn)(void *)) {
+  for (void *cur = head, *nxt; cur; cur = nxt) { nxt = *(void **)((unsigned char *)cur + next_off); if (drop_fn) drop_fn(cur); else free(cur); }
 }
 
 /* Checked arithmetic for every integer width. Debug builds call the
@@ -65,10 +88,10 @@ COAX_NORETURN static void coax_trap(const char *what, int32_t line) {
   static inline T coax_sub_##N(T a, T b, int32_t l) { T r; if (__builtin_sub_overflow(a, b, &r)) coax_trap("integer overflow in '-'", l); return r; } \
   static inline T coax_mul_##N(T a, T b, int32_t l) { T r; if (__builtin_mul_overflow(a, b, &r)) coax_trap("integer overflow in '*'", l); return r; } \
   static inline T coax_neg_##N(T a, int32_t l) { T r; if (__builtin_sub_overflow((T)0, a, &r)) coax_trap("integer overflow in unary '-'", l); return r; } \
-  static inline T coax_wadd_##N(T a, T b) { T r; __builtin_add_overflow(a, b, &r); return r; }         \
-  static inline T coax_wsub_##N(T a, T b) { T r; __builtin_sub_overflow(a, b, &r); return r; }         \
-  static inline T coax_wmul_##N(T a, T b) { T r; __builtin_mul_overflow(a, b, &r); return r; }         \
-  static inline T coax_wneg_##N(T a) { T r; __builtin_sub_overflow((T)0, a, &r); return r; }           \
+  static inline T coax_wadd_##N(T a, T b) { return (T)((uint64_t)a + (uint64_t)b); }                   \
+  static inline T coax_wsub_##N(T a, T b) { return (T)((uint64_t)a - (uint64_t)b); }                   \
+  static inline T coax_wmul_##N(T a, T b) { return (T)((uint64_t)a * (uint64_t)b); }                   \
+  static inline T coax_wneg_##N(T a) { return (T)(0u - (uint64_t)a); }                                 \
   static inline T coax_div_##N(T a, T b, int32_t l) {                                                   \
     if (b == 0) coax_trap("division by zero", l);                                                       \
     if (SIGNED && a == MIN && b == (T)-1) coax_trap("integer overflow in '/'", l);                      \
@@ -9899,7 +9922,7 @@ static _Bool coax_p_AG_type_has_placeholder(coax_rv_t_AG_Type l_types, coax_rv_t
   while (l_sp >= INT64_C(1))
   {
     l_sp = ((int64_t)((uint64_t)(l_sp) - (uint64_t)(INT64_C(1))));
-    int64_t l_at = (*coax_elem_v_s64(l_todo, l_sp, 15674));
+    int64_t l_at = (*coax_elem_v_s64(l_todo, l_sp, 15677));
     if ((l_at < INT64_C(1)) || (l_at >= (l_types).count))
     {
       return 1;
@@ -9918,13 +9941,13 @@ static _Bool coax_p_AG_type_has_placeholder(coax_rv_t_AG_Type l_types, coax_rv_t
     {
       return 1;
     }
-    if (((((l_r).kind == ((uint8_t)UINT64_C(8))) && ((l_r).decl >= INT64_C(1))) && ((l_r).decl < (l_nodes).count)) && coax_p_AG_has_flag(((*coax_elem_rv_t_AG_Node(l_nodes, (l_r).decl, 15681))).flags, UINT64_C(64)))
+    if (((((l_r).kind == ((uint8_t)UINT64_C(8))) && ((l_r).decl >= INT64_C(1))) && ((l_r).decl < (l_nodes).count)) && coax_p_AG_has_flag(((*coax_elem_rv_t_AG_Node(l_nodes, (l_r).decl, 15684))).flags, UINT64_C(64)))
     {
       return 1;
     }
     if (coax_p_AG_is_composite_kind((l_r).kind))
     {
-      (*coax_elem_v_s64(l_todo, l_sp, 15685)) = (l_r).elem;
+      (*coax_elem_v_s64(l_todo, l_sp, 15688)) = (l_r).elem;
       l_sp = ((int64_t)((uint64_t)(l_sp) + (uint64_t)(INT64_C(1))));
     }
     if ((l_r).kind == ((uint8_t)UINT64_C(14)))
@@ -9966,7 +9989,7 @@ static int64_t coax_p_AG_mark_emitted_composites(coax_v_t_AG_Type l_types, coax_
         if (!coax_p_AG_type_has_placeholder((coax_t1247 = l_types, ((coax_rv_t_AG_Type){coax_t1247.data, coax_t1247.count})), l_nodes, l_i, l_visited, l_todo))
         {
           (((l_types).data[(int64_t)(l_i)])).emitted_composite = 1;
-          l_emitted = coax_add_s64(l_emitted, INT64_C(1), 15713);
+          l_emitted = coax_add_s64(l_emitted, INT64_C(1), 15716);
         }
       }
     }
@@ -10024,7 +10047,7 @@ int64_t EV_shrink_s64(int64_t l_cur, coax_v_s64 l_out) {
     ((l_out).data[(int64_t)(l_n)]) = l_half;
     l_n = ((int64_t)((uint64_t)(l_n) + (uint64_t)(INT64_C(1))));
   }
-  int64_t l_step = (l_is_pos ? coax_sub_s64(l_cur, INT64_C(1), 15875) : coax_add_s64(l_cur, INT64_C(1), 15875));
+  int64_t l_step = (l_is_pos ? coax_sub_s64(l_cur, INT64_C(1), 15878) : coax_add_s64(l_cur, INT64_C(1), 15878));
   if (l_step != l_half)
   {
     ((l_out).data[(int64_t)(l_n)]) = l_step;
@@ -10095,14 +10118,14 @@ static uint64_t coax_p_EVM_snapshot_threshold(uint64_t l_slot_limit, uint32_t l_
   uint64_t l_hi = l_slot_limit;
   while (l_lo < l_hi)
   {
-    uint64_t l_mid = coax_add_u64(l_lo, ((uint64_t)((uint64_t)(((uint64_t)((uint64_t)(l_hi) - (uint64_t)(l_lo)))) / (uint64_t)(UINT64_C(2)))), 16072);
+    uint64_t l_mid = coax_add_u64(l_lo, ((uint64_t)((uint64_t)(((uint64_t)((uint64_t)(l_hi) - (uint64_t)(l_lo)))) / (uint64_t)(UINT64_C(2)))), 16075);
     if (coax_p_EVM_near_pct(l_mid, l_slot_limit, l_near_pct))
     {
       l_hi = l_mid;
     }
     else
     {
-      l_lo = coax_add_u64(l_mid, UINT64_C(1), 16076);
+      l_lo = coax_add_u64(l_mid, UINT64_C(1), 16079);
     }
   }
   return l_lo;
@@ -10117,7 +10140,7 @@ static _Bool coax_pr_EVM_admits_quietly(const coax_t_EVM_Mem * const l_m, uint64
   {
     return 0;
   }
-  uint64_t l_peak = coax_add_u64(l_m->slots, l_slots_wanted, 16085);
+  uint64_t l_peak = coax_add_u64(l_m->slots, l_slots_wanted, 16088);
   uint64_t l_thresh = ((l_m->snapshot_from != UINT64_C(0)) ? l_m->snapshot_from : coax_p_EVM_snapshot_threshold(l_m->slot_limit, l_m->near_pct));
   return ((l_peak <= l_m->peak_slots) || (l_peak < l_thresh));
 }
@@ -10135,23 +10158,23 @@ static void coax_p_EVM_holder_add(coax_v_t_EVM_Holder l_ht, coax_t_AG_Loc l_orig
     int64_t coax_hi1252 = (l_ht).count;
     for (int64_t l_step = coax_lo1252; l_step < coax_hi1252; l_step++)
     {
-      if (!((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16101))).used)
+      if (!((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16104))).used)
       {
-        (*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16102)) = ((coax_t_EVM_Holder){.used = 1, .origin = l_origin, .proc_id = l_proc_id, .slots = l_add_slots, .storages = l_add_storages});
+        (*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16105)) = ((coax_t_EVM_Holder){.used = 1, .origin = l_origin, .proc_id = l_proc_id, .slots = l_add_slots, .storages = l_add_storages});
         return;
       }
-      if ((((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16111))).origin).offset == (l_origin).offset)
+      if ((((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16114))).origin).offset == (l_origin).offset)
       {
-        ((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16112))).origin = l_origin;
-        if (((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16113))).proc_id == INT64_C(0))
+        ((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16115))).origin = l_origin;
+        if (((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16116))).proc_id == INT64_C(0))
         {
-          ((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16113))).proc_id = l_proc_id;
+          ((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16116))).proc_id = l_proc_id;
         }
-        ((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16114))).slots = coax_add_u64(((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16114))).slots, l_add_slots, 16114);
-        ((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16115))).storages = coax_add_u64(((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16115))).storages, l_add_storages, 16115);
+        ((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16117))).slots = coax_add_u64(((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16117))).slots, l_add_slots, 16117);
+        ((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16118))).storages = coax_add_u64(((*coax_elem_v_t_EVM_Holder(l_ht, l_idx, 16118))).storages, l_add_storages, 16118);
         return;
       }
-      l_idx = ((coax_add_s64(l_idx, INT64_C(1), 16118) == (l_ht).count) ? INT64_C(0) : coax_add_s64(l_idx, INT64_C(1), 16118));
+      l_idx = ((coax_add_s64(l_idx, INT64_C(1), 16121) == (l_ht).count) ? INT64_C(0) : coax_add_s64(l_idx, INT64_C(1), 16121));
     }
   }
 }
@@ -10194,9 +10217,9 @@ static int64_t coax_pr_EVM_holders(const coax_t_EVM_Mem * const l_m, coax_rv_t_E
   int64_t l_cur = l_m->live_head;
   while (l_cur >= INT64_C(1))
   {
-    coax_t_EVM_Storage l_s = (*coax_elem_rv_t_EVM_Storage(l_storages, l_cur, 16150));
-    uint64_t l_s_slots = coax_add_u64(((uint64_t)coax_cast_su((int64_t)((l_s).cap), UINT64_C(18446744073709551615), 16151)), ((l_s).stand_in ? (l_s).stand_slots : UINT64_C(0)), 16151);
-    uint64_t l_s_st = coax_add_u64(UINT64_C(1), ((l_s).stand_in ? (l_s).stand_storages : UINT64_C(0)), 16152);
+    coax_t_EVM_Storage l_s = (*coax_elem_rv_t_EVM_Storage(l_storages, l_cur, 16153));
+    uint64_t l_s_slots = coax_add_u64(((uint64_t)coax_cast_su((int64_t)((l_s).cap), UINT64_C(18446744073709551615), 16154)), ((l_s).stand_in ? (l_s).stand_slots : UINT64_C(0)), 16154);
+    uint64_t l_s_st = coax_add_u64(UINT64_C(1), ((l_s).stand_in ? (l_s).stand_storages : UINT64_C(0)), 16155);
     coax_p_EVM_holder_add(l_ht, (l_s).origin, (l_s).origin_proc, l_s_slots, l_s_st);
     l_cur = (l_s).live_next;
   }
@@ -10213,7 +10236,7 @@ static int64_t coax_pr_EVM_holders(const coax_t_EVM_Mem * const l_m, coax_rv_t_E
       }
       coax_t_EVM_Holder l_cand = ((l_ht).data[(int64_t)(l_i)]);
       int64_t l_pos = l_n;
-      while ((l_pos > INT64_C(0)) && coax_pr_EVM_holder_better((&l_cand), ((const coax_t_EVM_Holder[1]){(*coax_elem_v_t_EVM_Holder(l_out, ((int64_t)((uint64_t)(l_pos) - (uint64_t)(INT64_C(1)))), 16162))}), l_by_storages))
+      while ((l_pos > INT64_C(0)) && coax_pr_EVM_holder_better((&l_cand), ((const coax_t_EVM_Holder[1]){(*coax_elem_v_t_EVM_Holder(l_out, ((int64_t)((uint64_t)(l_pos) - (uint64_t)(INT64_C(1)))), 16165))}), l_by_storages))
       {
         if (l_pos < l_cap_out)
         {
@@ -10224,7 +10247,7 @@ static int64_t coax_pr_EVM_holders(const coax_t_EVM_Mem * const l_m, coax_rv_t_E
       }
       if (l_pos < l_cap_out)
       {
-        (*coax_elem_v_t_EVM_Holder(l_out, l_pos, 16167)) = l_cand;
+        (*coax_elem_v_t_EVM_Holder(l_out, l_pos, 16170)) = l_cand;
         if (l_n < l_cap_out)
         {
           l_n = ((int64_t)((uint64_t)(l_n) + (uint64_t)(INT64_C(1))));
@@ -10247,22 +10270,22 @@ static void coax_p_EVM_reset_peaks(coax_v_t_EVM_Mem l_m, coax_rv_t_EVM_Storage l
   coax_t_EVM_Mem coax_t1263;
   coax_v_t_EVM_Holder coax_t1264;
   uint64_t * coax_t1265;
-  coax_t1256 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16179))).peak_slots);
-  *coax_t1256 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16179))).slots;
-  coax_t1257 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16180))).peak_containers);
-  *coax_t1257 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16180))).containers;
-  coax_t1258 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16181))).string_peak_bytes);
-  *coax_t1258 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16181))).string_bytes;
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16182))).at_peak_count = INT64_C(0);
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16183))).at_failure_count = INT64_C(0);
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16184))).at_peak_slots = UINT64_C(0);
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16185))).snapshot_from = UINT64_C(0);
-  if (coax_t1259 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16186))).slots, coax_t1260 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16186))).slot_limit, coax_t1261 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16186))).near_pct, coax_p_EVM_near_pct(coax_t1259, coax_t1260, coax_t1261))
+  coax_t1256 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16182))).peak_slots);
+  *coax_t1256 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16182))).slots;
+  coax_t1257 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16183))).peak_containers);
+  *coax_t1257 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16183))).containers;
+  coax_t1258 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16184))).string_peak_bytes);
+  *coax_t1258 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16184))).string_bytes;
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16185))).at_peak_count = INT64_C(0);
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16186))).at_failure_count = INT64_C(0);
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16187))).at_peak_slots = UINT64_C(0);
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16188))).snapshot_from = UINT64_C(0);
+  if (coax_t1259 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16189))).slots, coax_t1260 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16189))).slot_limit, coax_t1261 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16189))).near_pct, coax_p_EVM_near_pct(coax_t1259, coax_t1260, coax_t1261))
   {
-    coax_t1262 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16187))).at_peak_count);
-    *coax_t1262 = (coax_t1263 = (*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16187)), coax_t1264 = coax_mkview_v_t_EVM_Holder((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16187))).at_peak).e, 5, 0, 5, 16187), coax_pr_EVM_holders((&coax_t1263), l_storages, l_ht, 0, UINT64_C(0), coax_t1264));
-    coax_t1265 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16188))).at_peak_slots);
-    *coax_t1265 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16188))).slots;
+    coax_t1262 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16190))).at_peak_count);
+    *coax_t1262 = (coax_t1263 = (*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16190)), coax_t1264 = coax_mkview_v_t_EVM_Holder((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16190))).at_peak).e, 5, 0, 5, 16190), coax_pr_EVM_holders((&coax_t1263), l_storages, l_ht, 0, UINT64_C(0), coax_t1264));
+    coax_t1265 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16191))).at_peak_slots);
+    *coax_t1265 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16191))).slots;
   }
 }
 
@@ -10285,65 +10308,65 @@ static _Bool coax_p_EVM_take_slots(coax_v_t_EVM_Mem l_m, coax_rv_t_EVM_Storage l
   coax_v_t_EVM_Holder coax_t1281;
   uint64_t * coax_t1282;
   uint64_t * coax_t1283;
-  if (!(coax_t1266 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16198))).slots, coax_t1267 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16198))).slot_limit, coax_p_EVM_admit(coax_t1266, l_n, coax_t1267)))
+  if (!(coax_t1266 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16201))).slots, coax_t1267 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16201))).slot_limit, coax_p_EVM_admit(coax_t1266, l_n, coax_t1267)))
   {
-    coax_t1268 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16199))).at_failure_count);
-    *coax_t1268 = (coax_t1269 = (*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16199)), coax_t1270 = coax_mkview_v_t_EVM_Holder((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16199))).at_failure).e, 5, 0, 5, 16199), coax_pr_EVM_holders((&coax_t1269), l_storages, l_ht, 0, l_n, coax_t1270));
+    coax_t1268 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16202))).at_failure_count);
+    *coax_t1268 = (coax_t1269 = (*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16202)), coax_t1270 = coax_mkview_v_t_EVM_Holder((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16202))).at_failure).e, 5, 0, 5, 16202), coax_pr_EVM_holders((&coax_t1269), l_storages, l_ht, 0, l_n, coax_t1270));
     return 0;
   }
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16202))).slots = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16202))).slots, l_n, 16202);
-  if (coax_t1271 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16203))).slots, coax_t1272 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16203))).peak_slots, (coax_t1271 > coax_t1272))
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16205))).slots = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16205))).slots, l_n, 16205);
+  if (coax_t1271 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16206))).slots, coax_t1272 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16206))).peak_slots, (coax_t1271 > coax_t1272))
   {
-    coax_t1273 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16204))).peak_slots);
-    *coax_t1273 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16204))).slots;
-    if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16205))).snapshot_from == UINT64_C(0))
+    coax_t1273 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16207))).peak_slots);
+    *coax_t1273 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16207))).slots;
+    if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16208))).snapshot_from == UINT64_C(0))
     {
-      coax_t1274 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16206))).snapshot_from);
-      *coax_t1274 = (coax_t1275 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16206))).slot_limit, coax_t1276 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16206))).near_pct, coax_p_EVM_snapshot_threshold(coax_t1275, coax_t1276));
+      coax_t1274 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16209))).snapshot_from);
+      *coax_t1274 = (coax_t1275 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16209))).slot_limit, coax_t1276 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16209))).near_pct, coax_p_EVM_snapshot_threshold(coax_t1275, coax_t1276));
     }
-    if (coax_t1277 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16208))).peak_slots, coax_t1278 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16208))).snapshot_from, (coax_t1277 >= coax_t1278))
+    if (coax_t1277 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16211))).peak_slots, coax_t1278 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16211))).snapshot_from, (coax_t1277 >= coax_t1278))
     {
-      coax_t1279 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16209))).at_peak_count);
-      *coax_t1279 = (coax_t1280 = (*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16209)), coax_t1281 = coax_mkview_v_t_EVM_Holder((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16209))).at_peak).e, 5, 0, 5, 16209), coax_pr_EVM_holders((&coax_t1280), l_storages, l_ht, 0, l_n, coax_t1281));
-      coax_t1282 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16210))).at_peak_slots);
-      *coax_t1282 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16210))).peak_slots;
-      uint64_t l_step = coax_p_EVM_max_u64(((uint64_t)((uint64_t)(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16211))).slot_limit) / (uint64_t)(UINT64_C(32)))), UINT64_C(1));
-      coax_t1283 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16212))).snapshot_from);
-      *coax_t1283 = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16212))).peak_slots, l_step, 16212);
+      coax_t1279 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16212))).at_peak_count);
+      *coax_t1279 = (coax_t1280 = (*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16212)), coax_t1281 = coax_mkview_v_t_EVM_Holder((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16212))).at_peak).e, 5, 0, 5, 16212), coax_pr_EVM_holders((&coax_t1280), l_storages, l_ht, 0, l_n, coax_t1281));
+      coax_t1282 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16213))).at_peak_slots);
+      *coax_t1282 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16213))).peak_slots;
+      uint64_t l_step = coax_p_EVM_max_u64(((uint64_t)((uint64_t)(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16214))).slot_limit) / (uint64_t)(UINT64_C(32)))), UINT64_C(1));
+      coax_t1283 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16215))).snapshot_from);
+      *coax_t1283 = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16215))).peak_slots, l_step, 16215);
     }
   }
   return 1;
 }
 
 static void coax_p_EVM_link_live(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_storages, int64_t l_sid) {
-  int64_t l_head = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16219))).live_head;
-  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16220))).live_next = l_head;
+  int64_t l_head = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16222))).live_head;
+  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16223))).live_next = l_head;
   if (l_head >= INT64_C(1))
   {
-    ((*coax_elem_v_t_EVM_Storage(l_storages, l_head, 16221))).live_prev = l_sid;
+    ((*coax_elem_v_t_EVM_Storage(l_storages, l_head, 16224))).live_prev = l_sid;
   }
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16222))).live_head = l_sid;
-  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16223))).linked = 1;
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16224))).live_count = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16224))).live_count, UINT64_C(1), 16224);
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16225))).live_head = l_sid;
+  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16226))).linked = 1;
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16227))).live_count = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16227))).live_count, UINT64_C(1), 16227);
 }
 
 static int64_t coax_p_EVM_alloc_storage_node(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_storages) {
   int64_t * coax_t1284;
   int64_t * coax_t1285;
-  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16228))).free_storage_head >= INT64_C(1))
+  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16231))).free_storage_head >= INT64_C(1))
   {
-    int64_t l_sid = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16229))).free_storage_head;
-    coax_t1284 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16230))).free_storage_head);
-    *coax_t1284 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16230))).pending_next;
+    int64_t l_sid = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16232))).free_storage_head;
+    coax_t1284 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16233))).free_storage_head);
+    *coax_t1284 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16233))).pending_next;
     return l_sid;
   }
-  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16233))).storage_bump >= (l_storages).count)
+  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16236))).storage_bump >= (l_storages).count)
   {
     return INT64_C(0);
   }
-  int64_t l_sid = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16234))).storage_bump;
-  coax_t1285 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16235))).storage_bump);
-  *coax_t1285 = coax_add_s64(l_sid, INT64_C(1), 16235);
+  int64_t l_sid = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16237))).storage_bump;
+  coax_t1285 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16238))).storage_bump);
+  *coax_t1285 = coax_add_s64(l_sid, INT64_C(1), 16238);
   return l_sid;
 }
 
@@ -10358,10 +10381,10 @@ static int64_t coax_p_EVM_new_storage(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage
   uint64_t * coax_t1293;
   uint64_t coax_t1294;
   uint64_t coax_t1295;
-  if (!(coax_t1286 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16246))).containers, coax_t1287 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16246))).container_limit, coax_p_EVM_admit(coax_t1286, UINT64_C(1), coax_t1287)))
+  if (!(coax_t1286 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16249))).containers, coax_t1287 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16249))).container_limit, coax_p_EVM_admit(coax_t1286, UINT64_C(1), coax_t1287)))
   {
-    coax_t1288 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16247))).at_failure_count);
-    *coax_t1288 = (coax_t1289 = (*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16247)), coax_t1290 = (coax_t1291 = l_storages, ((coax_rv_t_EVM_Storage){coax_t1291.data, coax_t1291.count})), coax_t1292 = coax_mkview_v_t_EVM_Holder((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16247))).at_failure).e, 5, 0, 5, 16247), coax_pr_EVM_holders((&coax_t1289), coax_t1290, l_ht, 1, UINT64_C(1), coax_t1292));
+    coax_t1288 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16250))).at_failure_count);
+    *coax_t1288 = (coax_t1289 = (*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16250)), coax_t1290 = (coax_t1291 = l_storages, ((coax_rv_t_EVM_Storage){coax_t1291.data, coax_t1291.count})), coax_t1292 = coax_mkview_v_t_EVM_Holder((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16250))).at_failure).e, 5, 0, 5, 16250), coax_pr_EVM_holders((&coax_t1289), coax_t1290, l_ht, 1, UINT64_C(1), coax_t1292));
     return INT64_C(-4);
   }
   int64_t l_sid = coax_p_EVM_alloc_storage_node(l_m, l_storages);
@@ -10369,10 +10392,10 @@ static int64_t coax_p_EVM_new_storage(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage
   {
     return INT64_C(-6);
   }
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16252))).containers = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16252))).containers, UINT64_C(1), 16252);
-  coax_t1293 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16253))).peak_containers);
-  *coax_t1293 = (coax_t1294 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16253))).peak_containers, coax_t1295 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16253))).containers, coax_p_EVM_max_u64(coax_t1294, coax_t1295));
-  (*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16254)) = ((coax_t_EVM_Storage){.rc = INT64_C(1), .origin = l_origin, .origin_proc = l_origin_proc});
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16255))).containers = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16255))).containers, UINT64_C(1), 16255);
+  coax_t1293 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16256))).peak_containers);
+  *coax_t1293 = (coax_t1294 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16256))).peak_containers, coax_t1295 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16256))).containers, coax_p_EVM_max_u64(coax_t1294, coax_t1295));
+  (*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16257)) = ((coax_t_EVM_Storage){.rc = INT64_C(1), .origin = l_origin, .origin_proc = l_origin_proc});
   coax_p_EVM_link_live(l_m, l_storages, l_sid);
   return l_sid;
 }
@@ -10392,10 +10415,10 @@ static int64_t coax_p_EVM_stand_in(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_
   {
     return INT64_C(-6);
   }
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16271))).containers = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16271))).containers, l_shape_storages, 16271);
-  coax_t1296 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16272))).peak_containers);
-  *coax_t1296 = (coax_t1297 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16272))).peak_containers, coax_t1298 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16272))).containers, coax_p_EVM_max_u64(coax_t1297, coax_t1298));
-  coax_t1299 = &((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16273)));
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16274))).containers = coax_add_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16274))).containers, l_shape_storages, 16274);
+  coax_t1296 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16275))).peak_containers);
+  *coax_t1296 = (coax_t1297 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16275))).peak_containers, coax_t1298 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16275))).containers, coax_p_EVM_max_u64(coax_t1297, coax_t1298));
+  coax_t1299 = &((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16276)));
   *coax_t1299 = ((coax_t_EVM_Storage){.rc = INT64_C(1), .stand_in = 1, .stand_slots = l_shape_slots, .stand_storages = ((uint64_t)((uint64_t)(l_shape_storages) - (uint64_t)(UINT64_C(1)))), .origin = l_origin, .origin_proc = l_origin_proc});
   coax_p_EVM_link_live(l_m, l_storages, l_sid);
   (void)(coax_p_EVM_take_slots(l_m, (coax_t1300 = l_storages, ((coax_rv_t_EVM_Storage){coax_t1300.data, coax_t1300.count})), l_ht, l_shape_slots));
@@ -10408,29 +10431,29 @@ static int64_t coax_p_EVM_alloc_slots_raw(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Val
   int64_t coax_t1303;
   int64_t * coax_t1304;
   int64_t l_prev = INT64_C(-1);
-  int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16288))).free_slot_head;
+  int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16291))).free_slot_head;
   int64_t l_probes = INT64_C(0);
   while ((l_cur >= INT64_C(0)) && (l_probes < INT64_C(16)))
   {
-    int64_t l_rcap = ((*coax_elem_v_t_EVM_Val(l_slots_buf, l_cur, 16291))).count;
-    int64_t l_nxt = ((*coax_elem_v_t_EVM_Val(l_slots_buf, l_cur, 16292))).offset;
+    int64_t l_rcap = ((*coax_elem_v_t_EVM_Val(l_slots_buf, l_cur, 16294))).count;
+    int64_t l_nxt = ((*coax_elem_v_t_EVM_Val(l_slots_buf, l_cur, 16295))).offset;
     if (l_rcap >= l_cap)
     {
       if (l_prev < INT64_C(0))
       {
-        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16294))).free_slot_head = l_nxt;
+        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16297))).free_slot_head = l_nxt;
       }
       else
       {
-        ((*coax_elem_v_t_EVM_Val(l_slots_buf, l_prev, 16294))).offset = l_nxt;
+        ((*coax_elem_v_t_EVM_Val(l_slots_buf, l_prev, 16297))).offset = l_nxt;
       }
-      int64_t l_rem = coax_sub_s64(l_rcap, l_cap, 16295);
+      int64_t l_rem = coax_sub_s64(l_rcap, l_cap, 16298);
       if (l_rem > INT64_C(0))
       {
-        int64_t l_tail = coax_add_s64(l_cur, l_cap, 16297);
-        coax_t1301 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, l_tail, 16298)));
-        *coax_t1301 = ((coax_t_EVM_Val){.offset = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16298))).free_slot_head, .count = l_rem});
-        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16299))).free_slot_head = l_tail;
+        int64_t l_tail = coax_add_s64(l_cur, l_cap, 16300);
+        coax_t1301 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, l_tail, 16301)));
+        *coax_t1301 = ((coax_t_EVM_Val){.offset = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16301))).free_slot_head, .count = l_rem});
+        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16302))).free_slot_head = l_tail;
       }
       return l_cur;
     }
@@ -10438,13 +10461,13 @@ static int64_t coax_p_EVM_alloc_slots_raw(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Val
     l_cur = l_nxt;
     l_probes = ((int64_t)((uint64_t)(l_probes) + (uint64_t)(INT64_C(1))));
   }
-  if (coax_t1302 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16307))).slot_bump, coax_t1303 = coax_sub_s64((l_slots_buf).count, l_cap, 16307), (coax_t1302 > coax_t1303))
+  if (coax_t1302 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16310))).slot_bump, coax_t1303 = coax_sub_s64((l_slots_buf).count, l_cap, 16310), (coax_t1302 > coax_t1303))
   {
     return INT64_C(-1);
   }
-  int64_t l_off = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16308))).slot_bump;
-  coax_t1304 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16309))).slot_bump);
-  *coax_t1304 = coax_add_s64(l_off, l_cap, 16309);
+  int64_t l_off = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16311))).slot_bump;
+  coax_t1304 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16312))).slot_bump);
+  *coax_t1304 = coax_add_s64(l_off, l_cap, 16312);
   return l_off;
 }
 
@@ -10454,30 +10477,30 @@ static void coax_p_EVM_free_slots_raw(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Val l_s
   int64_t coax_t1307;
   int64_t coax_t1308;
   coax_t_EVM_Val * coax_t1309;
-  coax_t1305 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16314))).slots);
-  coax_t1306 = ((uint64_t)coax_cast_su((int64_t)(l_cap), UINT64_C(18446744073709551615), 16314));
-  (*coax_t1305) = coax_sub_u64((*coax_t1305), coax_t1306, 16314);
-  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16315))).slots == UINT64_C(0))
+  coax_t1305 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16317))).slots);
+  coax_t1306 = ((uint64_t)coax_cast_su((int64_t)(l_cap), UINT64_C(18446744073709551615), 16317));
+  (*coax_t1305) = coax_sub_u64((*coax_t1305), coax_t1306, 16317);
+  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16318))).slots == UINT64_C(0))
   {
-    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16316))).slot_bump = INT64_C(0);
-    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16317))).free_slot_head = INT64_C(-1);
+    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16319))).slot_bump = INT64_C(0);
+    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16320))).free_slot_head = INT64_C(-1);
     return;
   }
-  if (coax_t1307 = coax_add_s64(l_off, l_cap, 16320), coax_t1308 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16320))).slot_bump, (coax_t1307 == coax_t1308))
+  if (coax_t1307 = coax_add_s64(l_off, l_cap, 16323), coax_t1308 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16323))).slot_bump, (coax_t1307 == coax_t1308))
   {
-    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16321))).slot_bump = l_off;
+    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16324))).slot_bump = l_off;
     return;
   }
-  coax_t1309 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, l_off, 16324)));
-  *coax_t1309 = ((coax_t_EVM_Val){.offset = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16324))).free_slot_head, .count = l_cap});
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16325))).free_slot_head = l_off;
+  coax_t1309 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, l_off, 16327)));
+  *coax_t1309 = ((coax_t_EVM_Val){.offset = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16327))).free_slot_head, .count = l_cap});
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16328))).free_slot_head = l_off;
 }
 
 static void coax_p_EVM_push_free_str(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Str l_strs, int64_t l_sid) {
   coax_t_EVM_Str * coax_t1310;
-  coax_t1310 = &((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16333)));
-  *coax_t1310 = ((coax_t_EVM_Str){.next_free = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16333))).free_str_head});
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16334))).free_str_head = l_sid;
+  coax_t1310 = &((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16336)));
+  *coax_t1310 = ((coax_t_EVM_Str){.next_free = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16336))).free_str_head});
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16337))).free_str_head = l_sid;
 }
 
 static void coax_p_EVM_dec_str(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Str l_strs, int64_t l_sid) {
@@ -10493,47 +10516,47 @@ static void coax_p_EVM_dec_str(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Str l_strs, in
   {
     return;
   }
-  if (((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16339))).rc <= INT64_C(0))
+  if (((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16342))).rc <= INT64_C(0))
   {
     return;
   }
-  ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16340))).rc = coax_sub_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16340))).rc, INT64_C(1), 16340);
-  if (((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16341))).rc > INT64_C(0))
+  ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16343))).rc = coax_sub_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16343))).rc, INT64_C(1), 16343);
+  if (((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16344))).rc > INT64_C(0))
   {
     return;
   }
-  coax_t1311 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16342))).string_bytes);
-  coax_t1312 = ((uint64_t)coax_cast_su((int64_t)(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16342))).len), UINT64_C(18446744073709551615), 16342));
-  (*coax_t1311) = coax_sub_u64((*coax_t1311), coax_t1312, 16342);
-  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16343))).string_bytes == UINT64_C(0))
+  coax_t1311 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16345))).string_bytes);
+  coax_t1312 = ((uint64_t)coax_cast_su((int64_t)(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16345))).len), UINT64_C(18446744073709551615), 16345));
+  (*coax_t1311) = coax_sub_u64((*coax_t1311), coax_t1312, 16345);
+  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16346))).string_bytes == UINT64_C(0))
   {
-    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16344))).str_byte_bump = INT64_C(0);
-    int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16345))).free_sized_str_head;
+    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16347))).str_byte_bump = INT64_C(0);
+    int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16348))).free_sized_str_head;
     while (l_cur >= INT64_C(1))
     {
-      int64_t l_nxt = ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16347))).next_free;
+      int64_t l_nxt = ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16350))).next_free;
       coax_p_EVM_push_free_str(l_m, l_strs, l_cur);
       l_cur = l_nxt;
     }
-    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16351))).free_sized_str_head = INT64_C(0);
+    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16354))).free_sized_str_head = INT64_C(0);
     coax_p_EVM_push_free_str(l_m, l_strs, l_sid);
     return;
   }
-  if (coax_t1313 = (coax_t1314 = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16355))).off, coax_t1315 = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16355))).cap, coax_add_s64(coax_t1314, coax_t1315, 16355)), coax_t1316 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16355))).str_byte_bump, (coax_t1313 == coax_t1316))
+  if (coax_t1313 = (coax_t1314 = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16358))).off, coax_t1315 = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16358))).cap, coax_add_s64(coax_t1314, coax_t1315, 16358)), coax_t1316 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16358))).str_byte_bump, (coax_t1313 == coax_t1316))
   {
-    coax_t1317 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16356))).str_byte_bump);
-    *coax_t1317 = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16356))).off;
+    coax_t1317 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16359))).str_byte_bump);
+    *coax_t1317 = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16359))).off;
     coax_p_EVM_push_free_str(l_m, l_strs, l_sid);
     return;
   }
-  if (((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16360))).cap == INT64_C(0))
+  if (((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16363))).cap == INT64_C(0))
   {
     coax_p_EVM_push_free_str(l_m, l_strs, l_sid);
     return;
   }
-  coax_t1318 = &(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16364))).next_free);
-  *coax_t1318 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16364))).free_sized_str_head;
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16365))).free_sized_str_head = l_sid;
+  coax_t1318 = &(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16367))).next_free);
+  *coax_t1318 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16367))).free_sized_str_head;
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16368))).free_sized_str_head = l_sid;
 }
 
 static int64_t coax_p_EVM_new_str(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Str l_strs, coax_v_u8 l_str_bytes, int64_t l_n) {
@@ -10559,39 +10582,39 @@ static int64_t coax_p_EVM_new_str(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Str l_strs,
   {
     return INT64_C(-6);
   }
-  if (!(coax_t1319 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16370))).string_bytes, coax_t1320 = ((uint64_t)(l_n)), coax_t1321 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16370))).string_limit, coax_p_EVM_admit(coax_t1319, coax_t1320, coax_t1321)))
+  if (!(coax_t1319 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16373))).string_bytes, coax_t1320 = ((uint64_t)(l_n)), coax_t1321 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16373))).string_limit, coax_p_EVM_admit(coax_t1319, coax_t1320, coax_t1321)))
   {
     return INT64_C(-5);
   }
   int64_t l_prev = INT64_C(0);
-  int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16374))).free_sized_str_head;
+  int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16377))).free_sized_str_head;
   while ((l_cur >= INT64_C(1)) && (l_n > INT64_C(0)))
   {
-    int64_t l_nxt = ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16376))).next_free;
-    if (((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16377))).cap >= l_n)
+    int64_t l_nxt = ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16379))).next_free;
+    if (((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16380))).cap >= l_n)
     {
       if (l_prev == INT64_C(0))
       {
-        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16378))).free_sized_str_head = l_nxt;
+        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16381))).free_sized_str_head = l_nxt;
       }
       else
       {
-        ((*coax_elem_v_t_EVM_Str(l_strs, l_prev, 16378))).next_free = l_nxt;
+        ((*coax_elem_v_t_EVM_Str(l_strs, l_prev, 16381))).next_free = l_nxt;
       }
-      coax_t1322 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16379))).string_bytes);
+      coax_t1322 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16382))).string_bytes);
       coax_t1323 = ((uint64_t)(l_n));
-      (*coax_t1322) = coax_add_u64((*coax_t1322), coax_t1323, 16379);
-      coax_t1324 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16380))).string_peak_bytes);
-      *coax_t1324 = (coax_t1325 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16380))).string_peak_bytes, coax_t1326 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16380))).string_bytes, coax_p_EVM_max_u64(coax_t1325, coax_t1326));
-      ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16381))).rc = INT64_C(1);
-      ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16382))).len = l_n;
-      ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16383))).next_free = INT64_C(0);
+      (*coax_t1322) = coax_add_u64((*coax_t1322), coax_t1323, 16382);
+      coax_t1324 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16383))).string_peak_bytes);
+      *coax_t1324 = (coax_t1325 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16383))).string_peak_bytes, coax_t1326 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16383))).string_bytes, coax_p_EVM_max_u64(coax_t1325, coax_t1326));
+      ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16384))).rc = INT64_C(1);
+      ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16385))).len = l_n;
+      ((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16386))).next_free = INT64_C(0);
       {
         int64_t coax_lo1327 = INT64_C(0);
         int64_t coax_hi1327 = l_n;
         for (int64_t l_i = coax_lo1327; l_i < coax_hi1327; l_i++)
         {
-          (*coax_elem_v_u8(l_str_bytes, coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16384))).off, l_i, 16384), 16384)) = ((uint8_t)UINT64_C(0));
+          (*coax_elem_v_u8(l_str_bytes, coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_cur, 16387))).off, l_i, 16387), 16387)) = ((uint8_t)UINT64_C(0));
         }
       }
       return l_cur;
@@ -10599,40 +10622,40 @@ static int64_t coax_p_EVM_new_str(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Str l_strs,
     l_prev = l_cur;
     l_cur = l_nxt;
   }
-  if (coax_t1328 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16390))).str_byte_bump, coax_t1329 = ((int64_t)((uint64_t)((l_str_bytes).count) - (uint64_t)(l_n))), (coax_t1328 > coax_t1329))
+  if (coax_t1328 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16393))).str_byte_bump, coax_t1329 = ((int64_t)((uint64_t)((l_str_bytes).count) - (uint64_t)(l_n))), (coax_t1328 > coax_t1329))
   {
     return INT64_C(-6);
   }
-  if ((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16391))).free_str_head < INT64_C(1)) && (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16391))).str_bump >= (l_strs).count))
+  if ((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16394))).free_str_head < INT64_C(1)) && (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16394))).str_bump >= (l_strs).count))
   {
     return INT64_C(-6);
   }
-  int64_t l_sid = ((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16392))).free_str_head >= INT64_C(1)) ? ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16392))).free_str_head : ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16392))).str_bump);
-  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16393))).free_str_head >= INT64_C(1))
+  int64_t l_sid = ((((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16395))).free_str_head >= INT64_C(1)) ? ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16395))).free_str_head : ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16395))).str_bump);
+  if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16396))).free_str_head >= INT64_C(1))
   {
-    coax_t1330 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16394))).free_str_head);
-    *coax_t1330 = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16394))).next_free;
+    coax_t1330 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16397))).free_str_head);
+    *coax_t1330 = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16397))).next_free;
   }
   else
   {
-    coax_t1331 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16396))).str_bump);
-    *coax_t1331 = coax_add_s64(l_sid, INT64_C(1), 16396);
+    coax_t1331 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16399))).str_bump);
+    *coax_t1331 = coax_add_s64(l_sid, INT64_C(1), 16399);
   }
-  int64_t l_off = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16398))).str_byte_bump;
-  coax_t1332 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16399))).str_byte_bump);
-  *coax_t1332 = coax_add_s64(l_off, l_n, 16399);
-  coax_t1333 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16400))).string_bytes);
+  int64_t l_off = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16401))).str_byte_bump;
+  coax_t1332 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16402))).str_byte_bump);
+  *coax_t1332 = coax_add_s64(l_off, l_n, 16402);
+  coax_t1333 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16403))).string_bytes);
   coax_t1334 = ((uint64_t)(l_n));
-  (*coax_t1333) = coax_add_u64((*coax_t1333), coax_t1334, 16400);
-  coax_t1335 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16401))).string_peak_bytes);
-  *coax_t1335 = (coax_t1336 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16401))).string_peak_bytes, coax_t1337 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16401))).string_bytes, coax_p_EVM_max_u64(coax_t1336, coax_t1337));
-  (*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16402)) = ((coax_t_EVM_Str){.rc = INT64_C(1), .off = l_off, .len = l_n, .cap = l_n});
+  (*coax_t1333) = coax_add_u64((*coax_t1333), coax_t1334, 16403);
+  coax_t1335 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16404))).string_peak_bytes);
+  *coax_t1335 = (coax_t1336 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16404))).string_peak_bytes, coax_t1337 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16404))).string_bytes, coax_p_EVM_max_u64(coax_t1336, coax_t1337));
+  (*coax_elem_v_t_EVM_Str(l_strs, l_sid, 16405)) = ((coax_t_EVM_Str){.rc = INT64_C(1), .off = l_off, .len = l_n, .cap = l_n});
   {
     int64_t coax_lo1338 = INT64_C(0);
     int64_t coax_hi1338 = l_n;
     for (int64_t l_i = coax_lo1338; l_i < coax_hi1338; l_i++)
     {
-      (*coax_elem_v_u8(l_str_bytes, coax_add_s64(l_off, l_i, 16403), 16403)) = ((uint8_t)UINT64_C(0));
+      (*coax_elem_v_u8(l_str_bytes, coax_add_s64(l_off, l_i, 16406), 16406)) = ((uint8_t)UINT64_C(0));
     }
   }
   return l_sid;
@@ -10641,18 +10664,18 @@ static int64_t coax_p_EVM_new_str(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Str l_strs,
 static void coax_p_EVM_inc_storage(coax_v_t_EVM_Storage l_storages, int64_t l_sid) {
   if (l_sid >= INT64_C(1))
   {
-    ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16408))).rc = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16408))).rc, INT64_C(1), 16408);
+    ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16411))).rc = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16411))).rc, INT64_C(1), 16411);
   }
 }
 
 static void coax_pr_EVM_inc_val(coax_v_t_EVM_Storage l_storages, coax_v_t_EVM_Str l_strs, const coax_t_EVM_Val * const l_v) {
   if (l_v->agg_id >= INT64_C(1))
   {
-    ((*coax_elem_v_t_EVM_Storage(l_storages, l_v->agg_id, 16412))).rc = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_v->agg_id, 16412))).rc, INT64_C(1), 16412);
+    ((*coax_elem_v_t_EVM_Storage(l_storages, l_v->agg_id, 16415))).rc = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_v->agg_id, 16415))).rc, INT64_C(1), 16415);
   }
   if (l_v->str_id >= INT64_C(1))
   {
-    ((*coax_elem_v_t_EVM_Str(l_strs, l_v->str_id, 16413))).rc = coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_v->str_id, 16413))).rc, INT64_C(1), 16413);
+    ((*coax_elem_v_t_EVM_Str(l_strs, l_v->str_id, 16416))).rc = coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_v->str_id, 16416))).rc, INT64_C(1), 16416);
   }
 }
 static void coax_p_EVM_inc_val(coax_v_t_EVM_Storage l_storages, coax_v_t_EVM_Str l_strs, coax_t_EVM_Val l_v) { coax_pr_EVM_inc_val(l_storages, l_strs, &l_v); }
@@ -10671,86 +10694,86 @@ static void coax_p_EVM_dec_storage(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_
   {
     return;
   }
-  if (((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16424))).rc <= INT64_C(0))
+  if (((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16427))).rc <= INT64_C(0))
   {
     return;
   }
-  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16425))).rc = coax_sub_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16425))).rc, INT64_C(1), 16425);
-  if (((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16426))).rc > INT64_C(0))
+  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16428))).rc = coax_sub_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16428))).rc, INT64_C(1), 16428);
+  if (((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16429))).rc > INT64_C(0))
   {
     return;
   }
-  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16427))).pending_head = l_sid;
-  while (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16428))).pending_head >= INT64_C(1))
+  ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16430))).pending_head = l_sid;
+  while (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16431))).pending_head >= INT64_C(1))
   {
-    int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16429))).pending_head;
-    coax_t1339 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16430))).pending_head);
-    *coax_t1339 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16430))).pending_next;
-    if (((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16431))).linked)
+    int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16432))).pending_head;
+    coax_t1339 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16433))).pending_head);
+    *coax_t1339 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16433))).pending_next;
+    if (((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16434))).linked)
     {
-      int64_t l_prev = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16432))).live_prev;
-      int64_t l_nxt = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16433))).live_next;
+      int64_t l_prev = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16435))).live_prev;
+      int64_t l_nxt = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16436))).live_next;
       if (l_prev >= INT64_C(1))
       {
-        ((*coax_elem_v_t_EVM_Storage(l_storages, l_prev, 16434))).live_next = l_nxt;
+        ((*coax_elem_v_t_EVM_Storage(l_storages, l_prev, 16437))).live_next = l_nxt;
       }
       else
       {
-        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16434))).live_head = l_nxt;
+        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16437))).live_head = l_nxt;
       }
       if (l_nxt >= INT64_C(1))
       {
-        ((*coax_elem_v_t_EVM_Storage(l_storages, l_nxt, 16435))).live_prev = l_prev;
+        ((*coax_elem_v_t_EVM_Storage(l_storages, l_nxt, 16438))).live_prev = l_prev;
       }
-      ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16436))).live_count = coax_sub_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16436))).live_count, UINT64_C(1), 16436);
+      ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16439))).live_count = coax_sub_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16439))).live_count, UINT64_C(1), 16439);
     }
     {
       int64_t coax_lo1340 = INT64_C(0);
-      int64_t coax_hi1340 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16438))).len;
+      int64_t coax_hi1340 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16441))).len;
       for (int64_t l_i = coax_lo1340; l_i < coax_hi1340; l_i++)
       {
-        coax_t_EVM_Val l_ev = (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16439))).off, l_i, 16439), 16439));
+        coax_t_EVM_Val l_ev = (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16442))).off, l_i, 16442), 16442));
         if ((l_ev).str_id >= INT64_C(1))
         {
           coax_p_EVM_dec_str(l_m, l_strs, (l_ev).str_id);
         }
         if ((l_ev).agg_id >= INT64_C(1))
         {
-          ((*coax_elem_v_t_EVM_Storage(l_storages, (l_ev).agg_id, 16442))).rc = coax_sub_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_ev).agg_id, 16442))).rc, INT64_C(1), 16442);
-          if (((*coax_elem_v_t_EVM_Storage(l_storages, (l_ev).agg_id, 16443))).rc == INT64_C(0))
+          ((*coax_elem_v_t_EVM_Storage(l_storages, (l_ev).agg_id, 16445))).rc = coax_sub_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_ev).agg_id, 16445))).rc, INT64_C(1), 16445);
+          if (((*coax_elem_v_t_EVM_Storage(l_storages, (l_ev).agg_id, 16446))).rc == INT64_C(0))
           {
-            coax_t1341 = &(((*coax_elem_v_t_EVM_Storage(l_storages, (l_ev).agg_id, 16444))).pending_next);
-            *coax_t1341 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16444))).pending_head;
-            ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16445))).pending_head = (l_ev).agg_id;
+            coax_t1341 = &(((*coax_elem_v_t_EVM_Storage(l_storages, (l_ev).agg_id, 16447))).pending_next);
+            *coax_t1341 = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16447))).pending_head;
+            ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16448))).pending_head = (l_ev).agg_id;
           }
         }
       }
     }
-    if (((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16449))).stand_in)
+    if (((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16452))).stand_in)
     {
-      coax_t1342 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16450))).slots);
-      coax_t1343 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16450))).stand_slots;
-      (*coax_t1342) = coax_sub_u64((*coax_t1342), coax_t1343, 16450);
-      if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16451))).slots == UINT64_C(0))
+      coax_t1342 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16453))).slots);
+      coax_t1343 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16453))).stand_slots;
+      (*coax_t1342) = coax_sub_u64((*coax_t1342), coax_t1343, 16453);
+      if (((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16454))).slots == UINT64_C(0))
       {
-        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16452))).slot_bump = INT64_C(0);
-        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16453))).free_slot_head = INT64_C(-1);
+        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16455))).slot_bump = INT64_C(0);
+        ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16456))).free_slot_head = INT64_C(-1);
       }
-      coax_t1344 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16455))).containers);
-      coax_t1345 = coax_add_u64(UINT64_C(1), ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16455))).stand_storages, 16455);
-      (*coax_t1344) = coax_sub_u64((*coax_t1344), coax_t1345, 16455);
+      coax_t1344 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16458))).containers);
+      coax_t1345 = coax_add_u64(UINT64_C(1), ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16458))).stand_storages, 16458);
+      (*coax_t1344) = coax_sub_u64((*coax_t1344), coax_t1345, 16458);
     }
     else
     {
-      if (((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16457))).cap > INT64_C(0))
+      if (((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16460))).cap > INT64_C(0))
       {
-        (coax_t1346 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16458))).off, coax_t1347 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16458))).cap, coax_p_EVM_free_slots_raw(l_m, l_slots_buf, coax_t1346, coax_t1347));
+        (coax_t1346 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16461))).off, coax_t1347 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16461))).cap, coax_p_EVM_free_slots_raw(l_m, l_slots_buf, coax_t1346, coax_t1347));
       }
-      ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16460))).containers = coax_sub_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16460))).containers, UINT64_C(1), 16460);
+      ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16463))).containers = coax_sub_u64(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16463))).containers, UINT64_C(1), 16463);
     }
-    coax_t1348 = &((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16462)));
-    *coax_t1348 = ((coax_t_EVM_Storage){.pending_next = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16462))).free_storage_head});
-    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16463))).free_storage_head = l_cur;
+    coax_t1348 = &((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16465)));
+    *coax_t1348 = ((coax_t_EVM_Storage){.pending_next = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16465))).free_storage_head});
+    ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16466))).free_storage_head = l_cur;
   }
 }
 
@@ -10767,34 +10790,34 @@ static void coax_p_EVM_dec_val(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_stor
 
 static void coax_p_EVM_clear_cycles(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_storages, coax_v_t_EVM_Val l_slots_buf, coax_v_t_EVM_Str l_strs) {
   int64_t l_pin_head = INT64_C(0);
-  int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16485))).live_head;
+  int64_t l_cur = ((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16488))).live_head;
   while (l_cur >= INT64_C(1))
   {
-    ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16487))).rc = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16487))).rc, INT64_C(1), 16487);
-    ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16488))).pin_next = l_pin_head;
+    ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16490))).rc = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16490))).rc, INT64_C(1), 16490);
+    ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16491))).pin_next = l_pin_head;
     l_pin_head = l_cur;
-    l_cur = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16490))).live_next;
+    l_cur = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16493))).live_next;
   }
   l_cur = l_pin_head;
   while (l_cur >= INT64_C(1))
   {
-    int64_t l_slen = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16494))).len;
-    ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16495))).len = INT64_C(0);
+    int64_t l_slen = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16497))).len;
+    ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16498))).len = INT64_C(0);
     {
       int64_t coax_lo1349 = INT64_C(0);
       int64_t coax_hi1349 = l_slen;
       for (int64_t l_i = coax_lo1349; l_i < coax_hi1349; l_i++)
       {
-        coax_p_EVM_dec_val(l_m, l_storages, l_slots_buf, l_strs, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16497))).off, l_i, 16497), 16497)));
+        coax_p_EVM_dec_val(l_m, l_storages, l_slots_buf, l_strs, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16500))).off, l_i, 16500), 16500)));
       }
     }
-    l_cur = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16499))).pin_next;
+    l_cur = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16502))).pin_next;
   }
   l_cur = l_pin_head;
   while (l_cur >= INT64_C(1))
   {
-    int64_t l_nxt = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16503))).pin_next;
-    ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16504))).pin_next = INT64_C(0);
+    int64_t l_nxt = ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16506))).pin_next;
+    ((*coax_elem_v_t_EVM_Storage(l_storages, l_cur, 16507))).pin_next = INT64_C(0);
     coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_cur);
     l_cur = l_nxt;
   }
@@ -10813,7 +10836,7 @@ static int64_t coax_p_EVM_reserve(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_s
   {
     return INT64_C(6);
   }
-  if (l_want_cap <= ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16520))).cap)
+  if (l_want_cap <= ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16523))).cap)
   {
     return INT64_C(0);
   }
@@ -10824,29 +10847,29 @@ static int64_t coax_p_EVM_reserve(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_s
   int64_t l_new_off = coax_p_EVM_alloc_slots_raw(l_m, l_slots_buf, l_want_cap);
   if (l_new_off < INT64_C(0))
   {
-    coax_t1351 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16524))).slots);
+    coax_t1351 = &(((*coax_elem_v_t_EVM_Mem(l_m, INT64_C(0), 16527))).slots);
     coax_t1352 = ((uint64_t)(l_want_cap));
-    (*coax_t1351) = coax_sub_u64((*coax_t1351), coax_t1352, 16524);
+    (*coax_t1351) = coax_sub_u64((*coax_t1351), coax_t1352, 16527);
     return INT64_C(6);
   }
-  int64_t l_old_off = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16527))).off;
-  int64_t l_old_cap = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16528))).cap;
-  int64_t l_slen = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16529))).len;
+  int64_t l_old_off = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16530))).off;
+  int64_t l_old_cap = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16531))).cap;
+  int64_t l_slen = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16532))).len;
   {
     int64_t coax_lo1353 = INT64_C(0);
     int64_t coax_hi1353 = l_slen;
     for (int64_t l_i = coax_lo1353; l_i < coax_hi1353; l_i++)
     {
-      coax_t1354 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(l_new_off, l_i, 16530), 16530)));
-      *coax_t1354 = (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(l_old_off, l_i, 16530), 16530));
+      coax_t1354 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(l_new_off, l_i, 16533), 16533)));
+      *coax_t1354 = (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(l_old_off, l_i, 16533), 16533));
     }
   }
   if (l_old_cap > INT64_C(0))
   {
     coax_p_EVM_free_slots_raw(l_m, l_slots_buf, l_old_off, l_old_cap);
   }
-  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16532))).off = l_new_off;
-  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16533))).cap = l_want_cap;
+  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16535))).off = l_new_off;
+  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16536))).cap = l_want_cap;
   return INT64_C(0);
 }
 
@@ -10859,18 +10882,18 @@ static int64_t coax_p_EVM_push(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_stor
   {
     return INT64_C(6);
   }
-  if (coax_t1355 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16547))).len, coax_t1356 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16547))).cap, (coax_t1355 == coax_t1356))
+  if (coax_t1355 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16550))).len, coax_t1356 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16550))).cap, (coax_t1355 == coax_t1356))
   {
-    int64_t l_nc = ((((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16548))).cap == INT64_C(0)) ? INT64_C(1) : coax_mul_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16548))).cap, INT64_C(2), 16548));
+    int64_t l_nc = ((((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16551))).cap == INT64_C(0)) ? INT64_C(1) : coax_mul_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16551))).cap, INT64_C(2), 16551));
     int64_t l_rc = coax_p_EVM_reserve(l_m, l_storages, l_slots_buf, l_ht, l_sid, l_nc);
     if (l_rc != INT64_C(0))
     {
       return l_rc;
     }
   }
-  (*coax_elem_v_t_EVM_Val(l_slots_buf, (coax_t1357 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16552))).off, coax_t1358 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16552))).len, coax_add_s64(coax_t1357, coax_t1358, 16552)), 16552)) = l_val;
+  (*coax_elem_v_t_EVM_Val(l_slots_buf, (coax_t1357 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16555))).off, coax_t1358 = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16555))).len, coax_add_s64(coax_t1357, coax_t1358, 16555)), 16555)) = l_val;
   coax_pr_EVM_inc_val(l_storages, l_strs, (&l_val));
-  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16554))).len = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16554))).len, INT64_C(1), 16554);
+  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16557))).len = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16557))).len, INT64_C(1), 16557);
   return INT64_C(0);
 }
 
@@ -10892,16 +10915,16 @@ static int64_t coax_p_EVM_resize_zero(coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage
   {
     return l_rc;
   }
-  int64_t l_off = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16572))).off;
+  int64_t l_off = ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16575))).off;
   {
     int64_t coax_lo1359 = INT64_C(0);
     int64_t coax_hi1359 = l_n;
     for (int64_t l_i = coax_lo1359; l_i < coax_hi1359; l_i++)
     {
-      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(l_off, l_i, 16573), 16573)) = ((coax_t_EVM_Val){.type = l_elem_tid});
+      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(l_off, l_i, 16576), 16576)) = ((coax_t_EVM_Val){.type = l_elem_tid});
     }
   }
-  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16574))).len = l_n;
+  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 16577))).len = l_n;
   return INT64_C(0);
 }
 
@@ -10910,9 +10933,9 @@ static uint64_t coax_p_EVO_canon_bits(int64_t l_bits_width, _Bool l_is_signed, u
   {
     return l_raw;
   }
-  uint64_t l_mask = coax_sub_u64(((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(l_bits_width), UINT64_C(4294967295), 17225))))), UINT64_C(1), 17225);
+  uint64_t l_mask = coax_sub_u64(((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(l_bits_width), UINT64_C(4294967295), 17228))))), UINT64_C(1), 17228);
   uint64_t l_masked = ((uint64_t)(l_raw & l_mask));
-  if (l_is_signed && (((uint64_t)(((uint64_t)((uint64_t)(l_masked) >> (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_bits_width, INT64_C(1), 17227)), UINT64_C(4294967295), 17227))))) & UINT64_C(1))) != UINT64_C(0)))
+  if (l_is_signed && (((uint64_t)(((uint64_t)((uint64_t)(l_masked) >> (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_bits_width, INT64_C(1), 17230)), UINT64_C(4294967295), 17230))))) & UINT64_C(1))) != UINT64_C(0)))
   {
     return ((uint64_t)(l_masked | ((uint64_t)(l_mask ^ UINT64_C(18446744073709551615)))));
   }
@@ -10982,7 +11005,7 @@ static uint32_t coax_p_EVO_f64_to_f32_bits(uint64_t l_b) {
   }
   uint64_t l_q = ((uint64_t)((uint64_t)(l_sig) >> (int64_t)(((uint32_t)(l_sh)))));
   uint64_t l_half = ((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((uint32_t)(((int64_t)((uint64_t)(l_sh) - (uint64_t)(INT64_C(1)))))))));
-  uint64_t l_rem = ((uint64_t)(l_sig & coax_sub_u64(((uint64_t)((uint64_t)(l_half) << (int64_t)(UINT64_C(1)))), UINT64_C(1), 17276)));
+  uint64_t l_rem = ((uint64_t)(l_sig & coax_sub_u64(((uint64_t)((uint64_t)(l_half) << (int64_t)(UINT64_C(1)))), UINT64_C(1), 17279)));
   if ((l_rem > l_half) || ((l_rem == l_half) && (((uint64_t)(l_q & UINT64_C(1))) != UINT64_C(0))))
   {
     l_q = ((uint64_t)((uint64_t)(l_q) + (uint64_t)(UINT64_C(1))));
@@ -11017,9 +11040,9 @@ static uint64_t coax_p_EVO_f32_bits_to_f64_bits(uint32_t l_u) {
     while (((uint64_t)(l_m & UINT64_C(8388608))) == UINT64_C(0))
     {
       l_m = ((uint64_t)((uint64_t)(l_m) << (int64_t)(UINT64_C(1))));
-      l_e = coax_sub_s64(l_e, INT64_C(1), 17295);
+      l_e = coax_sub_s64(l_e, INT64_C(1), 17298);
     }
-    return (coax_t1360 = ((uint64_t)(l_sign | ((uint64_t)((uint64_t)(((uint64_t)coax_cast_su((int64_t)(((int64_t)((uint64_t)(l_e) + (uint64_t)(INT64_C(1023))))), UINT64_C(18446744073709551615), 17297))) << (int64_t)(UINT64_C(52)))))), coax_t1361 = ((uint64_t)((uint64_t)(((uint64_t)(l_m & UINT64_C(8388607)))) << (int64_t)(UINT64_C(29)))), ((uint64_t)(coax_t1360 | coax_t1361)));
+    return (coax_t1360 = ((uint64_t)(l_sign | ((uint64_t)((uint64_t)(((uint64_t)coax_cast_su((int64_t)(((int64_t)((uint64_t)(l_e) + (uint64_t)(INT64_C(1023))))), UINT64_C(18446744073709551615), 17300))) << (int64_t)(UINT64_C(52)))))), coax_t1361 = ((uint64_t)((uint64_t)(((uint64_t)(l_m & UINT64_C(8388607)))) << (int64_t)(UINT64_C(29)))), ((uint64_t)(coax_t1360 | coax_t1361)));
   }
   return (coax_t1362 = ((uint64_t)(l_sign | ((uint64_t)((uint64_t)(((uint64_t)(((int64_t)((uint64_t)(((int64_t)((uint64_t)(l_exp32) - (uint64_t)(INT64_C(127))))) + (uint64_t)(INT64_C(1023))))))) << (int64_t)(UINT64_C(52)))))), coax_t1363 = ((uint64_t)((uint64_t)(l_mant32) << (int64_t)(UINT64_C(29)))), ((uint64_t)(coax_t1362 | coax_t1363)));
 }
@@ -11074,7 +11097,7 @@ static coax_t_EVO_ArithRes coax_p_EVO_arith_exact(int64_t l_op_idx, int64_t l_bi
   {
     uint64_t l_ua = coax_p_EVO_canon_bits(l_bits_width, 0, l_a);
     uint64_t l_ub = coax_p_EVO_canon_bits(l_bits_width, 0, l_b);
-    uint64_t l_hi = ((l_bits_width >= INT64_C(64)) ? UINT64_C(18446744073709551615) : coax_sub_u64(((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(l_bits_width), UINT64_C(4294967295), 17325))))), UINT64_C(1), 17325));
+    uint64_t l_hi = ((l_bits_width >= INT64_C(64)) ? UINT64_C(18446744073709551615) : coax_sub_u64(((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(l_bits_width), UINT64_C(4294967295), 17328))))), UINT64_C(1), 17328));
     if (l_op_idx == INT64_C(0))
     {
       uint64_t l_r = (coax_t1364 = l_ua, coax_t1365 = l_ub, coax_add_wrap_u64(coax_t1364, coax_t1365));
@@ -11103,17 +11126,17 @@ static coax_t_EVO_ArithRes coax_p_EVO_arith_exact(int64_t l_op_idx, int64_t l_bi
   int64_t l_sb = ((int64_t)(coax_p_EVO_canon_bits(l_bits_width, 1, l_b)));
   int64_t l_min_s64 = INT64_MIN;
   int64_t l_max_s64 = INT64_C(9223372036854775807);
-  int64_t l_lo_s = ((l_bits_width >= INT64_C(64)) ? l_min_s64 : coax_neg_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_bits_width, INT64_C(1), 17343)), UINT64_C(4294967295), 17343))))), 17343));
-  int64_t l_hi_s = ((l_bits_width >= INT64_C(64)) ? l_max_s64 : coax_sub_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_bits_width, INT64_C(1), 17344)), UINT64_C(4294967295), 17344))))), INT64_C(1), 17344));
+  int64_t l_lo_s = ((l_bits_width >= INT64_C(64)) ? l_min_s64 : coax_neg_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_bits_width, INT64_C(1), 17346)), UINT64_C(4294967295), 17346))))), 17346));
+  int64_t l_hi_s = ((l_bits_width >= INT64_C(64)) ? l_max_s64 : coax_sub_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_bits_width, INT64_C(1), 17347)), UINT64_C(4294967295), 17347))))), INT64_C(1), 17347));
   uint64_t l_lo_u = coax_p_EVO_canon_bits(l_bits_width, 1, ((uint64_t)(l_lo_s)));
   uint64_t l_hi_u = ((uint64_t)(l_hi_s));
   if (l_op_idx == INT64_C(0))
   {
-    if ((l_sb > INT64_C(0)) && (l_sa > coax_sub_s64(l_hi_s, l_sb, 17348)))
+    if ((l_sb > INT64_C(0)) && (l_sa > coax_sub_s64(l_hi_s, l_sb, 17351)))
     {
       return ((coax_t_EVO_ArithRes){.sat_bits = l_hi_u});
     }
-    if ((l_sb < INT64_C(0)) && (l_sa < coax_sub_s64(l_lo_s, l_sb, 17349)))
+    if ((l_sb < INT64_C(0)) && (l_sa < coax_sub_s64(l_lo_s, l_sb, 17352)))
     {
       return ((coax_t_EVO_ArithRes){.sat_bits = l_lo_u});
     }
@@ -11121,11 +11144,11 @@ static coax_t_EVO_ArithRes coax_p_EVO_arith_exact(int64_t l_op_idx, int64_t l_bi
   }
   if (l_op_idx == INT64_C(1))
   {
-    if ((l_sb < INT64_C(0)) && (l_sa > coax_add_s64(l_hi_s, l_sb, 17353)))
+    if ((l_sb < INT64_C(0)) && (l_sa > coax_add_s64(l_hi_s, l_sb, 17356)))
     {
       return ((coax_t_EVO_ArithRes){.sat_bits = l_hi_u});
     }
-    if ((l_sb > INT64_C(0)) && (l_sa < coax_add_s64(l_lo_s, l_sb, 17354)))
+    if ((l_sb > INT64_C(0)) && (l_sa < coax_add_s64(l_lo_s, l_sb, 17357)))
     {
       return ((coax_t_EVO_ArithRes){.sat_bits = l_lo_u});
     }
@@ -11162,21 +11185,21 @@ static coax_t_EVO_Res coax_p_EVO_int_op(uint32_t l_op, int64_t l_bits_width, _Bo
   }
   if ((l_op == ((uint32_t)UINT64_C(42))) || (l_op == ((uint32_t)UINT64_C(43))))
   {
-    if (l_b >= ((uint64_t)coax_cast_su((int64_t)(l_bits_width), UINT64_C(18446744073709551615), 17382)))
+    if (l_b >= ((uint64_t)coax_cast_su((int64_t)(l_bits_width), UINT64_C(18446744073709551615), 17385)))
     {
       return ((coax_t_EVO_Res){.err = INT64_C(3)});
     }
-    uint32_t l_sh = ((uint32_t)coax_cast_uu((uint64_t)(l_b), UINT64_C(4294967295), 17383));
+    uint32_t l_sh = ((uint32_t)coax_cast_uu((uint64_t)(l_b), UINT64_C(4294967295), 17386));
     if (l_op == ((uint32_t)UINT64_C(42)))
     {
-      return ((coax_t_EVO_Res){.bits = coax_p_EVO_canon_bits(l_bits_width, l_is_signed, coax_shl_u64(l_a, (int64_t)(l_sh), 17384))});
+      return ((coax_t_EVO_Res){.bits = coax_p_EVO_canon_bits(l_bits_width, l_is_signed, coax_shl_u64(l_a, (int64_t)(l_sh), 17387))});
     }
     if (l_is_signed)
     {
       int64_t l_sa = ((int64_t)(coax_p_EVO_canon_bits(l_bits_width, 1, l_a)));
-      return ((coax_t_EVO_Res){.bits = coax_p_EVO_canon_bits(l_bits_width, 1, ((uint64_t)(coax_shr_s64(l_sa, (int64_t)(l_sh), 17387))))});
+      return ((coax_t_EVO_Res){.bits = coax_p_EVO_canon_bits(l_bits_width, 1, ((uint64_t)(coax_shr_s64(l_sa, (int64_t)(l_sh), 17390))))});
     }
-    return ((coax_t_EVO_Res){.bits = coax_shr_u64(coax_p_EVO_canon_bits(l_bits_width, 0, l_a), (int64_t)(l_sh), 17389)});
+    return ((coax_t_EVO_Res){.bits = coax_shr_u64(coax_p_EVO_canon_bits(l_bits_width, 0, l_a), (int64_t)(l_sh), 17392)});
   }
   if (((l_op == ((uint32_t)UINT64_C(34))) || (l_op == ((uint32_t)UINT64_C(35)))) || (l_op == ((uint32_t)UINT64_C(36))))
   {
@@ -11204,7 +11227,7 @@ static coax_t_EVO_Res coax_p_EVO_int_op(uint32_t l_op, int64_t l_bits_width, _Bo
     return ((coax_t_EVO_Res){.err = INT64_C(1)});
   }
   int64_t l_min_s64 = INT64_MIN;
-  int64_t l_lo_s = ((l_bits_width >= INT64_C(64)) ? l_min_s64 : coax_neg_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_bits_width, INT64_C(1), 17406)), UINT64_C(4294967295), 17406))))), 17406));
+  int64_t l_lo_s = ((l_bits_width >= INT64_C(64)) ? l_min_s64 : coax_neg_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_bits_width, INT64_C(1), 17409)), UINT64_C(4294967295), 17409))))), 17409));
   if ((l_sa == l_lo_s) && (l_sb == INT64_C(-1)))
   {
     if (l_op == ((uint32_t)UINT64_C(37)))
@@ -11213,7 +11236,7 @@ static coax_t_EVO_Res coax_p_EVO_int_op(uint32_t l_op, int64_t l_bits_width, _Bo
     }
     return ((coax_t_EVO_Res){.bits = UINT64_C(0)});
   }
-  int64_t l_rv = ((l_op == ((uint32_t)UINT64_C(37))) ? coax_div_s64(l_sa, l_sb, 17411) : coax_mod_s64(l_sa, l_sb, 17411));
+  int64_t l_rv = ((l_op == ((uint32_t)UINT64_C(37))) ? coax_div_s64(l_sa, l_sb, 17414) : coax_mod_s64(l_sa, l_sb, 17414));
   return ((coax_t_EVO_Res){.bits = coax_p_EVO_canon_bits(l_bits_width, 1, ((uint64_t)(l_rv)))});
 }
 
@@ -11312,8 +11335,8 @@ static _Bool coax_p_EVO_fits_int(_Bool l_from_signed, uint64_t l_raw, int64_t l_
       {
         return 1;
       }
-      int64_t l_lo = coax_neg_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_to_bits, INT64_C(1), 17467)), UINT64_C(4294967295), 17467))))), 17467);
-      int64_t l_hi = coax_sub_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_to_bits, INT64_C(1), 17468)), UINT64_C(4294967295), 17468))))), INT64_C(1), 17468);
+      int64_t l_lo = coax_neg_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_to_bits, INT64_C(1), 17470)), UINT64_C(4294967295), 17470))))), 17470);
+      int64_t l_hi = coax_sub_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_to_bits, INT64_C(1), 17471)), UINT64_C(4294967295), 17471))))), INT64_C(1), 17471);
       return ((l_sv >= l_lo) && (l_sv <= l_hi));
     }
     if (l_sv < INT64_C(0))
@@ -11324,19 +11347,19 @@ static _Bool coax_p_EVO_fits_int(_Bool l_from_signed, uint64_t l_raw, int64_t l_
     {
       return 1;
     }
-    uint64_t l_hi = coax_sub_u64(((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(l_to_bits), UINT64_C(4294967295), 17473))))), UINT64_C(1), 17473);
+    uint64_t l_hi = coax_sub_u64(((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(l_to_bits), UINT64_C(4294967295), 17476))))), UINT64_C(1), 17476);
     return (((uint64_t)(l_sv)) <= l_hi);
   }
   if (l_to_signed)
   {
-    uint64_t l_hi = coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_to_bits, INT64_C(1), 17477)), UINT64_C(4294967295), 17477))), 17477), UINT64_C(1), 17477);
+    uint64_t l_hi = coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64(l_to_bits, INT64_C(1), 17480)), UINT64_C(4294967295), 17480))), 17480), UINT64_C(1), 17480);
     return (l_raw <= l_hi);
   }
   if (l_to_bits >= INT64_C(64))
   {
     return 1;
   }
-  uint64_t l_hi = coax_sub_u64(((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(l_to_bits), UINT64_C(4294967295), 17481))))), UINT64_C(1), 17481);
+  uint64_t l_hi = coax_sub_u64(((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((uint32_t)coax_cast_su((int64_t)(l_to_bits), UINT64_C(4294967295), 17484))))), UINT64_C(1), 17484);
   return (l_raw <= l_hi);
 }
 
@@ -11381,12 +11404,12 @@ static coax_t_EVO_Res coax_p_EVO_cast_scalar(_Bool l_from_float, _Bool l_from_si
       return ((coax_t_EVO_Res){.err = INT64_C(4)});
     }
     uint64_t l_sig = ((uint64_t)(((uint64_t)(l_v_fbits & UINT64_C(4503599627370495))) | UINT64_C(4503599627370496)));
-    uint64_t l_mag = ((l_e > INT64_C(52)) ? coax_shl_u64(l_sig, (int64_t)(((uint32_t)(((int64_t)((uint64_t)(l_e) - (uint64_t)(INT64_C(52))))))), 17521) : ((uint64_t)((uint64_t)(l_sig) >> (int64_t)(((uint32_t)(((int64_t)((uint64_t)(INT64_C(52)) - (uint64_t)(l_e)))))))));
+    uint64_t l_mag = ((l_e > INT64_C(52)) ? coax_shl_u64(l_sig, (int64_t)(((uint32_t)(((int64_t)((uint64_t)(l_e) - (uint64_t)(INT64_C(52))))))), 17524) : ((uint64_t)((uint64_t)(l_sig) >> (int64_t)(((uint32_t)(((int64_t)((uint64_t)(INT64_C(52)) - (uint64_t)(l_e)))))))));
     if (!l_to_signed)
     {
       return ((coax_t_EVO_Res){.bits = l_mag});
     }
-    uint64_t l_lim = coax_shl_u64(UINT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)(((int64_t)((uint64_t)(l_to_bits) - (uint64_t)(INT64_C(1))))), UINT64_C(4294967295), 17525))), 17525);
+    uint64_t l_lim = coax_shl_u64(UINT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)(((int64_t)((uint64_t)(l_to_bits) - (uint64_t)(INT64_C(1))))), UINT64_C(4294967295), 17528))), 17528);
     if (l_neg)
     {
       if (l_mag > l_lim)
@@ -11584,7 +11607,7 @@ static coax_t_EVO_Res coax_p_EVO_byte_intrinsic(uint32_t l_bk, int64_t l_bits_wi
   {
     uint32_t l_w = ((l_bits_width == INT64_C(32)) ? ((uint32_t)UINT64_C(32)) : ((uint32_t)UINT64_C(64)));
     uint32_t l_k = ((uint32_t)(((uint64_t)(l_b_bits & ((uint64_t)(((uint32_t)((uint32_t)(l_w) - (uint32_t)(((uint32_t)UINT64_C(1)))))))))));
-    uint32_t l_rk = (coax_t1396 = coax_sub_u32(l_w, l_k, 17647), coax_t1397 = ((uint32_t)((uint32_t)(l_w) - (uint32_t)(((uint32_t)UINT64_C(1))))), ((uint32_t)(coax_t1396 & coax_t1397)));
+    uint32_t l_rk = (coax_t1396 = coax_sub_u32(l_w, l_k, 17650), coax_t1397 = ((uint32_t)((uint32_t)(l_w) - (uint32_t)(((uint32_t)UINT64_C(1))))), ((uint32_t)(coax_t1396 & coax_t1397)));
     uint64_t l_ua = ((l_w == ((uint32_t)UINT64_C(32))) ? ((uint64_t)(l_a_bits & UINT64_C(4294967295))) : l_a_bits);
     uint64_t l_v = ((l_bk == ((uint32_t)UINT64_C(10))) ? (coax_t1398 = ((uint64_t)((uint64_t)(l_ua) << (int64_t)(l_k))), coax_t1399 = ((uint64_t)((uint64_t)(l_ua) >> (int64_t)(l_rk))), ((uint64_t)(coax_t1398 | coax_t1399))) : (coax_t1400 = ((uint64_t)((uint64_t)(l_ua) >> (int64_t)(l_k))), coax_t1401 = ((uint64_t)((uint64_t)(l_ua) << (int64_t)(l_rk))), ((uint64_t)(coax_t1400 | coax_t1401))));
     return ((coax_t_EVO_Res){.bits = ((l_w == ((uint32_t)UINT64_C(32))) ? ((uint64_t)(l_v & UINT64_C(4294967295))) : l_v)});
@@ -11603,7 +11626,7 @@ static coax_t_EVO_Res coax_p_EVO_byte_intrinsic(uint32_t l_bk, int64_t l_bits_wi
     }
     return ((coax_t_EVO_Res){.sum_tag = ((uint32_t)UINT64_C(0))});
   }
-  coax_t_EVO_ArithRes l_ar = coax_p_EVO_arith_exact(((int64_t)(coax_sub_u32(l_bk, ((uint32_t)UINT64_C(17)), 17661))), l_bits_width, l_is_signed, l_a_bits, l_b_bits);
+  coax_t_EVO_ArithRes l_ar = coax_p_EVO_arith_exact(((int64_t)(coax_sub_u32(l_bk, ((uint32_t)UINT64_C(17)), 17664))), l_bits_width, l_is_signed, l_a_bits, l_b_bits);
   return ((coax_t_EVO_Res){.bits = ((l_ar).ok ? (l_ar).bits : (l_ar).sat_bits)});
 }
 
@@ -11685,12 +11708,12 @@ static _Bool coax_p_EVO_push_expr(coax_v_s64 l_stack, coax_v_s64 l_sp, int64_t l
   {
     return 0;
   }
-  if ((*coax_elem_v_s64(l_sp, INT64_C(0), 17711)) >= (l_stack).count)
+  if ((*coax_elem_v_s64(l_sp, INT64_C(0), 17714)) >= (l_stack).count)
   {
     return 1;
   }
-  (*coax_elem_v_s64(l_stack, (*coax_elem_v_s64(l_sp, INT64_C(0), 17712)), 17712)) = l_id;
-  (*coax_elem_v_s64(l_sp, INT64_C(0), 17713)) = coax_add_s64((*coax_elem_v_s64(l_sp, INT64_C(0), 17713)), INT64_C(1), 17713);
+  (*coax_elem_v_s64(l_stack, (*coax_elem_v_s64(l_sp, INT64_C(0), 17715)), 17715)) = l_id;
+  (*coax_elem_v_s64(l_sp, INT64_C(0), 17716)) = coax_add_s64((*coax_elem_v_s64(l_sp, INT64_C(0), 17716)), INT64_C(1), 17716);
   return 0;
 }
 
@@ -11702,20 +11725,20 @@ static _Bool coax_p_EVO_has_call(coax_rv_t_AG_Node l_nodes, int64_t l_root_id, c
     return 0;
   }
   coax_a1_s64 l_sp = ((coax_a1_s64){0});
-  if (coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17720), l_root_id))
+  if (coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17723), l_root_id))
   {
     return 1;
   }
   while ((l_sp).e[(int64_t)(INT64_C(0))] >= INT64_C(1))
   {
-    (l_sp).e[(int64_t)(INT64_C(0))] = coax_sub_s64((l_sp).e[(int64_t)(INT64_C(0))], INT64_C(1), 17722);
-    int64_t l_at = (*coax_elem_v_s64(l_stack, (l_sp).e[(int64_t)(INT64_C(0))], 17723));
-    coax_t_AG_Node l_e = (*coax_elem_rv_t_AG_Node(l_nodes, l_at, 17724));
+    (l_sp).e[(int64_t)(INT64_C(0))] = coax_sub_s64((l_sp).e[(int64_t)(INT64_C(0))], INT64_C(1), 17725);
+    int64_t l_at = (*coax_elem_v_s64(l_stack, (l_sp).e[(int64_t)(INT64_C(0))], 17726));
+    coax_t_AG_Node l_e = (*coax_elem_rv_t_AG_Node(l_nodes, l_at, 17727));
     if ((l_e).kind == ((uint32_t)UINT64_C(21)))
     {
       return 1;
     }
-    if ((coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17726), (l_e).a) || coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17726), (l_e).b)) || coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17726), (l_e).c))
+    if ((coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17729), (l_e).a) || coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17729), (l_e).b)) || coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17729), (l_e).c))
     {
       return 1;
     }
@@ -11724,11 +11747,11 @@ static _Bool coax_p_EVO_has_call(coax_rv_t_AG_Node l_nodes, int64_t l_root_id, c
       int64_t l_cur = (l_e).head;
       while (l_cur >= INT64_C(1))
       {
-        if (coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17732), l_cur))
+        if (coax_p_EVO_push_expr(l_stack, coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17735), l_cur))
         {
           return 1;
         }
-        l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 17733))).next;
+        l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 17736))).next;
       }
     }
     else
@@ -11737,11 +11760,11 @@ static _Bool coax_p_EVO_has_call(coax_rv_t_AG_Node l_nodes, int64_t l_root_id, c
       int64_t l_cur = (l_e).head;
       while (l_cur >= INT64_C(1))
       {
-        if (coax_t1414 = coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17738), coax_t1415 = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 17738))).a, coax_p_EVO_push_expr(l_stack, coax_t1414, coax_t1415))
+        if (coax_t1414 = coax_mkview_v_s64((l_sp).e, 1, 0, 1, 17741), coax_t1415 = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 17741))).a, coax_p_EVO_push_expr(l_stack, coax_t1414, coax_t1415))
         {
           return 1;
         }
-        l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 17739))).next;
+        l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 17742))).next;
       }
     }
   }
@@ -11774,17 +11797,17 @@ static coax_t_SmTurn coax_p_sm_small_turn(double l_x) {
   double l_e1 = ((l_r - (l_s - l_bb)) + (l_b - l_bb));
   double l_tail = ((l_e1 - (l_n * 0x1.3198a2ep-69)) - (l_n * 0x1.b839a252049c1p-104));
   double l_y0 = (l_s + l_tail);
-  return ((coax_t_SmTurn){.n = ((int64_t)coax_ftoi_s((double)(l_n), INT64_MIN, INT64_C(9223372036854775807), 18156)), .y0 = l_y0, .y1 = ((l_s - l_y0) + l_tail)});
+  return ((coax_t_SmTurn){.n = ((int64_t)coax_ftoi_s((double)(l_n), INT64_MIN, INT64_C(9223372036854775807), 18159)), .y0 = l_y0, .y1 = ((l_s - l_y0) + l_tail)});
 }
 
 static double coax_p_sm_two(int64_t l_e) {
-  return coax_f64_from_bits(((uint64_t)((uint64_t)(((uint64_t)coax_cast_su((int64_t)(coax_add_s64(l_e, INT64_C(1023), 18172)), UINT64_C(18446744073709551615), 18172))) << (int64_t)(UINT64_C(52)))));
+  return coax_f64_from_bits(((uint64_t)((uint64_t)(((uint64_t)coax_cast_su((int64_t)(coax_add_s64(l_e, INT64_C(1023), 18175)), UINT64_C(18446744073709551615), 18175))) << (int64_t)(UINT64_C(52)))));
 }
 
 static uint64_t coax_p_sm_bit(coax_v_u64 l_p, int64_t l_i) {
   uint64_t coax_t1416;
   int64_t coax_t1417;
-  return ((uint64_t)((coax_t1416 = (*coax_elem_v_u64(l_p, ((int64_t)((int64_t)(l_i) / (int64_t)(INT64_C(24)))), 18173)), coax_t1417 = ((int64_t)((int64_t)(l_i) % (int64_t)(INT64_C(24)))), coax_shr_u64(coax_t1416, (int64_t)(coax_t1417), 18173)) & UINT64_C(1)));
+  return ((uint64_t)((coax_t1416 = (*coax_elem_v_u64(l_p, ((int64_t)((int64_t)(l_i) / (int64_t)(INT64_C(24)))), 18176)), coax_t1417 = ((int64_t)((int64_t)(l_i) % (int64_t)(INT64_C(24)))), coax_shr_u64(coax_t1416, (int64_t)(coax_t1417), 18176)) & UINT64_C(1)));
 }
 
 static coax_t_SmTurn coax_p_sm_large_turn(double l_x) {
@@ -11824,7 +11847,7 @@ static coax_t_SmTurn coax_p_sm_large_turn(double l_x) {
         int64_t coax_hi1419 = INT64_C(66);
         for (int64_t l_i = coax_lo1419; l_i < coax_hi1419; l_i++)
         {
-          uint64_t l_v = coax_add_u64((coax_t1420 = (l_p).e[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(l_j))))], coax_t1421 = coax_mul_u64((coax_k0).e[(int64_t)(((int64_t)((uint64_t)(INT64_C(65)) - (uint64_t)(l_i))))], l_digit, 18180), coax_add_u64(coax_t1420, coax_t1421, 18180)), l_carry, 18180);
+          uint64_t l_v = coax_add_u64((coax_t1420 = (l_p).e[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(l_j))))], coax_t1421 = coax_mul_u64((coax_k0).e[(int64_t)(((int64_t)((uint64_t)(INT64_C(65)) - (uint64_t)(l_i))))], l_digit, 18183), coax_add_u64(coax_t1420, coax_t1421, 18183)), l_carry, 18183);
           (l_p).e[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(l_j))))] = ((uint64_t)(l_v & UINT64_C(16777215)));
           l_carry = ((uint64_t)((uint64_t)(l_v) >> (int64_t)(UINT64_C(24))));
         }
@@ -11833,31 +11856,31 @@ static coax_t_SmTurn coax_p_sm_large_turn(double l_x) {
     }
   }
   int64_t l_d = ((int64_t)((uint64_t)(INT64_C(1636)) - (uint64_t)(((int64_t)((uint64_t)(((int64_t)(((uint64_t)((uint64_t)(l_b) >> (int64_t)(UINT64_C(52))))))) - (uint64_t)(INT64_C(1023)))))));
-  int64_t l_n = ((int64_t)coax_cast_us((uint64_t)((coax_t1422 = coax_p_sm_bit(coax_mkview_v_u64((l_p).e, 69, 0, 69, 18184), l_d), coax_t1423 = coax_mul_u64(UINT64_C(2), (coax_t1424 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 18184), coax_t1425 = ((int64_t)((uint64_t)(l_d) + (uint64_t)(INT64_C(1)))), coax_p_sm_bit(coax_t1424, coax_t1425)), 18184), coax_add_u64(coax_t1422, coax_t1423, 18184))), INT64_C(9223372036854775807), 18184));
-  _Bool l_up = ((coax_t1426 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 18185), coax_t1427 = ((int64_t)((uint64_t)(l_d) - (uint64_t)(INT64_C(1)))), coax_p_sm_bit(coax_t1426, coax_t1427)) == UINT64_C(1));
+  int64_t l_n = ((int64_t)coax_cast_us((uint64_t)((coax_t1422 = coax_p_sm_bit(coax_mkview_v_u64((l_p).e, 69, 0, 69, 18187), l_d), coax_t1423 = coax_mul_u64(UINT64_C(2), (coax_t1424 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 18187), coax_t1425 = ((int64_t)((uint64_t)(l_d) + (uint64_t)(INT64_C(1)))), coax_p_sm_bit(coax_t1424, coax_t1425)), 18187), coax_add_u64(coax_t1422, coax_t1423, 18187))), INT64_C(9223372036854775807), 18187));
+  _Bool l_up = ((coax_t1426 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 18188), coax_t1427 = ((int64_t)((uint64_t)(l_d) - (uint64_t)(INT64_C(1)))), coax_p_sm_bit(coax_t1426, coax_t1427)) == UINT64_C(1));
   if (l_up)
   {
-    l_n = ((int64_t)(coax_add_s64(l_n, INT64_C(1), 18187) & INT64_C(3)));
+    l_n = ((int64_t)(coax_add_s64(l_n, INT64_C(1), 18190) & INT64_C(3)));
     uint64_t l_carry = UINT64_C(1);
     {
       int64_t coax_lo1428 = INT64_C(0);
       int64_t coax_hi1428 = ((int64_t)((int64_t)(((int64_t)((uint64_t)(l_d) + (uint64_t)(INT64_C(23))))) / (int64_t)(INT64_C(24))));
       for (int64_t l_i = coax_lo1428; l_i < coax_hi1428; l_i++)
       {
-        uint64_t l_v = coax_add_u64(((uint64_t)((l_p).e[coax_index(l_i, 69, 18190)] ^ UINT64_C(16777215))), l_carry, 18190);
-        (l_p).e[coax_index(l_i, 69, 18190)] = ((uint64_t)(l_v & UINT64_C(16777215)));
+        uint64_t l_v = coax_add_u64(((uint64_t)((l_p).e[coax_index(l_i, 69, 18193)] ^ UINT64_C(16777215))), l_carry, 18193);
+        (l_p).e[coax_index(l_i, 69, 18193)] = ((uint64_t)(l_v & UINT64_C(16777215)));
         l_carry = ((uint64_t)((uint64_t)(l_v) >> (int64_t)(UINT64_C(24))));
       }
     }
     if (((int64_t)((int64_t)(l_d) % (int64_t)(INT64_C(24)))) != INT64_C(0))
     {
-      coax_t1429 = &((l_p).e[coax_index(((int64_t)((int64_t)(l_d) / (int64_t)(INT64_C(24)))), 69, 18191)]);
-      coax_t1430 = coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((int64_t)((int64_t)(l_d) % (int64_t)(INT64_C(24))))), 18191), UINT64_C(1), 18191);
+      coax_t1429 = &((l_p).e[coax_index(((int64_t)((int64_t)(l_d) / (int64_t)(INT64_C(24)))), 69, 18194)]);
+      coax_t1430 = coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((int64_t)((int64_t)(l_d) % (int64_t)(INT64_C(24))))), 18194), UINT64_C(1), 18194);
       (*coax_t1429) = ((uint64_t)((*coax_t1429) & coax_t1430));
     }
   }
   int64_t l_top = ((int64_t)((uint64_t)(l_d) - (uint64_t)(INT64_C(1))));
-  while ((l_top > INT64_C(0)) && (coax_p_sm_bit(coax_mkview_v_u64((l_p).e, 69, 0, 69, 18193), l_top) == UINT64_C(0)))
+  while ((l_top > INT64_C(0)) && (coax_p_sm_bit(coax_mkview_v_u64((l_p).e, 69, 0, 69, 18196), l_top) == UINT64_C(0)))
   {
     l_top = ((int64_t)((uint64_t)(l_top) - (uint64_t)(INT64_C(1))));
   }
@@ -11873,11 +11896,11 @@ static coax_t_SmTurn coax_p_sm_large_turn(double l_x) {
         int64_t coax_hi1432 = INT64_C(53);
         for (int64_t l_i = coax_lo1432; l_i < coax_hi1432; l_i++)
         {
-          l_v = (coax_t1433 = ((uint64_t)((uint64_t)(l_v) << (int64_t)(UINT64_C(1)))), coax_t1434 = (coax_t1435 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 18197), coax_t1436 = coax_sub_s64(coax_sub_s64(l_top, ((int64_t)((uint64_t)(INT64_C(53)) * (uint64_t)(l_j))), 18197), l_i, 18197), coax_p_sm_bit(coax_t1435, coax_t1436)), ((uint64_t)(coax_t1433 | coax_t1434)));
+          l_v = (coax_t1433 = ((uint64_t)((uint64_t)(l_v) << (int64_t)(UINT64_C(1)))), coax_t1434 = (coax_t1435 = coax_mkview_v_u64((l_p).e, 69, 0, 69, 18200), coax_t1436 = coax_sub_s64(coax_sub_s64(l_top, ((int64_t)((uint64_t)(INT64_C(53)) * (uint64_t)(l_j))), 18200), l_i, 18200), coax_p_sm_bit(coax_t1435, coax_t1436)), ((uint64_t)(coax_t1433 | coax_t1434)));
         }
       }
       coax_t1437 = &((l_f).e[(int64_t)(l_j)]);
-      *coax_t1437 = (coax_t1438 = ((double)(l_v)), coax_t1439 = coax_p_sm_two((coax_t1440 = coax_sub_s64(coax_sub_s64(l_top, l_d, 18198), INT64_C(52), 18198), coax_t1441 = ((int64_t)((uint64_t)(INT64_C(53)) * (uint64_t)(l_j))), coax_sub_s64(coax_t1440, coax_t1441, 18198))), (coax_t1438 * coax_t1439));
+      *coax_t1437 = (coax_t1438 = ((double)(l_v)), coax_t1439 = coax_p_sm_two((coax_t1440 = coax_sub_s64(coax_sub_s64(l_top, l_d, 18201), INT64_C(52), 18201), coax_t1441 = ((int64_t)((uint64_t)(INT64_C(53)) * (uint64_t)(l_j))), coax_sub_s64(coax_t1440, coax_t1441, 18201))), (coax_t1438 * coax_t1439));
     }
   }
   double l_a = (l_f).e[(int64_t)(INT64_C(0))];
@@ -11994,7 +12017,7 @@ double SM_exp(double l_x) {
   double l_t = (l_r * l_r);
   double l_c = (l_r - (l_t * (0x1.555555555553ep-3 + (l_t * (-0x1.6c16c16bebd93p-9 + (l_t * (0x1.1566aaf25de2cp-14 + (l_t * (-0x1.bbd41c5d26bf1p-20 + (l_t * 0x1.6376972bea4dp-25))))))))));
   double l_y = (0x1p+0 - ((l_lo - ((l_r * l_c) / (0x1p+1 - l_c))) - l_hi));
-  int64_t l_n = ((int64_t)coax_ftoi_s((double)(l_k), INT64_MIN, INT64_C(9223372036854775807), 18242));
+  int64_t l_n = ((int64_t)coax_ftoi_s((double)(l_k), INT64_MIN, INT64_C(9223372036854775807), 18245));
   if (l_n == INT64_C(1024))
   {
     return (coax_t1444 = (l_y * 0x1p+1), coax_t1445 = coax_p_sm_two(INT64_C(1023)), (coax_t1444 * coax_t1445));
@@ -12057,8 +12080,8 @@ static uint64_t coax_p_EVS_rng_next(coax_v_u64 l_state) {
   uint64_t coax_t1451;
   uint64_t coax_t1452;
   uint64_t coax_t1453;
-  uint64_t l_z = (coax_t1448 = (*coax_elem_v_u64(l_state, INT64_C(0), 18286)), coax_t1449 = UINT64_C(11400714819323198485), coax_add_wrap_u64(coax_t1448, coax_t1449));
-  (*coax_elem_v_u64(l_state, INT64_C(0), 18287)) = l_z;
+  uint64_t l_z = (coax_t1448 = (*coax_elem_v_u64(l_state, INT64_C(0), 18289)), coax_t1449 = UINT64_C(11400714819323198485), coax_add_wrap_u64(coax_t1448, coax_t1449));
+  (*coax_elem_v_u64(l_state, INT64_C(0), 18290)) = l_z;
   l_z = (coax_t1450 = ((uint64_t)(l_z ^ ((uint64_t)((uint64_t)(l_z) >> (int64_t)(UINT64_C(30)))))), coax_t1451 = UINT64_C(13787848793156543929), coax_mul_wrap_u64(coax_t1450, coax_t1451));
   l_z = (coax_t1452 = ((uint64_t)(l_z ^ ((uint64_t)((uint64_t)(l_z) >> (int64_t)(UINT64_C(27)))))), coax_t1453 = UINT64_C(10723151780598845931), coax_mul_wrap_u64(coax_t1452, coax_t1453));
   return ((uint64_t)(l_z ^ ((uint64_t)((uint64_t)(l_z) >> (int64_t)(UINT64_C(31))))));
@@ -12106,17 +12129,17 @@ static _Bool coax_p_EVS_can_sample_type(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_
   while (l_sp > INT64_C(0))
   {
     l_sp = ((int64_t)((uint64_t)(l_sp) - (uint64_t)(INT64_C(1))));
-    int64_t l_tid = coax_p_AG_physical_type(l_types, (*coax_elem_v_s64(l_stack, l_sp, 18321)));
+    int64_t l_tid = coax_p_AG_physical_type(l_types, (*coax_elem_v_s64(l_stack, l_sp, 18324)));
     if (l_tid == INT64_C(0))
     {
       return 0;
     }
-    if (*coax_elem_v_bool(l_vis, l_tid, 18323))
+    if (*coax_elem_v_bool(l_vis, l_tid, 18326))
     {
       continue;
     }
-    (*coax_elem_v_bool(l_vis, l_tid, 18324)) = 1;
-    coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_tid, 18325));
+    (*coax_elem_v_bool(l_vis, l_tid, 18327)) = 1;
+    coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_tid, 18328));
     uint8_t l_k = (l_t).kind;
     if ((((l_k == ((uint8_t)UINT64_C(4))) || (l_k == ((uint8_t)UINT64_C(2)))) || (l_k == ((uint8_t)UINT64_C(3)))) || (l_k == ((uint8_t)UINT64_C(5))))
     {
@@ -12124,7 +12147,7 @@ static _Bool coax_p_EVS_can_sample_type(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_
     }
     if (l_k == ((uint8_t)UINT64_C(9)))
     {
-      if (((l_t).decl == INT64_C(0)) || (((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18331))).head == INT64_C(0)))
+      if (((l_t).decl == INT64_C(0)) || (((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18334))).head == INT64_C(0)))
       {
         return 0;
       }
@@ -12136,23 +12159,23 @@ static _Bool coax_p_EVS_can_sample_type(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_
       {
         return 0;
       }
-      (*coax_elem_v_s64(l_stack, l_sp, 18336)) = (l_t).elem;
+      (*coax_elem_v_s64(l_stack, l_sp, 18339)) = (l_t).elem;
       l_sp = ((int64_t)((uint64_t)(l_sp) + (uint64_t)(INT64_C(1))));
       continue;
     }
     if ((l_k == ((uint8_t)UINT64_C(11))) || (l_k == ((uint8_t)UINT64_C(15))))
     {
-      (*coax_elem_v_s64(l_stack, l_sp, 18341)) = (l_t).elem;
+      (*coax_elem_v_s64(l_stack, l_sp, 18344)) = (l_t).elem;
       l_sp = ((int64_t)((uint64_t)(l_sp) + (uint64_t)(INT64_C(1))));
       continue;
     }
     if (l_k == ((uint8_t)UINT64_C(8)))
     {
-      if (((l_t).decl == INT64_C(0)) || coax_p_AG_has_flag(((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18346))).flags, UINT64_C(2097152)))
+      if (((l_t).decl == INT64_C(0)) || coax_p_AG_has_flag(((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18349))).flags, UINT64_C(2097152)))
       {
         return 0;
       }
-      int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18347))).head;
+      int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18350))).head;
       while (l_f > INT64_C(0))
       {
         if (l_sp >= (l_stack).count)
@@ -12160,23 +12183,23 @@ static _Bool coax_p_EVS_can_sample_type(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_
           return 0;
         }
         coax_t1458 = &(((l_stack).data[(int64_t)(l_sp)]));
-        *coax_t1458 = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18350))).type;
+        *coax_t1458 = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18353))).type;
         l_sp = ((int64_t)((uint64_t)(l_sp) + (uint64_t)(INT64_C(1))));
-        l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18352))).next;
+        l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18355))).next;
       }
       continue;
     }
     if (l_k == ((uint8_t)UINT64_C(13)))
     {
-      if ((((l_t).decl == INT64_C(0)) || coax_p_AG_has_flag(((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18357))).flags, UINT64_C(2097152))) || (((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18357))).head == INT64_C(0)))
+      if ((((l_t).decl == INT64_C(0)) || coax_p_AG_has_flag(((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18360))).flags, UINT64_C(2097152))) || (((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18360))).head == INT64_C(0)))
       {
         return 0;
       }
-      int64_t l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18360))).head;
+      int64_t l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18363))).head;
       while (l_vr > INT64_C(0))
       {
-        int64_t l_vt = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18362))).type;
-        if ((l_vt > INT64_C(0)) && (((*coax_elem_rv_t_AG_Type(l_types, l_vt, 18363))).kind != ((uint8_t)UINT64_C(1))))
+        int64_t l_vt = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18365))).type;
+        if ((l_vt > INT64_C(0)) && (((*coax_elem_rv_t_AG_Type(l_types, l_vt, 18366))).kind != ((uint8_t)UINT64_C(1))))
         {
           if (l_sp >= (l_stack).count)
           {
@@ -12185,7 +12208,7 @@ static _Bool coax_p_EVS_can_sample_type(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_
           ((l_stack).data[(int64_t)(l_sp)]) = l_vt;
           l_sp = ((int64_t)((uint64_t)(l_sp) + (uint64_t)(INT64_C(1))));
         }
-        l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18368))).next;
+        l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18371))).next;
       }
       continue;
     }
@@ -12200,7 +12223,7 @@ static _Bool coax_p_EVS_value_is_zero(coax_rv_t_AG_Type l_types, coax_rv_t_EVM_S
     return 1;
   }
   int64_t l_pt = coax_p_AG_physical_type(l_types, (l_v).type);
-  uint8_t l_k = ((*coax_elem_rv_t_AG_Type(l_types, l_pt, 18385))).kind;
+  uint8_t l_k = ((*coax_elem_rv_t_AG_Type(l_types, l_pt, 18388))).kind;
   if ((l_k == ((uint8_t)UINT64_C(4))) || (l_k == ((uint8_t)UINT64_C(2))))
   {
     return ((l_v).bits == UINT64_C(0));
@@ -12219,13 +12242,13 @@ static _Bool coax_p_EVS_value_is_zero(coax_rv_t_AG_Type l_types, coax_rv_t_EVM_S
   }
   if ((l_k == ((uint8_t)UINT64_C(10))) && ((l_v).agg_id != INT64_C(0)))
   {
-    coax_t_EVM_Storage l_s = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18391));
+    coax_t_EVM_Storage l_s = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18394));
     {
       int64_t coax_lo1459 = INT64_C(0);
       int64_t coax_hi1459 = (l_s).len;
       for (int64_t l_i = coax_lo1459; l_i < coax_hi1459; l_i++)
       {
-        if (!coax_p_EVS_value_is_zero(l_types, l_storages, l_slots_buf, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_s).off, l_i, 18393), 18393))))
+        if (!coax_p_EVS_value_is_zero(l_types, l_storages, l_slots_buf, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_s).off, l_i, 18396), 18396))))
         {
           return 0;
         }
@@ -12243,12 +12266,12 @@ static _Bool coax_p_EVS_is_owned_agg(uint8_t l_k) {
 static coax_t_EVM_Val coax_p_EVS_clone_val(coax_rv_t_AG_Type l_types, coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_storages, coax_v_t_EVM_Val l_slots_buf, coax_v_t_EVM_Str l_strs, coax_v_t_EVM_Holder l_ht, coax_t_EVM_Val l_v, coax_t_AG_Loc l_origin, int64_t l_origin_proc, coax_v_s64 l_err_out) {
   int64_t * coax_t1460;
   int64_t * coax_t1462;
-  if (((*coax_elem_v_s64(l_err_out, INT64_C(0), 18416)) != INT64_C(0)) || ((l_v).type < INT64_C(1)))
+  if (((*coax_elem_v_s64(l_err_out, INT64_C(0), 18419)) != INT64_C(0)) || ((l_v).type < INT64_C(1)))
   {
     return ((coax_t_EVM_Val){0});
   }
   int64_t l_pt = coax_p_AG_physical_type(l_types, (l_v).type);
-  uint8_t l_k = ((*coax_elem_rv_t_AG_Type(l_types, l_pt, 18418))).kind;
+  uint8_t l_k = ((*coax_elem_rv_t_AG_Type(l_types, l_pt, 18421))).kind;
   if (!coax_p_EVS_is_owned_agg(l_k))
   {
     coax_pr_EVM_inc_val(l_storages, l_strs, (&l_v));
@@ -12261,16 +12284,16 @@ static coax_t_EVM_Val coax_p_EVS_clone_val(coax_rv_t_AG_Type l_types, coax_v_t_E
   int64_t l_sid = coax_p_EVM_new_storage(l_m, l_storages, l_ht, l_origin, l_origin_proc);
   if (l_sid < INT64_C(1))
   {
-    coax_t1460 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18428)));
-    *coax_t1460 = coax_neg_s64(l_sid, 18428);
+    coax_t1460 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18431)));
+    *coax_t1460 = coax_neg_s64(l_sid, 18431);
     return ((coax_t_EVM_Val){0});
   }
-  int64_t l_src_len = ((*coax_elem_v_t_EVM_Storage(l_storages, (l_v).agg_id, 18431))).len;
+  int64_t l_src_len = ((*coax_elem_v_t_EVM_Storage(l_storages, (l_v).agg_id, 18434))).len;
   int64_t l_rc = coax_p_EVM_reserve(l_m, l_storages, l_slots_buf, l_ht, l_sid, l_src_len);
   if (l_rc != INT64_C(0))
   {
     coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
-    (*coax_elem_v_s64(l_err_out, INT64_C(0), 18435)) = l_rc;
+    (*coax_elem_v_s64(l_err_out, INT64_C(0), 18438)) = l_rc;
     return ((coax_t_EVM_Val){0});
   }
   {
@@ -12278,14 +12301,14 @@ static coax_t_EVM_Val coax_p_EVS_clone_val(coax_rv_t_AG_Type l_types, coax_v_t_E
     int64_t coax_hi1461 = l_src_len;
     for (int64_t l_i = coax_lo1461; l_i < coax_hi1461; l_i++)
     {
-      coax_t_EVM_Val l_child = coax_p_EVS_clone_val(l_types, l_m, l_storages, l_slots_buf, l_strs, l_ht, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_v).agg_id, 18439))).off, l_i, 18439), 18439)), l_origin, l_origin_proc, l_err_out);
-      if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18440)) != INT64_C(0))
+      coax_t_EVM_Val l_child = coax_p_EVS_clone_val(l_types, l_m, l_storages, l_slots_buf, l_strs, l_ht, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_v).agg_id, 18442))).off, l_i, 18442), 18442)), l_origin, l_origin_proc, l_err_out);
+      if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18443)) != INT64_C(0))
       {
         coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
         return ((coax_t_EVM_Val){0});
       }
-      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18444))).off, l_i, 18444), 18444)) = l_child;
-      coax_t1462 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18445))).len);
+      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18447))).off, l_i, 18447), 18447)) = l_child;
+      coax_t1462 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18448))).len);
       *coax_t1462 = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
     }
   }
@@ -12295,12 +12318,12 @@ static coax_t_EVM_Val coax_p_EVS_clone_val(coax_rv_t_AG_Type l_types, coax_v_t_E
 static coax_t_EVM_Val coax_p_EVS_deep_clone_probe_arg(coax_rv_t_AG_Type l_types, coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_storages, coax_v_t_EVM_Val l_slots_buf, coax_v_t_EVM_Str l_strs, coax_v_t_EVM_Holder l_ht, coax_t_EVM_Val l_v, coax_t_AG_Loc l_origin, int64_t l_origin_proc, coax_v_s64 l_err_out) {
   int64_t * coax_t1463;
   int64_t * coax_t1465;
-  if (((*coax_elem_v_s64(l_err_out, INT64_C(0), 18462)) != INT64_C(0)) || ((l_v).type < INT64_C(1)))
+  if (((*coax_elem_v_s64(l_err_out, INT64_C(0), 18465)) != INT64_C(0)) || ((l_v).type < INT64_C(1)))
   {
     return ((coax_t_EVM_Val){0});
   }
   int64_t l_pt = coax_p_AG_physical_type(l_types, (l_v).type);
-  if (((*coax_elem_rv_t_AG_Type(l_types, l_pt, 18464))).kind == ((uint8_t)UINT64_C(11)))
+  if (((*coax_elem_rv_t_AG_Type(l_types, l_pt, 18467))).kind == ((uint8_t)UINT64_C(11)))
   {
     if (((l_v).agg_id < INT64_C(1)) || ((l_v).count <= INT64_C(0)))
     {
@@ -12309,15 +12332,15 @@ static coax_t_EVM_Val coax_p_EVS_deep_clone_probe_arg(coax_rv_t_AG_Type l_types,
     int64_t l_sid = coax_p_EVM_new_storage(l_m, l_storages, l_ht, l_origin, l_origin_proc);
     if (l_sid < INT64_C(1))
     {
-      coax_t1463 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18470)));
-      *coax_t1463 = coax_neg_s64(l_sid, 18470);
+      coax_t1463 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18473)));
+      *coax_t1463 = coax_neg_s64(l_sid, 18473);
       return ((coax_t_EVM_Val){0});
     }
     int64_t l_rc = coax_p_EVM_reserve(l_m, l_storages, l_slots_buf, l_ht, l_sid, (l_v).count);
     if (l_rc != INT64_C(0))
     {
       coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
-      (*coax_elem_v_s64(l_err_out, INT64_C(0), 18476)) = l_rc;
+      (*coax_elem_v_s64(l_err_out, INT64_C(0), 18479)) = l_rc;
       return ((coax_t_EVM_Val){0});
     }
     {
@@ -12325,14 +12348,14 @@ static coax_t_EVM_Val coax_p_EVS_deep_clone_probe_arg(coax_rv_t_AG_Type l_types,
       int64_t coax_hi1464 = (l_v).count;
       for (int64_t l_k = coax_lo1464; l_k < coax_hi1464; l_k++)
       {
-        coax_t_EVM_Val l_child = coax_p_EVS_deep_clone_probe_arg(l_types, l_m, l_storages, l_slots_buf, l_strs, l_ht, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_v).agg_id, 18480))).off, (l_v).offset, 18480), l_k, 18480), 18480)), l_origin, l_origin_proc, l_err_out);
-        if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18481)) != INT64_C(0))
+        coax_t_EVM_Val l_child = coax_p_EVS_deep_clone_probe_arg(l_types, l_m, l_storages, l_slots_buf, l_strs, l_ht, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_v).agg_id, 18483))).off, (l_v).offset, 18483), l_k, 18483), 18483)), l_origin, l_origin_proc, l_err_out);
+        if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18484)) != INT64_C(0))
         {
           coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
           return ((coax_t_EVM_Val){0});
         }
-        (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18485))).off, l_k, 18485), 18485)) = l_child;
-        coax_t1465 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18486))).len);
+        (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18488))).off, l_k, 18488), 18488)) = l_child;
+        coax_t1465 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18489))).len);
         *coax_t1465 = ((int64_t)((uint64_t)(l_k) + (uint64_t)(INT64_C(1))));
       }
     }
@@ -12352,8 +12375,8 @@ static coax_t_EVM_Val coax_p_EVS_sum_val(coax_rv_t_AG_Type l_types, coax_v_t_EVM
   if (l_sid < INT64_C(1))
   {
     coax_p_EVM_dec_val(l_m, l_storages, l_slots_buf, l_strs, l_payload);
-    coax_t1466 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18515)));
-    *coax_t1466 = coax_neg_s64(l_sid, 18515);
+    coax_t1466 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18518)));
+    *coax_t1466 = coax_neg_s64(l_sid, 18518);
     return ((coax_t_EVM_Val){0});
   }
   int64_t l_rc = coax_p_EVM_reserve(l_m, l_storages, l_slots_buf, l_ht, l_sid, INT64_C(1));
@@ -12361,11 +12384,11 @@ static coax_t_EVM_Val coax_p_EVS_sum_val(coax_rv_t_AG_Type l_types, coax_v_t_EVM
   {
     coax_p_EVM_dec_val(l_m, l_storages, l_slots_buf, l_strs, l_payload);
     coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
-    (*coax_elem_v_s64(l_err_out, INT64_C(0), 18522)) = l_rc;
+    (*coax_elem_v_s64(l_err_out, INT64_C(0), 18525)) = l_rc;
     return ((coax_t_EVM_Val){0});
   }
-  (*coax_elem_v_t_EVM_Val(l_slots_buf, ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18525))).off, 18525)) = l_payload;
-  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18526))).len = INT64_C(1);
+  (*coax_elem_v_t_EVM_Val(l_slots_buf, ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18528))).off, 18528)) = l_payload;
+  ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18529))).len = INT64_C(1);
   return ((coax_t_EVM_Val){.type = l_tid, .sum_tag = l_tag, .agg_id = l_sid});
 }
 
@@ -12384,12 +12407,12 @@ static coax_t_EVM_Val coax_p_EVS_sample_value(coax_rv_t_AG_Node l_nodes, coax_rv
   int64_t * coax_t1480;
   int64_t * coax_t1482;
   int64_t * coax_t1483;
-  if (((*coax_elem_v_s64(l_err_out, INT64_C(0), 18545)) != INT64_C(0)) || (l_tid < INT64_C(1)))
+  if (((*coax_elem_v_s64(l_err_out, INT64_C(0), 18548)) != INT64_C(0)) || (l_tid < INT64_C(1)))
   {
     return ((coax_t_EVM_Val){0});
   }
   int64_t l_pt = coax_p_AG_physical_type(l_types, l_tid);
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_pt, 18547));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_pt, 18550));
   uint8_t l_k = (l_t).kind;
   if (l_k == ((uint8_t)UINT64_C(4)))
   {
@@ -12397,32 +12420,32 @@ static coax_t_EVM_Val coax_p_EVS_sample_value(coax_rv_t_AG_Node l_nodes, coax_rv
   }
   if (l_k == ((uint8_t)UINT64_C(9)))
   {
-    int64_t l_mc = coax_p_AG_list_count(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18553))).head, (l_nodes).count);
-    int64_t l_pick = ((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, ((uint64_t)coax_cast_su((int64_t)(l_mc), UINT64_C(18446744073709551615), 18554)))), INT64_C(9223372036854775807), 18554));
-    int64_t l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18555))).head;
+    int64_t l_mc = coax_p_AG_list_count(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18556))).head, (l_nodes).count);
+    int64_t l_pick = ((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, ((uint64_t)coax_cast_su((int64_t)(l_mc), UINT64_C(18446744073709551615), 18557)))), INT64_C(9223372036854775807), 18557));
+    int64_t l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18558))).head;
     {
       int64_t coax_lo1467 = INT64_C(0);
       int64_t coax_hi1467 = l_pick;
       for (int64_t l__ = coax_lo1467; l__ < coax_hi1467; l__++)
       {
-        l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18556))).next;
+        l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18559))).next;
       }
     }
-    return ((coax_t_EVM_Val){.type = l_tid, .bits = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18557))).value});
+    return ((coax_t_EVM_Val){.type = l_tid, .bits = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18560))).value});
   }
   if (l_k == ((uint8_t)UINT64_C(2)))
   {
     uint64_t l_mode = coax_p_EVS_rng_bounded(l_rng, UINT64_C(8));
     if ((l_t).is_signed)
     {
-      int64_t l_hi = ((int64_t)coax_cast_us((uint64_t)(coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64((l_t).bits, INT64_C(1), 18562)), UINT64_C(4294967295), 18562))), 18562), UINT64_C(1), 18562)), INT64_C(9223372036854775807), 18562));
+      int64_t l_hi = ((int64_t)coax_cast_us((uint64_t)(coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64((l_t).bits, INT64_C(1), 18565)), UINT64_C(4294967295), 18565))), 18565), UINT64_C(1), 18565)), INT64_C(9223372036854775807), 18565));
       int64_t l_span_s = ((((l_t).bits == INT64_C(8)) || ((l_t).bits == INT64_C(16))) ? l_hi : INT64_C(1000000));
       coax_a10_s64 l_corners = ((coax_a10_s64){{INT64_C(0), INT64_C(1), INT64_C(-1), INT64_C(2), INT64_C(-2), INT64_C(100), INT64_C(101), INT64_C(-100), INT64_C(127), INT64_C(-128)}});
       coax_a5_s64 l_ext = ((coax_a5_s64){{INT64_C(0), INT64_C(1), INT64_C(-1), INT64_C(2147483647), INT64_C(-2147483648)}});
-      int64_t l_v = ((l_mode == UINT64_C(0)) ? (l_corners).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(10))), INT64_C(9223372036854775807), 18566)), 10, 18566)] : ((l_mode <= UINT64_C(3)) ? ((int64_t)((uint64_t)(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, ((uint64_t)(coax_add_s64(coax_mul_s64(INT64_C(2), l_span_s, 18567), INT64_C(1), 18567))))), INT64_C(9223372036854775807), 18567))) - (uint64_t)(l_span_s))) : (((l_mode <= UINT64_C(6)) || (l_case_idx < UINT64_C(128))) ? (coax_t1468 = ((int64_t)coax_cast_us((uint64_t)((coax_t1469 = coax_p_EVS_rng_next(l_rng), coax_t1470 = ((uint64_t)((((l_t).bits >= INT64_C(64)) ? ((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(INT64_C(40)))) : l_hi))), coax_mod_u64(coax_t1469, coax_t1470, 18568))), INT64_C(9223372036854775807), 18568)), coax_t1471 = ((((uint64_t)(coax_p_EVS_rng_next(l_rng) & UINT64_C(1))) != UINT64_C(0)) ? INT64_C(1) : INT64_C(-1)), ((int64_t)((uint64_t)(coax_t1468) * (uint64_t)(coax_t1471)))) : ((((uint64_t)(coax_p_EVS_rng_next(l_rng) & UINT64_C(1))) != UINT64_C(0)) ? (l_ext).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(5))), INT64_C(9223372036854775807), 18569)), 5, 18569)] : ((int64_t)(coax_p_EVS_rng_next(l_rng)))))));
+      int64_t l_v = ((l_mode == UINT64_C(0)) ? (l_corners).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(10))), INT64_C(9223372036854775807), 18569)), 10, 18569)] : ((l_mode <= UINT64_C(3)) ? ((int64_t)((uint64_t)(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, ((uint64_t)(coax_add_s64(coax_mul_s64(INT64_C(2), l_span_s, 18570), INT64_C(1), 18570))))), INT64_C(9223372036854775807), 18570))) - (uint64_t)(l_span_s))) : (((l_mode <= UINT64_C(6)) || (l_case_idx < UINT64_C(128))) ? (coax_t1468 = ((int64_t)coax_cast_us((uint64_t)((coax_t1469 = coax_p_EVS_rng_next(l_rng), coax_t1470 = ((uint64_t)((((l_t).bits >= INT64_C(64)) ? ((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(INT64_C(40)))) : l_hi))), coax_mod_u64(coax_t1469, coax_t1470, 18571))), INT64_C(9223372036854775807), 18571)), coax_t1471 = ((((uint64_t)(coax_p_EVS_rng_next(l_rng) & UINT64_C(1))) != UINT64_C(0)) ? INT64_C(1) : INT64_C(-1)), ((int64_t)((uint64_t)(coax_t1468) * (uint64_t)(coax_t1471)))) : ((((uint64_t)(coax_p_EVS_rng_next(l_rng) & UINT64_C(1))) != UINT64_C(0)) ? (l_ext).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(5))), INT64_C(9223372036854775807), 18572)), 5, 18572)] : ((int64_t)(coax_p_EVS_rng_next(l_rng)))))));
       if ((l_t).bits < INT64_C(64))
       {
-        int64_t l_lo = coax_neg_s64(coax_shl_s64(INT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64((l_t).bits, INT64_C(1), 18571)), UINT64_C(4294967295), 18571))), 18571), 18571);
+        int64_t l_lo = coax_neg_s64(coax_shl_s64(INT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)(coax_sub_s64((l_t).bits, INT64_C(1), 18574)), UINT64_C(4294967295), 18574))), 18574), 18574);
         if (l_v < l_lo)
         {
           l_v = l_lo;
@@ -12434,23 +12457,23 @@ static coax_t_EVM_Val coax_p_EVS_sample_value(coax_rv_t_AG_Node l_nodes, coax_rv
       }
       return ((coax_t_EVM_Val){.type = l_tid, .bits = coax_p_EVO_canon_bits((l_t).bits, 1, ((uint64_t)(l_v)))});
     }
-    uint64_t l_hi = (((l_t).bits >= INT64_C(64)) ? UINT64_C(18446744073709551615) : coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)((l_t).bits), UINT64_C(4294967295), 18577))), 18577), UINT64_C(1), 18577));
+    uint64_t l_hi = (((l_t).bits >= INT64_C(64)) ? UINT64_C(18446744073709551615) : coax_sub_u64(coax_shl_u64(UINT64_C(1), (int64_t)(((uint32_t)coax_cast_su((int64_t)((l_t).bits), UINT64_C(4294967295), 18580))), 18580), UINT64_C(1), 18580));
     coax_a8_u64 l_b8 = ((coax_a8_u64){{UINT64_C(0), UINT64_C(1), UINT64_C(2), UINT64_C(127), UINT64_C(128), UINT64_C(254), UINT64_C(255), UINT64_C(255)}});
     coax_a8_u64 l_ucorn = ((coax_a8_u64){{UINT64_C(0), UINT64_C(1), UINT64_C(2), UINT64_C(100), UINT64_C(101), UINT64_C(255), UINT64_C(256), UINT64_C(65535)}});
     uint64_t l_cap = (((l_t).bits == INT64_C(64)) ? ((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(UINT64_C(40)))) : l_hi);
-    uint64_t l_raw = (((l_t).bits == INT64_C(8)) ? ((l_mode <= UINT64_C(2)) ? (l_b8).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(8))), INT64_C(9223372036854775807), 18581)), 8, 18581)] : coax_p_EVS_rng_bounded(l_rng, UINT64_C(256))) : ((l_mode == UINT64_C(0)) ? ((uint64_t)((l_ucorn).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(8))), INT64_C(9223372036854775807), 18582)), 8, 18582)] & l_hi)) : (((l_mode <= UINT64_C(5)) || (l_case_idx < UINT64_C(128))) ? coax_p_EVS_rng_bounded(l_rng, coax_add_u64(l_cap, UINT64_C(1), 18583)) : ((((uint64_t)(coax_p_EVS_rng_next(l_rng) & UINT64_C(1))) != UINT64_C(0)) ? l_hi : ((uint64_t)(coax_p_EVS_rng_next(l_rng) & l_hi))))));
+    uint64_t l_raw = (((l_t).bits == INT64_C(8)) ? ((l_mode <= UINT64_C(2)) ? (l_b8).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(8))), INT64_C(9223372036854775807), 18584)), 8, 18584)] : coax_p_EVS_rng_bounded(l_rng, UINT64_C(256))) : ((l_mode == UINT64_C(0)) ? ((uint64_t)((l_ucorn).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(8))), INT64_C(9223372036854775807), 18585)), 8, 18585)] & l_hi)) : (((l_mode <= UINT64_C(5)) || (l_case_idx < UINT64_C(128))) ? coax_p_EVS_rng_bounded(l_rng, coax_add_u64(l_cap, UINT64_C(1), 18586)) : ((((uint64_t)(coax_p_EVS_rng_next(l_rng) & UINT64_C(1))) != UINT64_C(0)) ? l_hi : ((uint64_t)(coax_p_EVS_rng_next(l_rng) & l_hi))))));
     return ((coax_t_EVM_Val){.type = l_tid, .bits = l_raw});
   }
   if (l_k == ((uint8_t)UINT64_C(3)))
   {
     uint64_t l_fm = coax_p_EVS_rng_bounded(l_rng, UINT64_C(8));
     coax_a8_u64 l_fcorn = (coax_t1472 = coax_f64_bits(0x1p+0), coax_t1473 = coax_f64_bits(-0x1p+0), coax_t1474 = coax_f64_bits(0x1p-1), coax_t1475 = coax_f64_bits(-0x1p-1), coax_t1476 = coax_f64_bits(0x1.9p+6), coax_t1477 = coax_f64_bits(-0x1.9p+6), ((coax_a8_u64){{UINT64_C(0), UINT64_C(9223372036854775808), coax_t1472, coax_t1473, coax_t1474, coax_t1475, coax_t1476, coax_t1477}}));
-    uint64_t l_fb = ((l_fm == UINT64_C(0)) ? (l_fcorn).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(8))), INT64_C(9223372036854775807), 18590)), 8, 18590)] : ((l_fm <= UINT64_C(5)) ? coax_f64_bits(((((double)(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(200001))), INT64_C(9223372036854775807), 18591)))) - 0x1.86ap+16) / 0x1p+4)) : coax_f64_bits(((((double)(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(20000001))), INT64_C(9223372036854775807), 18592)))) - 0x1.312dp+23) * 0x1.0624dd2f1a9fcp-10))));
+    uint64_t l_fb = ((l_fm == UINT64_C(0)) ? (l_fcorn).e[coax_index(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(8))), INT64_C(9223372036854775807), 18593)), 8, 18593)] : ((l_fm <= UINT64_C(5)) ? coax_f64_bits(((((double)(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(200001))), INT64_C(9223372036854775807), 18594)))) - 0x1.86ap+16) / 0x1p+4)) : coax_f64_bits(((((double)(((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(20000001))), INT64_C(9223372036854775807), 18595)))) - 0x1.312dp+23) * 0x1.0624dd2f1a9fcp-10))));
     return ((coax_t_EVM_Val){.type = l_tid, .f_bits = coax_p_EVO_round_float_bits(((l_t).bits == INT64_C(32)), l_fb)});
   }
   if (l_k == ((uint8_t)UINT64_C(5)))
   {
-    int64_t l_slen = ((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(17))), INT64_C(9223372036854775807), 18596));
+    int64_t l_slen = ((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(17))), INT64_C(9223372036854775807), 18599));
     if (l_slen == INT64_C(0))
     {
       return ((coax_t_EVM_Val){.type = l_tid});
@@ -12458,8 +12481,8 @@ static coax_t_EVM_Val coax_p_EVS_sample_value(coax_rv_t_AG_Node l_nodes, coax_rv
     int64_t l_sid = coax_p_EVM_new_str(l_m, l_strs, l_str_bytes, l_slen);
     if (l_sid < INT64_C(1))
     {
-      coax_t1478 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18600)));
-      *coax_t1478 = coax_neg_s64(l_sid, 18600);
+      coax_t1478 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18603)));
+      *coax_t1478 = coax_neg_s64(l_sid, 18603);
       return ((coax_t_EVM_Val){0});
     }
     coax_string l_alpha = COAX_STR("ab01_xyz\n ", 10);
@@ -12468,15 +12491,15 @@ static coax_t_EVM_Val coax_p_EVS_sample_value(coax_rv_t_AG_Node l_nodes, coax_rv
       int64_t coax_hi1479 = l_slen;
       for (int64_t l_i = coax_lo1479; l_i < coax_hi1479; l_i++)
       {
-        uint8_t l_ch = ((coax_p_EVS_rng_bounded(l_rng, UINT64_C(4)) == UINT64_C(0)) ? ((uint8_t)coax_cast_uu((uint64_t)(coax_add_u64(UINT64_C(32), coax_p_EVS_rng_bounded(l_rng, UINT64_C(95)), 18605)), UINT64_C(255), 18605)) : coax_byte(l_alpha, ((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(10))), INT64_C(9223372036854775807), 18605)), 18605));
-        (*coax_elem_v_u8(l_str_bytes, coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 18606))).off, l_i, 18606), 18606)) = l_ch;
+        uint8_t l_ch = ((coax_p_EVS_rng_bounded(l_rng, UINT64_C(4)) == UINT64_C(0)) ? ((uint8_t)coax_cast_uu((uint64_t)(coax_add_u64(UINT64_C(32), coax_p_EVS_rng_bounded(l_rng, UINT64_C(95)), 18608)), UINT64_C(255), 18608)) : coax_byte(l_alpha, ((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(10))), INT64_C(9223372036854775807), 18608)), 18608));
+        (*coax_elem_v_u8(l_str_bytes, coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 18609))).off, l_i, 18609), 18609)) = l_ch;
       }
     }
     return ((coax_t_EVM_Val){.type = l_tid, .str_id = l_sid, .count = l_slen});
   }
   if ((l_k == ((uint8_t)UINT64_C(10))) || (l_k == ((uint8_t)UINT64_C(11))))
   {
-    int64_t l_alen = ((l_k == ((uint8_t)UINT64_C(10))) ? (l_t).length : ((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(17))), INT64_C(9223372036854775807), 18611)));
+    int64_t l_alen = ((l_k == ((uint8_t)UINT64_C(10))) ? (l_t).length : ((int64_t)coax_cast_us((uint64_t)(coax_p_EVS_rng_bounded(l_rng, UINT64_C(17))), INT64_C(9223372036854775807), 18614)));
     if (l_alen == INT64_C(0))
     {
       return ((coax_t_EVM_Val){.type = l_tid});
@@ -12484,15 +12507,15 @@ static coax_t_EVM_Val coax_p_EVS_sample_value(coax_rv_t_AG_Node l_nodes, coax_rv
     int64_t l_sid = coax_p_EVM_new_storage(l_m, l_storages, l_ht, l_origin, INT64_C(0));
     if (l_sid < INT64_C(1))
     {
-      coax_t1480 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18614)));
-      *coax_t1480 = coax_neg_s64(l_sid, 18614);
+      coax_t1480 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18617)));
+      *coax_t1480 = coax_neg_s64(l_sid, 18617);
       return ((coax_t_EVM_Val){0});
     }
     int64_t l_rc = coax_p_EVM_reserve(l_m, l_storages, l_slots_buf, l_ht, l_sid, l_alen);
     if (l_rc != INT64_C(0))
     {
       coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
-      (*coax_elem_v_s64(l_err_out, INT64_C(0), 18616)) = l_rc;
+      (*coax_elem_v_s64(l_err_out, INT64_C(0), 18619)) = l_rc;
       return ((coax_t_EVM_Val){0});
     }
     {
@@ -12501,13 +12524,13 @@ static coax_t_EVM_Val coax_p_EVS_sample_value(coax_rv_t_AG_Node l_nodes, coax_rv
       for (int64_t l_i = coax_lo1481; l_i < coax_hi1481; l_i++)
       {
         coax_t_EVM_Val l_el = coax_p_EVS_sample_value(l_nodes, l_types, l_m, l_storages, l_slots_buf, l_strs, l_str_bytes, l_ht, (l_t).elem, l_rng, l_case_idx, l_origin, l_err_out);
-        if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18619)) != INT64_C(0))
+        if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18622)) != INT64_C(0))
         {
           coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
           return ((coax_t_EVM_Val){0});
         }
-        (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18620))).off, l_i, 18620), 18620)) = l_el;
-        coax_t1482 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18621))).len);
+        (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18623))).off, l_i, 18623), 18623)) = l_el;
+        coax_t1482 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18624))).len);
         *coax_t1482 = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
       }
     }
@@ -12520,7 +12543,7 @@ static coax_t_EVM_Val coax_p_EVS_sample_value(coax_rv_t_AG_Node l_nodes, coax_rv
       return ((coax_t_EVM_Val){.type = l_tid, .sum_tag = ((uint32_t)UINT64_C(0))});
     }
     coax_t_EVM_Val l_pay = coax_p_EVS_sample_value(l_nodes, l_types, l_m, l_storages, l_slots_buf, l_strs, l_str_bytes, l_ht, (l_t).elem, l_rng, l_case_idx, l_origin, l_err_out);
-    if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18628)) != INT64_C(0))
+    if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18631)) != INT64_C(0))
     {
       return ((coax_t_EVM_Val){0});
     }
@@ -12531,50 +12554,50 @@ static coax_t_EVM_Val coax_p_EVS_sample_value(coax_rv_t_AG_Node l_nodes, coax_rv
     int64_t l_sid = coax_p_EVM_new_storage(l_m, l_storages, l_ht, l_origin, INT64_C(0));
     if (l_sid < INT64_C(1))
     {
-      coax_t1483 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18633)));
-      *coax_t1483 = coax_neg_s64(l_sid, 18633);
+      coax_t1483 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 18636)));
+      *coax_t1483 = coax_neg_s64(l_sid, 18636);
       return ((coax_t_EVM_Val){0});
     }
-    int64_t l_fc = coax_p_AG_list_count(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18634))).head, (l_nodes).count);
+    int64_t l_fc = coax_p_AG_list_count(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18637))).head, (l_nodes).count);
     int64_t l_rc = coax_p_EVM_reserve(l_m, l_storages, l_slots_buf, l_ht, l_sid, l_fc);
     if (l_rc != INT64_C(0))
     {
       coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
-      (*coax_elem_v_s64(l_err_out, INT64_C(0), 18636)) = l_rc;
+      (*coax_elem_v_s64(l_err_out, INT64_C(0), 18639)) = l_rc;
       return ((coax_t_EVM_Val){0});
     }
-    int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18637))).head;
+    int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18640))).head;
     int64_t l_idx = INT64_C(0);
     while (l_f >= INT64_C(1))
     {
-      coax_t_EVM_Val l_fv = coax_p_EVS_sample_value(l_nodes, l_types, l_m, l_storages, l_slots_buf, l_strs, l_str_bytes, l_ht, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18640))).type, l_rng, l_case_idx, l_origin, l_err_out);
-      if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18641)) != INT64_C(0))
+      coax_t_EVM_Val l_fv = coax_p_EVS_sample_value(l_nodes, l_types, l_m, l_storages, l_slots_buf, l_strs, l_str_bytes, l_ht, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18643))).type, l_rng, l_case_idx, l_origin, l_err_out);
+      if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18644)) != INT64_C(0))
       {
         coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
         return ((coax_t_EVM_Val){0});
       }
-      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18642))).off, l_idx, 18642), 18642)) = l_fv;
-      l_idx = coax_add_s64(l_idx, INT64_C(1), 18643);
-      ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18644))).len = l_idx;
-      l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18645))).next;
+      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18645))).off, l_idx, 18645), 18645)) = l_fv;
+      l_idx = coax_add_s64(l_idx, INT64_C(1), 18646);
+      ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 18647))).len = l_idx;
+      l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18648))).next;
     }
     return ((coax_t_EVM_Val){.type = l_tid, .agg_id = l_sid});
   }
-  int64_t l_vc = coax_p_AG_list_count(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18649))).head, (l_nodes).count);
-  uint32_t l_ord = ((uint32_t)coax_cast_uu((uint64_t)(coax_p_EVS_rng_bounded(l_rng, ((uint64_t)coax_cast_su((int64_t)(l_vc), UINT64_C(18446744073709551615), 18650)))), UINT64_C(4294967295), 18650));
-  int64_t l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18651))).head;
+  int64_t l_vc = coax_p_AG_list_count(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18652))).head, (l_nodes).count);
+  uint32_t l_ord = ((uint32_t)coax_cast_uu((uint64_t)(coax_p_EVS_rng_bounded(l_rng, ((uint64_t)coax_cast_su((int64_t)(l_vc), UINT64_C(18446744073709551615), 18653)))), UINT64_C(4294967295), 18653));
+  int64_t l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18654))).head;
   {
     int64_t coax_lo1484 = INT64_C(0);
     int64_t coax_hi1484 = ((int64_t)(l_ord));
     for (int64_t l__ = coax_lo1484; l__ < coax_hi1484; l__++)
     {
-      l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18652))).next;
+      l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18655))).next;
     }
   }
-  int64_t l_vt = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18653))).type;
-  _Bool l_has_pay = (((*coax_elem_rv_t_AG_Type(l_types, l_vt, 18654))).kind != ((uint8_t)UINT64_C(1)));
+  int64_t l_vt = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18656))).type;
+  _Bool l_has_pay = (((*coax_elem_rv_t_AG_Type(l_types, l_vt, 18657))).kind != ((uint8_t)UINT64_C(1)));
   coax_t_EVM_Val l_pay = (l_has_pay ? coax_p_EVS_sample_value(l_nodes, l_types, l_m, l_storages, l_slots_buf, l_strs, l_str_bytes, l_ht, l_vt, l_rng, l_case_idx, l_origin, l_err_out) : ((coax_t_EVM_Val){0}));
-  if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18656)) != INT64_C(0))
+  if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 18659)) != INT64_C(0))
   {
     return ((coax_t_EVM_Val){0});
   }
@@ -12586,23 +12609,23 @@ static uint8_t coax_p_EVS_text_byte(coax_rv_t_AG_Node l_nodes, coax_rv_t_EVM_Sto
   int64_t coax_t1486;
   if ((l_v).agg_id >= INT64_C(1))
   {
-    return ((uint8_t)(((*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18670))).off, (l_v).offset, 18670), l_idx, 18670), 18670))).bits));
+    return ((uint8_t)(((*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18673))).off, (l_v).offset, 18673), l_idx, 18673), 18673))).bits));
   }
   if ((l_v).str_id >= INT64_C(1))
   {
-    return (*coax_elem_rv_u8(l_str_bytes, coax_add_s64(coax_add_s64(((*coax_elem_rv_t_EVM_Str(l_strs, (l_v).str_id, 18673))).off, (l_v).offset, 18673), l_idx, 18673), 18673));
+    return (*coax_elem_rv_u8(l_str_bytes, coax_add_s64(coax_add_s64(((*coax_elem_rv_t_EVM_Str(l_strs, (l_v).str_id, 18676))).off, (l_v).offset, 18676), l_idx, 18676), 18676));
   }
-  return (coax_t1485 = ((*coax_elem_rv_t_AG_Node(l_nodes, coax_neg_s64((l_v).str_id, 18675), 18675))).name, coax_t1486 = coax_add_s64((l_v).offset, l_idx, 18675), coax_byte(coax_t1485, coax_t1486, 18675));
+  return (coax_t1485 = ((*coax_elem_rv_t_AG_Node(l_nodes, coax_neg_s64((l_v).str_id, 18678), 18678))).name, coax_t1486 = coax_add_s64((l_v).offset, l_idx, 18678), coax_byte(coax_t1485, coax_t1486, 18678));
 }
 
 static void coax_p_EVS_put_byte(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, uint8_t l_b) {
-  if (((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18679))).pos >= (l_out).count)
+  if (((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18682))).pos >= (l_out).count)
   {
-    ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18680))).overflow = 1;
+    ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18683))).overflow = 1;
     return;
   }
-  (*coax_elem_v_u8(l_out, ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18683))).pos, 18683)) = l_b;
-  ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18684))).pos = coax_add_s64(((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18684))).pos, INT64_C(1), 18684);
+  (*coax_elem_v_u8(l_out, ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18686))).pos, 18686)) = l_b;
+  ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18687))).pos = coax_add_s64(((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 18687))).pos, INT64_C(1), 18687);
 }
 
 static void coax_p_EVS_put_str(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_string l_s) {
@@ -12628,17 +12651,17 @@ static void coax_p_EVS_put_u64(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, uint64_t 
   uint64_t l_cur = l_v;
   while (l_cur != UINT64_C(0))
   {
-    coax_t1488 = &((l_tmp).e[coax_index(l_n, 20, 18700)]);
+    coax_t1488 = &((l_tmp).e[coax_index(l_n, 20, 18703)]);
     *coax_t1488 = ((uint8_t)(((uint64_t)((uint64_t)(UINT64_C(48)) + (uint64_t)(((uint64_t)((uint64_t)(l_cur) % (uint64_t)(UINT64_C(10)))))))));
     l_cur = ((uint64_t)((uint64_t)(l_cur) / (uint64_t)(UINT64_C(10))));
-    l_n = coax_add_s64(l_n, INT64_C(1), 18702);
+    l_n = coax_add_s64(l_n, INT64_C(1), 18705);
   }
   {
     int64_t coax_lo1489 = INT64_C(0);
     int64_t coax_hi1489 = l_n;
     for (int64_t l_j = coax_lo1489; l_j < coax_hi1489; l_j++)
     {
-      coax_p_EVS_put_byte(l_out, l_st, (l_tmp).e[coax_index(((int64_t)((uint64_t)(((int64_t)((uint64_t)(l_n) - (uint64_t)(INT64_C(1))))) - (uint64_t)(l_j))), 20, 18705)]);
+      coax_p_EVS_put_byte(l_out, l_st, (l_tmp).e[coax_index(((int64_t)((uint64_t)(((int64_t)((uint64_t)(l_n) - (uint64_t)(INT64_C(1))))) - (uint64_t)(l_j))), 20, 18708)]);
     }
   }
 }
@@ -12692,8 +12715,8 @@ static void coax_p_EVS_escape_str_val(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, co
       if ((l_c < ((uint8_t)UINT64_C(32))) || (l_c >= ((uint8_t)UINT64_C(127))))
       {
         coax_p_EVS_put_str(l_out, l_st, COAX_STR("\\x", 2));
-        coax_p_EVS_put_byte(l_out, l_st, coax_byte(l_hex, ((int64_t)(((uint8_t)((uint8_t)(l_c) >> (int64_t)(((uint8_t)UINT64_C(4))))))), 18739));
-        coax_p_EVS_put_byte(l_out, l_st, coax_byte(l_hex, ((int64_t)(((uint8_t)(l_c & ((uint8_t)UINT64_C(15)))))), 18740));
+        coax_p_EVS_put_byte(l_out, l_st, coax_byte(l_hex, ((int64_t)(((uint8_t)((uint8_t)(l_c) >> (int64_t)(((uint8_t)UINT64_C(4))))))), 18742));
+        coax_p_EVS_put_byte(l_out, l_st, coax_byte(l_hex, ((int64_t)(((uint8_t)(l_c & ((uint8_t)UINT64_C(15)))))), 18743));
       }
       else
       {
@@ -12752,31 +12775,31 @@ static void coax_p_EVS_fmt_float_show(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, _B
   while (l_v >= 0x1.1c37937e08p+53)
   {
     l_v = (l_v / 0x1.1c37937e08p+53);
-    l_exp10 = coax_add_s64(l_exp10, INT64_C(16), 18769);
+    l_exp10 = coax_add_s64(l_exp10, INT64_C(16), 18772);
   }
   while (l_v >= 0x1.4p+3)
   {
     l_v = (l_v / 0x1.4p+3);
-    l_exp10 = coax_add_s64(l_exp10, INT64_C(1), 18770);
+    l_exp10 = coax_add_s64(l_exp10, INT64_C(1), 18773);
   }
   while (l_v < 0x1.203af9ee75616p-50)
   {
     l_v = (l_v * 0x1.1c37937e08p+53);
-    l_exp10 = coax_sub_s64(l_exp10, INT64_C(16), 18771);
+    l_exp10 = coax_sub_s64(l_exp10, INT64_C(16), 18774);
   }
   while (l_v < 0x1p+0)
   {
     l_v = (l_v * 0x1.4p+3);
-    l_exp10 = coax_sub_s64(l_exp10, INT64_C(1), 18772);
+    l_exp10 = coax_sub_s64(l_exp10, INT64_C(1), 18775);
   }
   int64_t l_prec = (l_is_f32 ? INT64_C(7) : INT64_C(15));
   double l_scale = (l_is_f32 ? 0x1.e848p+19 : 0x1.6bcc41e9p+46);
   uint64_t l_lim_carry = (l_is_f32 ? UINT64_C(10000000) : UINT64_C(1000000000000000));
-  uint64_t l_sig = ((uint64_t)coax_ftoi_u((double)(floor(((l_v * l_scale) + 0x1p-1))), UINT64_C(18446744073709551615), 18776));
+  uint64_t l_sig = ((uint64_t)coax_ftoi_u((double)(floor(((l_v * l_scale) + 0x1p-1))), UINT64_C(18446744073709551615), 18779));
   if (l_sig >= l_lim_carry)
   {
     l_sig = ((uint64_t)((uint64_t)(l_sig) / (uint64_t)(UINT64_C(10))));
-    l_exp10 = coax_add_s64(l_exp10, INT64_C(1), 18779);
+    l_exp10 = coax_add_s64(l_exp10, INT64_C(1), 18782);
   }
   coax_a16_u8 l_digs = ((coax_a16_u8){0});
   {
@@ -12859,7 +12882,7 @@ static void coax_p_EVS_fmt_float_show(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, _B
   }
   coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(101)));
   coax_p_EVS_put_byte(l_out, l_st, ((l_exp10 < INT64_C(0)) ? ((uint8_t)UINT64_C(45)) : ((uint8_t)UINT64_C(43))));
-  int64_t l_ae = ((l_exp10 < INT64_C(0)) ? coax_neg_s64(l_exp10, 18814) : l_exp10);
+  int64_t l_ae = ((l_exp10 < INT64_C(0)) ? coax_neg_s64(l_exp10, 18817) : l_exp10);
   if (l_ae < INT64_C(10))
   {
     coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(48)));
@@ -12886,7 +12909,7 @@ static void coax_p_EVS_fmt_float_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, _Bo
         int64_t coax_hi1501 = INT64_C(7);
         for (int64_t l_dp = coax_lo1501; l_dp < coax_hi1501; l_dp++)
         {
-          uint64_t l_sc = ((uint64_t)coax_ftoi_u((double)(floor(((l_av * ((double)(l_mult))) + 0x1p-1))), UINT64_C(18446744073709551615), 18830));
+          uint64_t l_sc = ((uint64_t)coax_ftoi_u((double)(floor(((l_av * ((double)(l_mult))) + 0x1p-1))), UINT64_C(18446744073709551615), 18833));
           double l_cand = ((((uint64_t)((uint64_t)(l_canon) >> (int64_t)(UINT64_C(63)))) != UINT64_C(0)) ? (-(((double)(l_sc)) / ((double)(l_mult)))) : (((double)(l_sc)) / ((double)(l_mult))));
           if (coax_p_EVO_round_float_bits(l_is_f32, coax_f64_bits(l_cand)) == l_canon)
           {
@@ -12894,7 +12917,7 @@ static void coax_p_EVS_fmt_float_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, _Bo
             {
               coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(45)));
             }
-            coax_p_EVS_put_u64(l_out, l_st, coax_div_u64(l_sc, l_mult, 18834));
+            coax_p_EVS_put_u64(l_out, l_st, coax_div_u64(l_sc, l_mult, 18837));
             coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(46)));
             if (l_dp == INT64_C(0))
             {
@@ -12902,7 +12925,7 @@ static void coax_p_EVS_fmt_float_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, _Bo
             }
             else
             {
-              uint64_t l_rem = coax_mod_u64(l_sc, l_mult, 18839);
+              uint64_t l_rem = coax_mod_u64(l_sc, l_mult, 18842);
               coax_a6_u8 l_fdigs = ((coax_a6_u8){0});
               {
                 int64_t coax_lo1502 = INT64_C(0);
@@ -12929,7 +12952,7 @@ static void coax_p_EVS_fmt_float_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, _Bo
             }
             return;
           }
-          l_mult = coax_mul_u64(l_mult, UINT64_C(10), 18850);
+          l_mult = coax_mul_u64(l_mult, UINT64_C(10), 18853);
         }
       }
     }
@@ -12953,7 +12976,7 @@ static void coax_p_EVS_show_val(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_rv_
     return;
   }
   int64_t l_pt = coax_p_AG_physical_type(l_types, (l_v).type);
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_pt, 18878));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_pt, 18881));
   uint8_t l_k = (l_t).kind;
   if (l_k == ((uint8_t)UINT64_C(4)))
   {
@@ -12962,17 +12985,17 @@ static void coax_p_EVS_show_val(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_rv_
   }
   if (l_k == ((uint8_t)UINT64_C(9)))
   {
-    int64_t l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18885))).head;
+    int64_t l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18888))).head;
     while (l_cur > INT64_C(0))
     {
-      if (((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18887))).value == (l_v).bits)
+      if (((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18890))).value == (l_v).bits)
       {
-        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18888))).name);
+        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18891))).name);
         coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(46)));
-        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18890))).name);
+        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18893))).name);
         return;
       }
-      l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18893))).next;
+      l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18896))).next;
     }
     if ((l_t).is_signed)
     {
@@ -13011,8 +13034,8 @@ static void coax_p_EVS_show_val(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_rv_
     coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(91)));
     if ((l_v).agg_id != INT64_C(0))
     {
-      int64_t l_cnt = ((l_k == ((uint8_t)UINT64_C(11))) ? (l_v).count : ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18915))).len);
-      int64_t l_base = coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18916))).off, ((l_k == ((uint8_t)UINT64_C(11))) ? (l_v).offset : INT64_C(0)), 18916);
+      int64_t l_cnt = ((l_k == ((uint8_t)UINT64_C(11))) ? (l_v).count : ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18918))).len);
+      int64_t l_base = coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18919))).off, ((l_k == ((uint8_t)UINT64_C(11))) ? (l_v).offset : INT64_C(0)), 18919);
       {
         int64_t coax_lo1505 = INT64_C(0);
         int64_t coax_hi1505 = l_cnt;
@@ -13022,7 +13045,7 @@ static void coax_p_EVS_show_val(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_rv_
           {
             coax_p_EVS_put_str(l_out, l_st, COAX_STR(", ", 2));
           }
-          coax_p_EVS_show_val(l_out, l_st, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(l_base, l_i, 18919), 18919)));
+          coax_p_EVS_show_val(l_out, l_st, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(l_base, l_i, 18922), 18922)));
         }
       }
     }
@@ -13037,17 +13060,17 @@ static void coax_p_EVS_show_val(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_rv_
       return;
     }
     coax_p_EVS_put_str(l_out, l_st, COAX_STR("some(", 5));
-    coax_p_EVS_show_val(l_out, l_st, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18928))).off, 18928)));
+    coax_p_EVS_show_val(l_out, l_st, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18931))).off, 18931)));
     coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(41)));
     return;
   }
   if (l_k == ((uint8_t)UINT64_C(8)))
   {
-    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Type(l_types, (l_v).type, 18933))).name);
+    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Type(l_types, (l_v).type, 18936))).name);
     coax_p_EVS_put_str(l_out, l_st, COAX_STR(".{", 2));
     if ((l_v).agg_id != INT64_C(0))
     {
-      int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18936))).head;
+      int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18939))).head;
       int64_t l_idx = INT64_C(0);
       while (l_f > INT64_C(0))
       {
@@ -13055,11 +13078,11 @@ static void coax_p_EVS_show_val(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_rv_
         {
           coax_p_EVS_put_str(l_out, l_st, COAX_STR(", ", 2));
         }
-        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18940))).name);
+        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18943))).name);
         coax_p_EVS_put_str(l_out, l_st, COAX_STR(" = ", 3));
-        coax_p_EVS_show_val(l_out, l_st, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18942))).off, l_idx, 18942), 18942)));
-        l_idx = coax_add_s64(l_idx, INT64_C(1), 18943);
-        l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18944))).next;
+        coax_p_EVS_show_val(l_out, l_st, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18945))).off, l_idx, 18945), 18945)));
+        l_idx = coax_add_s64(l_idx, INT64_C(1), 18946);
+        l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 18947))).next;
       }
     }
     coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(125)));
@@ -13067,22 +13090,22 @@ static void coax_p_EVS_show_val(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_rv_
   }
   if (l_k == ((uint8_t)UINT64_C(13)))
   {
-    int64_t l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18951))).head;
+    int64_t l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18954))).head;
     {
       int64_t coax_lo1506 = INT64_C(0);
       int64_t coax_hi1506 = ((int64_t)((l_v).sum_tag));
       for (int64_t l__ = coax_lo1506; l__ < coax_hi1506; l__++)
       {
-        l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18952))).next;
+        l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18955))).next;
       }
     }
-    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Type(l_types, (l_v).type, 18953))).name);
+    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Type(l_types, (l_v).type, 18956))).name);
     coax_p_EVS_put_str(l_out, l_st, COAX_STR(".{", 2));
-    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18955))).name);
-    if (((*coax_elem_rv_t_AG_Type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18956))).type, 18956))).kind != ((uint8_t)UINT64_C(1)))
+    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18958))).name);
+    if (((*coax_elem_rv_t_AG_Type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 18959))).type, 18959))).kind != ((uint8_t)UINT64_C(1)))
     {
       coax_p_EVS_put_str(l_out, l_st, COAX_STR(" = ", 3));
-      coax_p_EVS_show_val(l_out, l_st, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18958))).off, 18958)));
+      coax_p_EVS_show_val(l_out, l_st, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 18961))).off, 18961)));
     }
     coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(125)));
     return;
@@ -13098,8 +13121,8 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
     return;
   }
   int64_t l_pt = coax_p_AG_physical_type(l_types, (l_v).type);
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_pt, 18982));
-  coax_string l_tname = ((*coax_elem_rv_t_AG_Type(l_types, (l_v).type, 18983))).name;
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_pt, 18985));
+  coax_string l_tname = ((*coax_elem_rv_t_AG_Type(l_types, (l_v).type, 18986))).name;
   uint8_t l_k = (l_t).kind;
   if (l_k == ((uint8_t)UINT64_C(4)))
   {
@@ -13108,17 +13131,17 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
   }
   if (l_k == ((uint8_t)UINT64_C(9)))
   {
-    int64_t l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18990))).head;
+    int64_t l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18993))).head;
     while (l_cur > INT64_C(0))
     {
-      if (((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18992))).value == (l_v).bits)
+      if (((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18995))).value == (l_v).bits)
       {
-        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18993))).name);
+        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 18996))).name);
         coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(46)));
-        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18995))).name);
+        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18998))).name);
         return;
       }
-      l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 18998))).next;
+      l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 19001))).next;
     }
     coax_p_EVS_put_str(l_out, l_st, COAX_STR("cast(", 5));
     coax_p_EVS_put_str(l_out, l_st, l_tname);
@@ -13165,14 +13188,14 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
     {
       {
         int64_t coax_lo1507 = INT64_C(0);
-        int64_t coax_hi1507 = ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19032))).len;
+        int64_t coax_hi1507 = ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19035))).len;
         for (int64_t l_i = coax_lo1507; l_i < coax_hi1507; l_i++)
         {
           if (l_i > INT64_C(0))
           {
             coax_p_EVS_put_str(l_out, l_st, COAX_STR(", ", 2));
           }
-          coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19034))).off, l_i, 19034), 19034)));
+          coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19037))).off, l_i, 19037), 19037)));
         }
       }
     }
@@ -13181,23 +13204,23 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
   }
   if (l_k == ((uint8_t)UINT64_C(11)))
   {
-    int64_t l_id = (*coax_elem_v_s64(l_tmp_id, INT64_C(0), 19041));
-    coax_t1508 = &((*coax_elem_v_s64(l_tmp_id, INT64_C(0), 19042)));
-    *coax_t1508 = coax_add_s64(l_id, INT64_C(1), 19042);
-    coax_string l_ename = ((*coax_elem_rv_t_AG_Type(l_types, (l_t).elem, 19043))).name;
+    int64_t l_id = (*coax_elem_v_s64(l_tmp_id, INT64_C(0), 19044));
+    coax_t1508 = &((*coax_elem_v_s64(l_tmp_id, INT64_C(0), 19045)));
+    *coax_t1508 = coax_add_s64(l_id, INT64_C(1), 19045);
+    coax_string l_ename = ((*coax_elem_rv_t_AG_Type(l_types, (l_t).elem, 19046))).name;
     if (((l_v).count <= INT64_C(0)) || ((l_v).agg_id == INT64_C(0)))
     {
       coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR("  coax_sbuf_", 12));
-      coax_p_EVS_put_u64(l_setup_buf, l_setup_st, ((uint64_t)coax_cast_su((int64_t)(l_id), UINT64_C(18446744073709551615), 19046)));
+      coax_p_EVS_put_u64(l_setup_buf, l_setup_st, ((uint64_t)coax_cast_su((int64_t)(l_id), UINT64_C(18446744073709551615), 19049)));
       coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR(": [1] ", 6));
       coax_p_EVS_put_str(l_setup_buf, l_setup_st, l_ename);
       coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR(";\n", 2));
       coax_p_EVS_put_str(l_out, l_st, COAX_STR("coax_sbuf_", 10));
-      coax_p_EVS_put_u64(l_out, l_st, ((uint64_t)coax_cast_su((int64_t)(l_id), UINT64_C(18446744073709551615), 19051)));
+      coax_p_EVS_put_u64(l_out, l_st, ((uint64_t)coax_cast_su((int64_t)(l_id), UINT64_C(18446744073709551615), 19054)));
       coax_p_EVS_put_str(l_out, l_st, COAX_STR("[0..<0]", 7));
       return;
     }
-    int64_t l_mark = ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19055))).pos;
+    int64_t l_mark = ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19058))).pos;
     {
       int64_t coax_lo1509 = INT64_C(0);
       int64_t coax_hi1509 = (l_v).count;
@@ -13207,18 +13230,18 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
         {
           coax_p_EVS_put_str(l_out, l_st, COAX_STR(", ", 2));
         }
-        coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19058))).off, (l_v).offset, 19058), l_i, 19058), 19058)));
+        coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19061))).off, (l_v).offset, 19061), l_i, 19061), 19061)));
       }
     }
-    int64_t l_end_pos = ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19060))).pos;
+    int64_t l_end_pos = ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19063))).pos;
     coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR("  coax_sbuf_", 12));
-    coax_p_EVS_put_u64(l_setup_buf, l_setup_st, ((uint64_t)coax_cast_su((int64_t)(l_id), UINT64_C(18446744073709551615), 19062)));
+    coax_p_EVS_put_u64(l_setup_buf, l_setup_st, ((uint64_t)coax_cast_su((int64_t)(l_id), UINT64_C(18446744073709551615), 19065)));
     coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR(": [", 3));
-    coax_p_EVS_put_u64(l_setup_buf, l_setup_st, ((uint64_t)coax_cast_su((int64_t)((l_v).count), UINT64_C(18446744073709551615), 19064)));
+    coax_p_EVS_put_u64(l_setup_buf, l_setup_st, ((uint64_t)coax_cast_su((int64_t)((l_v).count), UINT64_C(18446744073709551615), 19067)));
     coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR("] ", 2));
     coax_p_EVS_put_str(l_setup_buf, l_setup_st, l_ename);
     coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR(" = [", 4));
-    coax_p_EVS_put_u64(l_setup_buf, l_setup_st, ((uint64_t)coax_cast_su((int64_t)((l_v).count), UINT64_C(18446744073709551615), 19068)));
+    coax_p_EVS_put_u64(l_setup_buf, l_setup_st, ((uint64_t)coax_cast_su((int64_t)((l_v).count), UINT64_C(18446744073709551615), 19071)));
     coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR("] ", 2));
     coax_p_EVS_put_str(l_setup_buf, l_setup_st, l_ename);
     coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR(".[", 2));
@@ -13227,13 +13250,13 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
       int64_t coax_hi1510 = l_end_pos;
       for (int64_t l_p = coax_lo1510; l_p < coax_hi1510; l_p++)
       {
-        coax_p_EVS_put_byte(l_setup_buf, l_setup_st, (*coax_elem_v_u8(l_out, l_p, 19072)));
+        coax_p_EVS_put_byte(l_setup_buf, l_setup_st, (*coax_elem_v_u8(l_out, l_p, 19075)));
       }
     }
     coax_p_EVS_put_str(l_setup_buf, l_setup_st, COAX_STR("];\n", 3));
-    ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19074))).pos = l_mark;
+    ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19077))).pos = l_mark;
     coax_p_EVS_put_str(l_out, l_st, COAX_STR("coax_sbuf_", 10));
-    coax_p_EVS_put_u64(l_out, l_st, ((uint64_t)coax_cast_su((int64_t)(l_id), UINT64_C(18446744073709551615), 19076)));
+    coax_p_EVS_put_u64(l_out, l_st, ((uint64_t)coax_cast_su((int64_t)(l_id), UINT64_C(18446744073709551615), 19079)));
     coax_p_EVS_put_str(l_out, l_st, COAX_STR("[..]", 4));
     return;
   }
@@ -13245,7 +13268,7 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
       return;
     }
     coax_p_EVS_put_str(l_out, l_st, COAX_STR("some(", 5));
-    coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19083))).off, 19083)));
+    coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19086))).off, 19086)));
     coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(41)));
     return;
   }
@@ -13255,7 +13278,7 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
     coax_p_EVS_put_str(l_out, l_st, COAX_STR(".{", 2));
     if ((l_v).agg_id != INT64_C(0))
     {
-      int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 19091))).head;
+      int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 19094))).head;
       int64_t l_idx = INT64_C(0);
       while (l_f > INT64_C(0))
       {
@@ -13263,11 +13286,11 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
         {
           coax_p_EVS_put_str(l_out, l_st, COAX_STR(", ", 2));
         }
-        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 19095))).name);
+        coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 19098))).name);
         coax_p_EVS_put_str(l_out, l_st, COAX_STR(" = ", 3));
-        coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19097))).off, l_idx, 19097), 19097)));
-        l_idx = coax_add_s64(l_idx, INT64_C(1), 19098);
-        l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 19099))).next;
+        coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19100))).off, l_idx, 19100), 19100)));
+        l_idx = coax_add_s64(l_idx, INT64_C(1), 19101);
+        l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 19102))).next;
       }
     }
     coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(125)));
@@ -13275,22 +13298,22 @@ static void coax_p_EVS_coax_lit(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_v_u
   }
   if (l_k == ((uint8_t)UINT64_C(13)))
   {
-    int64_t l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 19106))).head;
+    int64_t l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 19109))).head;
     {
       int64_t coax_lo1511 = INT64_C(0);
       int64_t coax_hi1511 = ((int64_t)((l_v).sum_tag));
       for (int64_t l__ = coax_lo1511; l__ < coax_hi1511; l__++)
       {
-        l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 19107))).next;
+        l_vr = ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 19110))).next;
       }
     }
     coax_p_EVS_put_str(l_out, l_st, l_tname);
     coax_p_EVS_put_str(l_out, l_st, COAX_STR(".{", 2));
-    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 19110))).name);
-    if (((*coax_elem_rv_t_AG_Type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 19111))).type, 19111))).kind != ((uint8_t)UINT64_C(1)))
+    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 19113))).name);
+    if (((*coax_elem_rv_t_AG_Type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_vr, 19114))).type, 19114))).kind != ((uint8_t)UINT64_C(1)))
     {
       coax_p_EVS_put_str(l_out, l_st, COAX_STR(" = ", 3));
-      coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19113))).off, 19113)));
+      coax_p_EVS_coax_lit(l_out, l_st, l_setup_buf, l_setup_st, l_tmp_id, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 19116))).off, 19116)));
     }
     coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(125)));
     return;
@@ -13326,11 +13349,11 @@ static void coax_p_EVS_extract_body_source(coax_v_u8 l_out, coax_v_t_EVS_Buf l_s
     if (((l_c == ((uint8_t)UINT64_C(47))) && (((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1)))) < (l_src_text).count)) && (((uint8_t)((l_src_text).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1)))))])) == ((uint8_t)UINT64_C(42))))
     {
       l_i = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(2))));
-      while ((coax_add_s64(l_i, INT64_C(1), 19142) < (l_src_text).count) && (!((((uint8_t)((l_src_text).data[(int64_t)(l_i)])) == ((uint8_t)UINT64_C(42))) && (((uint8_t)((l_src_text).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1)))))])) == ((uint8_t)UINT64_C(47))))))
+      while ((coax_add_s64(l_i, INT64_C(1), 19145) < (l_src_text).count) && (!((((uint8_t)((l_src_text).data[(int64_t)(l_i)])) == ((uint8_t)UINT64_C(42))) && (((uint8_t)((l_src_text).data[(int64_t)(((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1)))))])) == ((uint8_t)UINT64_C(47))))))
       {
         l_i = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
       }
-      l_i = coax_add_s64(l_i, INT64_C(2), 19143);
+      l_i = coax_add_s64(l_i, INT64_C(2), 19146);
       continue;
     }
     else
@@ -13343,27 +13366,27 @@ static void coax_p_EVS_extract_body_source(coax_v_u8 l_out, coax_v_t_EVS_Buf l_s
         {
           l_i = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
         }
-        l_i = coax_add_s64(l_i, INT64_C(1), 19149);
+        l_i = coax_add_s64(l_i, INT64_C(1), 19152);
       }
     }
     else
     if (l_c == ((uint8_t)UINT64_C(123)))
     {
-      l_depth = coax_add_s64(l_depth, INT64_C(1), 19152);
+      l_depth = coax_add_s64(l_depth, INT64_C(1), 19155);
     }
     else
     if (l_c == ((uint8_t)UINT64_C(125)))
     {
-      l_depth = coax_sub_s64(l_depth, INT64_C(1), 19154);
+      l_depth = coax_sub_s64(l_depth, INT64_C(1), 19157);
       if (l_depth == INT64_C(0))
       {
-        int64_t l_lo = coax_add_s64(l_open_idx, INT64_C(1), 19156);
+        int64_t l_lo = coax_add_s64(l_open_idx, INT64_C(1), 19159);
         int64_t l_hi = l_i;
         while ((l_lo < l_hi) && ((((uint8_t)((l_src_text).data[(int64_t)(l_lo)])) == ((uint8_t)UINT64_C(10))) || (((uint8_t)((l_src_text).data[(int64_t)(l_lo)])) == ((uint8_t)UINT64_C(13)))))
         {
           l_lo = ((int64_t)((uint64_t)(l_lo) + (uint64_t)(INT64_C(1))));
         }
-        while ((l_hi > l_lo) && ((((coax_byte(l_src_text, ((int64_t)((uint64_t)(l_hi) - (uint64_t)(INT64_C(1)))), 19159) == ((uint8_t)UINT64_C(32))) || (coax_byte(l_src_text, ((int64_t)((uint64_t)(l_hi) - (uint64_t)(INT64_C(1)))), 19159) == ((uint8_t)UINT64_C(9)))) || (coax_byte(l_src_text, ((int64_t)((uint64_t)(l_hi) - (uint64_t)(INT64_C(1)))), 19159) == ((uint8_t)UINT64_C(10)))) || (coax_byte(l_src_text, ((int64_t)((uint64_t)(l_hi) - (uint64_t)(INT64_C(1)))), 19159) == ((uint8_t)UINT64_C(13)))))
+        while ((l_hi > l_lo) && ((((coax_byte(l_src_text, ((int64_t)((uint64_t)(l_hi) - (uint64_t)(INT64_C(1)))), 19162) == ((uint8_t)UINT64_C(32))) || (coax_byte(l_src_text, ((int64_t)((uint64_t)(l_hi) - (uint64_t)(INT64_C(1)))), 19162) == ((uint8_t)UINT64_C(9)))) || (coax_byte(l_src_text, ((int64_t)((uint64_t)(l_hi) - (uint64_t)(INT64_C(1)))), 19162) == ((uint8_t)UINT64_C(10)))) || (coax_byte(l_src_text, ((int64_t)((uint64_t)(l_hi) - (uint64_t)(INT64_C(1)))), 19162) == ((uint8_t)UINT64_C(13)))))
         {
           l_hi = ((int64_t)((uint64_t)(l_hi) - (uint64_t)(INT64_C(1))));
         }
@@ -13375,7 +13398,7 @@ static void coax_p_EVS_extract_body_source(coax_v_u8 l_out, coax_v_t_EVS_Buf l_s
             int64_t coax_hi1512 = l_hi;
             for (int64_t l_k = coax_lo1512; l_k < coax_hi1512; l_k++)
             {
-              coax_p_EVS_put_byte(l_out, l_st, coax_byte(l_src_text, l_k, 19164));
+              coax_p_EVS_put_byte(l_out, l_st, coax_byte(l_src_text, l_k, 19167));
             }
           }
           coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(10)));
@@ -13383,13 +13406,13 @@ static void coax_p_EVS_extract_body_source(coax_v_u8 l_out, coax_v_t_EVS_Buf l_s
         return;
       }
     }
-    l_i = coax_add_s64(l_i, INT64_C(1), 19170);
+    l_i = coax_add_s64(l_i, INT64_C(1), 19173);
   }
   coax_p_EVS_put_str(l_out, l_st, COAX_STR("  #assert false;\n", 17));
 }
 
 static void coax_p_EVS_format_tuple_cex(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_types, coax_rv_t_EVM_Storage l_storages, coax_rv_t_EVM_Val l_slots_buf, coax_rv_t_EVM_Str l_strs, coax_rv_u8 l_str_bytes, int64_t l_proc_id, coax_rv_t_EVM_Val l_vals) {
-  int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19187))).head;
+  int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19190))).head;
   int64_t l_idx = INT64_C(0);
   while ((l_prm > INT64_C(0)) && (l_idx < (l_vals).count))
   {
@@ -13397,11 +13420,11 @@ static void coax_p_EVS_format_tuple_cex(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st, 
     {
       coax_p_EVS_put_str(l_out, l_st, COAX_STR(", ", 2));
     }
-    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19191))).name);
+    coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19194))).name);
     coax_p_EVS_put_str(l_out, l_st, COAX_STR(" = ", 3));
     coax_p_EVS_show_val(l_out, l_st, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, ((l_vals).data[(int64_t)(l_idx)]));
     l_idx = ((int64_t)((uint64_t)(l_idx) + (uint64_t)(INT64_C(1))));
-    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19195))).next;
+    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19198))).next;
   }
 }
 
@@ -13414,33 +13437,33 @@ static void coax_p_EVS_build_forall_repro(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st
   coax_v_t_EVS_Buf coax_t1518;
   coax_v_s64 coax_t1519;
   coax_t_EVM_Val coax_t1520;
-  int64_t l_proc_id = ((*coax_elem_rv_t_AG_Node(l_nodes, l_check_id, 19214))).a;
+  int64_t l_proc_id = ((*coax_elem_rv_t_AG_Node(l_nodes, l_check_id, 19217))).a;
   coax_a1_t_EVS_Buf l_setup_st = ((coax_a1_t_EVS_Buf){0});
   coax_a1_t_EVS_Buf l_binds_st = ((coax_a1_t_EVS_Buf){0});
   coax_a1_s64 l_tmp_id = ((coax_a1_s64){0});
-  int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19218))).head;
+  int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19221))).head;
   int64_t l_idx = INT64_C(0);
   while ((l_prm > INT64_C(0)) && (l_idx < (l_vals).count))
   {
-    coax_p_EVS_put_str(l_binds_buf, coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19221), COAX_STR("  ", 2));
-    (coax_t1513 = coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19222), coax_t1514 = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19222))).name, coax_p_EVS_put_str(l_binds_buf, coax_t1513, coax_t1514));
-    coax_p_EVS_put_str(l_binds_buf, coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19223), COAX_STR(": ", 2));
-    (coax_t1515 = coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19224), coax_t1516 = ((*coax_elem_rv_t_AG_Type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19224))).type, 19224))).name, coax_p_EVS_put_str(l_binds_buf, coax_t1515, coax_t1516));
-    coax_p_EVS_put_str(l_binds_buf, coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19225), COAX_STR(" = ", 3));
-    (coax_t1517 = coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19226), coax_t1518 = coax_mkview_v_t_EVS_Buf((l_setup_st).e, 1, 0, 1, 19226), coax_t1519 = coax_mkview_v_s64((l_tmp_id).e, 1, 0, 1, 19226), coax_t1520 = ((l_vals).data[(int64_t)(l_idx)]), coax_p_EVS_coax_lit(l_binds_buf, coax_t1517, l_setup_buf, coax_t1518, coax_t1519, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, coax_t1520));
-    coax_p_EVS_put_str(l_binds_buf, coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19227), COAX_STR(";\n", 2));
+    coax_p_EVS_put_str(l_binds_buf, coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19224), COAX_STR("  ", 2));
+    (coax_t1513 = coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19225), coax_t1514 = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19225))).name, coax_p_EVS_put_str(l_binds_buf, coax_t1513, coax_t1514));
+    coax_p_EVS_put_str(l_binds_buf, coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19226), COAX_STR(": ", 2));
+    (coax_t1515 = coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19227), coax_t1516 = ((*coax_elem_rv_t_AG_Type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19227))).type, 19227))).name, coax_p_EVS_put_str(l_binds_buf, coax_t1515, coax_t1516));
+    coax_p_EVS_put_str(l_binds_buf, coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19228), COAX_STR(" = ", 3));
+    (coax_t1517 = coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19229), coax_t1518 = coax_mkview_v_t_EVS_Buf((l_setup_st).e, 1, 0, 1, 19229), coax_t1519 = coax_mkview_v_s64((l_tmp_id).e, 1, 0, 1, 19229), coax_t1520 = ((l_vals).data[(int64_t)(l_idx)]), coax_p_EVS_coax_lit(l_binds_buf, coax_t1517, l_setup_buf, coax_t1518, coax_t1519, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, coax_t1520));
+    coax_p_EVS_put_str(l_binds_buf, coax_mkview_v_t_EVS_Buf((l_binds_st).e, 1, 0, 1, 19230), COAX_STR(";\n", 2));
     l_idx = ((int64_t)((uint64_t)(l_idx) + (uint64_t)(INT64_C(1))));
-    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19229))).next;
+    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19232))).next;
   }
   coax_p_EVS_put_str(l_out, l_st, COAX_STR("#test \"regression: ", 19));
-  coax_p_EVS_escape_title(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_check_id, 19232))).name);
+  coax_p_EVS_escape_title(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_check_id, 19235))).name);
   coax_p_EVS_put_str(l_out, l_st, COAX_STR("\" {\n", 4));
   {
     int64_t coax_lo1521 = INT64_C(0);
     int64_t coax_hi1521 = ((l_setup_st).e[(int64_t)(INT64_C(0))]).pos;
     for (int64_t l_k = coax_lo1521; l_k < coax_hi1521; l_k++)
     {
-      coax_p_EVS_put_byte(l_out, l_st, (*coax_elem_v_u8(l_setup_buf, l_k, 19234)));
+      coax_p_EVS_put_byte(l_out, l_st, (*coax_elem_v_u8(l_setup_buf, l_k, 19237)));
     }
   }
   {
@@ -13448,16 +13471,16 @@ static void coax_p_EVS_build_forall_repro(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st
     int64_t coax_hi1522 = ((l_binds_st).e[(int64_t)(INT64_C(0))]).pos;
     for (int64_t l_k = coax_lo1522; l_k < coax_hi1522; l_k++)
     {
-      coax_p_EVS_put_byte(l_out, l_st, (*coax_elem_v_u8(l_binds_buf, l_k, 19235)));
+      coax_p_EVS_put_byte(l_out, l_st, (*coax_elem_v_u8(l_binds_buf, l_k, 19238)));
     }
   }
-  int64_t l_body_id = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19236))).b;
-  int64_t l_body_off = ((l_body_id > INT64_C(0)) ? (((*coax_elem_rv_t_AG_Node(l_nodes, l_body_id, 19237))).loc).offset : INT64_C(-1));
+  int64_t l_body_id = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19239))).b;
+  int64_t l_body_off = ((l_body_id > INT64_C(0)) ? (((*coax_elem_rv_t_AG_Node(l_nodes, l_body_id, 19240))).loc).offset : INT64_C(-1));
   coax_p_EVS_extract_body_source(l_out, l_st, l_src_text, l_body_off);
   coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(125)));
   if (((l_setup_st).e[(int64_t)(INT64_C(0))]).overflow || ((l_binds_st).e[(int64_t)(INT64_C(0))]).overflow)
   {
-    ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19240))).overflow = 1;
+    ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19243))).overflow = 1;
   }
 }
 
@@ -13471,38 +13494,38 @@ static void coax_p_EVS_build_ref_of_repro(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st
   coax_a1_t_EVS_Buf l_setup_st = ((coax_a1_t_EVS_Buf){0});
   coax_a1_t_EVS_Buf l_args_st = ((coax_a1_t_EVS_Buf){0});
   coax_a1_s64 l_tmp_id = ((coax_a1_s64){0});
-  int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19260))).head;
+  int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19263))).head;
   int64_t l_idx = INT64_C(0);
   while ((l_prm > INT64_C(0)) && (l_idx < (l_vals).count))
   {
     if (l_idx > INT64_C(0))
     {
-      coax_p_EVS_put_str(l_args_buf, coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19263), COAX_STR(", ", 2));
+      coax_p_EVS_put_str(l_args_buf, coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19266), COAX_STR(", ", 2));
     }
-    int64_t l_ptid = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19264))).type;
-    if ((((*coax_elem_rv_t_AG_Type(l_types, coax_p_AG_physical_type(l_types, l_ptid), 19265))).kind == ((uint8_t)UINT64_C(2))) && (l_ptid != INT64_C(11)))
+    int64_t l_ptid = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19267))).type;
+    if ((((*coax_elem_rv_t_AG_Type(l_types, coax_p_AG_physical_type(l_types, l_ptid), 19268))).kind == ((uint8_t)UINT64_C(2))) && (l_ptid != INT64_C(11)))
     {
-      coax_p_EVS_put_str(l_args_buf, coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19266), COAX_STR("cast(", 5));
-      (coax_t1523 = coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19267), coax_t1524 = ((*coax_elem_rv_t_AG_Type(l_types, l_ptid, 19267))).name, coax_p_EVS_put_str(l_args_buf, coax_t1523, coax_t1524));
-      coax_p_EVS_put_str(l_args_buf, coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19268), COAX_STR(") ", 2));
+      coax_p_EVS_put_str(l_args_buf, coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19269), COAX_STR("cast(", 5));
+      (coax_t1523 = coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19270), coax_t1524 = ((*coax_elem_rv_t_AG_Type(l_types, l_ptid, 19270))).name, coax_p_EVS_put_str(l_args_buf, coax_t1523, coax_t1524));
+      coax_p_EVS_put_str(l_args_buf, coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19271), COAX_STR(") ", 2));
     }
-    (coax_t1525 = coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19270), coax_t1526 = coax_mkview_v_t_EVS_Buf((l_setup_st).e, 1, 0, 1, 19270), coax_t1527 = coax_mkview_v_s64((l_tmp_id).e, 1, 0, 1, 19270), coax_t1528 = ((l_vals).data[(int64_t)(l_idx)]), coax_p_EVS_coax_lit(l_args_buf, coax_t1525, l_setup_buf, coax_t1526, coax_t1527, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, coax_t1528));
+    (coax_t1525 = coax_mkview_v_t_EVS_Buf((l_args_st).e, 1, 0, 1, 19273), coax_t1526 = coax_mkview_v_t_EVS_Buf((l_setup_st).e, 1, 0, 1, 19273), coax_t1527 = coax_mkview_v_s64((l_tmp_id).e, 1, 0, 1, 19273), coax_t1528 = ((l_vals).data[(int64_t)(l_idx)]), coax_p_EVS_coax_lit(l_args_buf, coax_t1525, l_setup_buf, coax_t1526, coax_t1527, l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, coax_t1528));
     l_idx = ((int64_t)((uint64_t)(l_idx) + (uint64_t)(INT64_C(1))));
-    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19272))).next;
+    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 19275))).next;
   }
   coax_p_EVS_put_str(l_out, l_st, COAX_STR("#test \"regression: ", 19));
-  coax_p_EVS_escape_title(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19275))).name);
+  coax_p_EVS_escape_title(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19278))).name);
   coax_p_EVS_put_str(l_out, l_st, COAX_STR("\" {\n", 4));
   {
     int64_t coax_lo1529 = INT64_C(0);
     int64_t coax_hi1529 = ((l_setup_st).e[(int64_t)(INT64_C(0))]).pos;
     for (int64_t l_k = coax_lo1529; l_k < coax_hi1529; l_k++)
     {
-      coax_p_EVS_put_byte(l_out, l_st, (*coax_elem_v_u8(l_setup_buf, l_k, 19277)));
+      coax_p_EVS_put_byte(l_out, l_st, (*coax_elem_v_u8(l_setup_buf, l_k, 19280)));
     }
   }
-  int64_t l_ret_tid = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19278))).type;
-  if ((l_ret_tid > INT64_C(0)) && (((*coax_elem_rv_t_AG_Type(l_types, l_ret_tid, 19279))).kind != ((uint8_t)UINT64_C(1))))
+  int64_t l_ret_tid = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19281))).type;
+  if ((l_ret_tid > INT64_C(0)) && (((*coax_elem_rv_t_AG_Type(l_types, l_ret_tid, 19282))).kind != ((uint8_t)UINT64_C(1))))
   {
     coax_p_EVS_put_str(l_out, l_st, COAX_STR("  _ := ", 7));
   }
@@ -13510,20 +13533,20 @@ static void coax_p_EVS_build_ref_of_repro(coax_v_u8 l_out, coax_v_t_EVS_Buf l_st
   {
     coax_p_EVS_put_str(l_out, l_st, COAX_STR("  ", 2));
   }
-  coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19284))).name);
+  coax_p_EVS_put_str(l_out, l_st, ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 19287))).name);
   coax_p_EVS_put_byte(l_out, l_st, ((uint8_t)UINT64_C(40)));
   {
     int64_t coax_lo1530 = INT64_C(0);
     int64_t coax_hi1530 = ((l_args_st).e[(int64_t)(INT64_C(0))]).pos;
     for (int64_t l_k = coax_lo1530; l_k < coax_hi1530; l_k++)
     {
-      coax_p_EVS_put_byte(l_out, l_st, (*coax_elem_v_u8(l_args_buf, l_k, 19286)));
+      coax_p_EVS_put_byte(l_out, l_st, (*coax_elem_v_u8(l_args_buf, l_k, 19289)));
     }
   }
   coax_p_EVS_put_str(l_out, l_st, COAX_STR(");\n}", 4));
   if (((l_setup_st).e[(int64_t)(INT64_C(0))]).overflow || ((l_args_st).e[(int64_t)(INT64_C(0))]).overflow)
   {
-    ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19288))).overflow = 1;
+    ((*coax_elem_v_t_EVS_Buf(l_st, INT64_C(0), 19291))).overflow = 1;
   }
 }
 
@@ -13539,19 +13562,19 @@ static int64_t coax_p_EVS_int_shrink_zero(_Bool l_has_bounds, int64_t l_dom_lo, 
 static int64_t coax_p_EVS_int_shrink_pos(uint16_t l_bits, int64_t l_cur, _Bool l_has_bounds, int64_t l_dom_lo, int64_t l_dom_hi, coax_v_bool l_ok_out) {
   if (l_cur >= INT64_C(0))
   {
-    (*coax_elem_v_bool(l_ok_out, INT64_C(0), 19306)) = 0;
+    (*coax_elem_v_bool(l_ok_out, INT64_C(0), 19309)) = 0;
     return INT64_C(0);
   }
   int64_t l_min_s64 = INT64_MIN;
   int64_t l_max_s64 = INT64_C(9223372036854775807);
-  int64_t l_t_hi = ((l_bits >= ((uint16_t)UINT64_C(64))) ? l_max_s64 : coax_sub_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)(coax_sub_u16(l_bits, ((uint16_t)UINT64_C(1)), 19311)))))), INT64_C(1), 19311));
+  int64_t l_t_hi = ((l_bits >= ((uint16_t)UINT64_C(64))) ? l_max_s64 : coax_sub_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((uint32_t)(coax_sub_u16(l_bits, ((uint16_t)UINT64_C(1)), 19314)))))), INT64_C(1), 19314));
   int64_t l_pos = ((l_cur == l_min_s64) ? l_t_hi : ((int64_t)((uint64_t)0 - (uint64_t)(l_cur))));
   if ((l_pos <= l_t_hi) && ((!l_has_bounds) || ((l_pos >= l_dom_lo) && (l_pos <= l_dom_hi))))
   {
-    (*coax_elem_v_bool(l_ok_out, INT64_C(0), 19314)) = 1;
+    (*coax_elem_v_bool(l_ok_out, INT64_C(0), 19317)) = 1;
     return l_pos;
   }
-  (*coax_elem_v_bool(l_ok_out, INT64_C(0), 19317)) = 0;
+  (*coax_elem_v_bool(l_ok_out, INT64_C(0), 19320)) = 0;
   return INT64_C(0);
 }
 
@@ -13572,7 +13595,7 @@ static coax_t_EVM_Val coax_p_EVS_mk_str_cand(coax_rv_t_AG_Node l_nodes, coax_rv_
   uint8_t * coax_t1533;
   coax_v_t_EVM_Str coax_t1534;
   coax_v_u8 coax_t1535;
-  if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19346)) != INT64_C(0))
+  if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19349)) != INT64_C(0))
   {
     return ((coax_t_EVM_Val){0});
   }
@@ -13583,8 +13606,8 @@ static coax_t_EVM_Val coax_p_EVS_mk_str_cand(coax_rv_t_AG_Node l_nodes, coax_rv_
   int64_t l_sid = coax_p_EVM_new_str(l_m, l_strs, l_str_bytes, l_slen);
   if (l_sid < INT64_C(1))
   {
-    coax_t1531 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 19350)));
-    *coax_t1531 = coax_neg_s64(l_sid, 19350);
+    coax_t1531 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 19353)));
+    *coax_t1531 = coax_neg_s64(l_sid, 19353);
     return ((coax_t_EVM_Val){0});
   }
   {
@@ -13592,13 +13615,13 @@ static coax_t_EVM_Val coax_p_EVS_mk_str_cand(coax_rv_t_AG_Node l_nodes, coax_rv_
     int64_t coax_hi1532 = l_slen;
     for (int64_t l_i = coax_lo1532; l_i < coax_hi1532; l_i++)
     {
-      coax_t1533 = &((*coax_elem_v_u8(l_str_bytes, coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 19354))).off, l_i, 19354), 19354)));
+      coax_t1533 = &((*coax_elem_v_u8(l_str_bytes, coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 19357))).off, l_i, 19357), 19357)));
       *coax_t1533 = coax_p_EVS_text_byte(l_nodes, l_storages, l_slots_buf, (coax_t1534 = l_strs, ((coax_rv_t_EVM_Str){coax_t1534.data, coax_t1534.count})), (coax_t1535 = l_str_bytes, ((coax_rv_u8){coax_t1535.data, coax_t1535.count})), l_src, l_i);
     }
   }
   if ((l_replace_idx >= INT64_C(0)) && (l_replace_idx < l_slen))
   {
-    (*coax_elem_v_u8(l_str_bytes, coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 19357))).off, l_replace_idx, 19357), 19357)) = l_replace_ch;
+    (*coax_elem_v_u8(l_str_bytes, coax_add_s64(((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 19360))).off, l_replace_idx, 19360), 19360)) = l_replace_ch;
   }
   return ((coax_t_EVM_Val){.type = (l_src).type, .str_id = l_sid, .count = l_slen});
 }
@@ -13606,7 +13629,7 @@ static coax_t_EVM_Val coax_p_EVS_mk_str_cand(coax_rv_t_AG_Node l_nodes, coax_rv_
 static coax_t_EVM_Val coax_p_EVS_mk_view_prefix(coax_rv_t_AG_Type l_types, coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_storages, coax_v_t_EVM_Val l_slots_buf, coax_v_t_EVM_Str l_strs, coax_v_t_EVM_Holder l_ht, coax_t_EVM_Val l_val, int64_t l_n, coax_t_AG_Loc l_origin, coax_v_s64 l_err_out) {
   int64_t * coax_t1536;
   int64_t * coax_t1538;
-  if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19374)) != INT64_C(0))
+  if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19377)) != INT64_C(0))
   {
     return ((coax_t_EVM_Val){0});
   }
@@ -13617,15 +13640,15 @@ static coax_t_EVM_Val coax_p_EVS_mk_view_prefix(coax_rv_t_AG_Type l_types, coax_
   int64_t l_sid = coax_p_EVM_new_storage(l_m, l_storages, l_ht, l_origin, INT64_C(0));
   if (l_sid < INT64_C(1))
   {
-    coax_t1536 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 19380)));
-    *coax_t1536 = coax_neg_s64(l_sid, 19380);
+    coax_t1536 = &((*coax_elem_v_s64(l_err_out, INT64_C(0), 19383)));
+    *coax_t1536 = coax_neg_s64(l_sid, 19383);
     return ((coax_t_EVM_Val){0});
   }
   int64_t l_rc = coax_p_EVM_reserve(l_m, l_storages, l_slots_buf, l_ht, l_sid, l_n);
   if (l_rc != INT64_C(0))
   {
     coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
-    (*coax_elem_v_s64(l_err_out, INT64_C(0), 19386)) = l_rc;
+    (*coax_elem_v_s64(l_err_out, INT64_C(0), 19389)) = l_rc;
     return ((coax_t_EVM_Val){0});
   }
   {
@@ -13633,14 +13656,14 @@ static coax_t_EVM_Val coax_p_EVS_mk_view_prefix(coax_rv_t_AG_Type l_types, coax_
     int64_t coax_hi1537 = l_n;
     for (int64_t l_i = coax_lo1537; l_i < coax_hi1537; l_i++)
     {
-      coax_t_EVM_Val l_el = coax_p_EVS_clone_val(l_types, l_m, l_storages, l_slots_buf, l_strs, l_ht, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_val).agg_id, 19390))).off, (l_val).offset, 19390), l_i, 19390), 19390)), l_origin, INT64_C(0), l_err_out);
-      if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19391)) != INT64_C(0))
+      coax_t_EVM_Val l_el = coax_p_EVS_clone_val(l_types, l_m, l_storages, l_slots_buf, l_strs, l_ht, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_val).agg_id, 19393))).off, (l_val).offset, 19393), l_i, 19393), 19393)), l_origin, INT64_C(0), l_err_out);
+      if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19394)) != INT64_C(0))
       {
         coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
         return ((coax_t_EVM_Val){0});
       }
-      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 19395))).off, l_i, 19395), 19395)) = l_el;
-      coax_t1538 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 19396))).len);
+      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 19398))).off, l_i, 19398), 19398)) = l_el;
+      coax_t1538 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 19399))).len);
       *coax_t1538 = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
     }
   }
@@ -13650,19 +13673,19 @@ static coax_t_EVM_Val coax_p_EVS_mk_view_prefix(coax_rv_t_AG_Type l_types, coax_
 static coax_t_EVM_Val coax_p_EVS_mk_zero_chunk_cand(coax_rv_t_AG_Type l_types, coax_v_t_EVM_Mem l_m, coax_v_t_EVM_Storage l_storages, coax_v_t_EVM_Val l_slots_buf, coax_v_t_EVM_Str l_strs, coax_v_t_EVM_Holder l_ht, coax_t_EVM_Val l_val, _Bool l_is_view, int64_t l_lo, int64_t l_hi, coax_t_EVM_Val l_z_el, coax_t_AG_Loc l_origin, coax_v_bool l_any_nz_out, coax_v_s64 l_err_out) {
   coax_v_t_EVM_Storage coax_t1540;
   coax_v_t_EVM_Val coax_t1541;
-  (*coax_elem_v_bool(l_any_nz_out, INT64_C(0), 19417)) = 0;
-  if (((*coax_elem_v_s64(l_err_out, INT64_C(0), 19418)) != INT64_C(0)) || ((l_val).agg_id < INT64_C(1)))
+  (*coax_elem_v_bool(l_any_nz_out, INT64_C(0), 19420)) = 0;
+  if (((*coax_elem_v_s64(l_err_out, INT64_C(0), 19421)) != INT64_C(0)) || ((l_val).agg_id < INT64_C(1)))
   {
     return ((coax_t_EVM_Val){0});
   }
-  int64_t l_base = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_val).agg_id, 19419))).off, (l_is_view ? (l_val).offset : INT64_C(0)), 19419);
+  int64_t l_base = coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_val).agg_id, 19422))).off, (l_is_view ? (l_val).offset : INT64_C(0)), 19422);
   _Bool l_nz = 0;
   {
     int64_t coax_lo1539 = l_lo;
     int64_t coax_hi1539 = l_hi;
     for (int64_t l_i = coax_lo1539; l_i < coax_hi1539; l_i++)
     {
-      if (!coax_p_EVS_value_is_zero(l_types, (coax_t1540 = l_storages, ((coax_rv_t_EVM_Storage){coax_t1540.data, coax_t1540.count})), (coax_t1541 = l_slots_buf, ((coax_rv_t_EVM_Val){coax_t1541.data, coax_t1541.count})), (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(l_base, l_i, 19422), 19422))))
+      if (!coax_p_EVS_value_is_zero(l_types, (coax_t1540 = l_storages, ((coax_rv_t_EVM_Storage){coax_t1540.data, coax_t1540.count})), (coax_t1541 = l_slots_buf, ((coax_rv_t_EVM_Val){coax_t1541.data, coax_t1541.count})), (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(l_base, l_i, 19425), 19425))))
       {
         l_nz = 1;
         break;
@@ -13673,9 +13696,9 @@ static coax_t_EVM_Val coax_p_EVS_mk_zero_chunk_cand(coax_rv_t_AG_Type l_types, c
   {
     return ((coax_t_EVM_Val){0});
   }
-  (*coax_elem_v_bool(l_any_nz_out, INT64_C(0), 19428)) = 1;
+  (*coax_elem_v_bool(l_any_nz_out, INT64_C(0), 19431)) = 1;
   coax_t_EVM_Val l_cand = (l_is_view ? coax_p_EVS_deep_clone_probe_arg(l_types, l_m, l_storages, l_slots_buf, l_strs, l_ht, l_val, l_origin, INT64_C(0), l_err_out) : coax_p_EVS_clone_val(l_types, l_m, l_storages, l_slots_buf, l_strs, l_ht, l_val, l_origin, INT64_C(0), l_err_out));
-  if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19431)) != INT64_C(0))
+  if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19434)) != INT64_C(0))
   {
     return ((coax_t_EVM_Val){0});
   }
@@ -13685,13 +13708,13 @@ static coax_t_EVM_Val coax_p_EVS_mk_zero_chunk_cand(coax_rv_t_AG_Type l_types, c
     for (int64_t l_i = coax_lo1542; l_i < coax_hi1542; l_i++)
     {
       coax_t_EVM_Val l_zc = coax_p_EVS_clone_val(l_types, l_m, l_storages, l_slots_buf, l_strs, l_ht, l_z_el, l_origin, INT64_C(0), l_err_out);
-      if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19434)) != INT64_C(0))
+      if ((*coax_elem_v_s64(l_err_out, INT64_C(0), 19437)) != INT64_C(0))
       {
         coax_p_EVM_dec_val(l_m, l_storages, l_slots_buf, l_strs, l_cand);
         return ((coax_t_EVM_Val){0});
       }
-      coax_p_EVM_dec_val(l_m, l_storages, l_slots_buf, l_strs, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_cand).agg_id, 19438))).off, l_i, 19438), 19438)));
-      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_cand).agg_id, 19439))).off, l_i, 19439), 19439)) = l_zc;
+      coax_p_EVM_dec_val(l_m, l_storages, l_slots_buf, l_strs, (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_cand).agg_id, 19441))).off, l_i, 19441), 19441)));
+      (*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, (l_cand).agg_id, 19442))).off, l_i, 19442), 19442)) = l_zc;
     }
   }
   return l_cand;
@@ -13716,21 +13739,21 @@ static _Bool coax_p_EVL_is_leaf(uint8_t l_k) {
 static int64_t coax_p_EVL_add_seen(coax_v_s64 l_seen, coax_v_s64 l_sn, int64_t l_id) {
   {
     int64_t coax_lo1543 = INT64_C(0);
-    int64_t coax_hi1543 = (*coax_elem_v_s64(l_sn, INT64_C(0), 20234));
+    int64_t coax_hi1543 = (*coax_elem_v_s64(l_sn, INT64_C(0), 20237));
     for (int64_t l_i = coax_lo1543; l_i < coax_hi1543; l_i++)
     {
-      if ((*coax_elem_v_s64(l_seen, l_i, 20235)) == l_id)
+      if ((*coax_elem_v_s64(l_seen, l_i, 20238)) == l_id)
       {
         return INT64_C(0);
       }
     }
   }
-  if ((*coax_elem_v_s64(l_sn, INT64_C(0), 20237)) >= (l_seen).count)
+  if ((*coax_elem_v_s64(l_sn, INT64_C(0), 20240)) >= (l_seen).count)
   {
     return INT64_C(-1);
   }
-  (*coax_elem_v_s64(l_seen, (*coax_elem_v_s64(l_sn, INT64_C(0), 20238)), 20238)) = l_id;
-  (*coax_elem_v_s64(l_sn, INT64_C(0), 20239)) = coax_add_s64((*coax_elem_v_s64(l_sn, INT64_C(0), 20239)), INT64_C(1), 20239);
+  (*coax_elem_v_s64(l_seen, (*coax_elem_v_s64(l_sn, INT64_C(0), 20241)), 20241)) = l_id;
+  (*coax_elem_v_s64(l_sn, INT64_C(0), 20242)) = coax_add_s64((*coax_elem_v_s64(l_sn, INT64_C(0), 20242)), INT64_C(1), 20242);
   return INT64_C(1);
 }
 
@@ -13740,7 +13763,7 @@ static _Bool coax_p_EVL_type_is_linear_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_
   {
     return 0;
   }
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20246));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20249));
   if ((!coax_p_EVL_is_agg((l_t).kind)) && (!coax_p_EVL_is_sum((l_t).kind)))
   {
     return 0;
@@ -13762,18 +13785,18 @@ static _Bool coax_p_EVL_type_is_linear_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_
   {
     return 0;
   }
-  if (((l_t).kind == ((uint8_t)UINT64_C(8))) && coax_p_AG_has_flag(((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20257))).flags, UINT64_C(2097152)))
+  if (((l_t).kind == ((uint8_t)UINT64_C(8))) && coax_p_AG_has_flag(((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20260))).flags, UINT64_C(2097152)))
   {
     return 1;
   }
-  int64_t l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20258))).head;
+  int64_t l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20261))).head;
   while (l_m != INT64_C(0))
   {
-    if (coax_p_EVL_type_is_linear_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20260))).type, l_seen, l_sn))
+    if (coax_p_EVL_type_is_linear_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20263))).type, l_seen, l_sn))
     {
       return 1;
     }
-    l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20261))).next;
+    l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20264))).next;
   }
   return 0;
 }
@@ -13783,7 +13806,7 @@ static _Bool coax_p_EVL_type_is_linear(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_T
   coax_v_s64 coax_t1545;
   coax_a64_s64 l_seen = ((coax_a64_s64){0});
   coax_a1_s64 l_sn = ((coax_a1_s64){0});
-  return (coax_t1544 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20269), coax_t1545 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20269), coax_p_EVL_type_is_linear_rec(l_nodes, l_types, l_tid, coax_t1544, coax_t1545));
+  return (coax_t1544 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20272), coax_t1545 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20272), coax_p_EVL_type_is_linear_rec(l_nodes, l_types, l_tid, coax_t1544, coax_t1545));
 }
 
 static _Bool coax_p_EVL_type_has_inv_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_types, int64_t l_tid, coax_v_s64 l_seen, coax_v_s64 l_sn) {
@@ -13792,7 +13815,7 @@ static _Bool coax_p_EVL_type_has_inv_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG
   {
     return 0;
   }
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20275));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20278));
   if ((!coax_p_EVL_is_agg((l_t).kind)) && (!coax_p_EVL_is_sum((l_t).kind)))
   {
     return 0;
@@ -13814,18 +13837,18 @@ static _Bool coax_p_EVL_type_has_inv_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG
   {
     return 0;
   }
-  if (((l_t).kind == ((uint8_t)UINT64_C(8))) && (((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20286))).contract_head != INT64_C(0)))
+  if (((l_t).kind == ((uint8_t)UINT64_C(8))) && (((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20289))).contract_head != INT64_C(0)))
   {
     return 1;
   }
-  int64_t l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20287))).head;
+  int64_t l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20290))).head;
   while (l_m != INT64_C(0))
   {
-    if (coax_p_EVL_type_has_inv_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20289))).type, l_seen, l_sn))
+    if (coax_p_EVL_type_has_inv_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20292))).type, l_seen, l_sn))
     {
       return 1;
     }
-    l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20290))).next;
+    l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20293))).next;
   }
   return 0;
 }
@@ -13835,7 +13858,7 @@ static _Bool coax_p_EVL_type_has_inv(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Typ
   coax_v_s64 coax_t1547;
   coax_a64_s64 l_seen = ((coax_a64_s64){0});
   coax_a1_s64 l_sn = ((coax_a1_s64){0});
-  return (coax_t1546 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20298), coax_t1547 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20298), coax_p_EVL_type_has_inv_rec(l_nodes, l_types, l_tid, coax_t1546, coax_t1547));
+  return (coax_t1546 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20301), coax_t1547 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20301), coax_p_EVL_type_has_inv_rec(l_nodes, l_types, l_tid, coax_t1546, coax_t1547));
 }
 
 static _Bool coax_p_EVL_proc_checks_view_inv(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_types, int64_t l_pid, int64_t l_param_idx) {
@@ -13852,14 +13875,14 @@ static _Bool coax_p_EVL_proc_checks_view_inv(coax_rv_t_AG_Node l_nodes, coax_rv_
   int64_t l_idx = INT64_C(0);
   while ((l_prm != INT64_C(0)) && (l_idx < l_param_idx))
   {
-    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20308))).next;
+    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20311))).next;
     l_idx = ((int64_t)((uint64_t)(l_idx) + (uint64_t)(INT64_C(1))));
   }
   if (l_prm == INT64_C(0))
   {
     return 0;
   }
-  coax_t_AG_Type l_pt = (*coax_elem_rv_t_AG_Type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20312))).type, 20312));
+  coax_t_AG_Type l_pt = (*coax_elem_rv_t_AG_Type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20315))).type, 20315));
   if (((l_pt).kind != ((uint8_t)UINT64_C(11))) || ((l_pt).length != INT64_C(0)))
   {
     return 0;
@@ -13878,12 +13901,12 @@ static _Bool coax_p_EVL_proc_checks_view_inv(coax_rv_t_AG_Node l_nodes, coax_rv_
     int64_t l_en = (l_p).effect_head;
     while (l_en != INT64_C(0))
     {
-      coax_string l_nm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_en, 20320))).name;
+      coax_string l_nm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_en, 20323))).name;
       if ((coax_string_eq(l_nm, COAX_STR("writes", 6))) || (coax_string_eq(l_nm, COAX_STR("all", 3))))
       {
         l_has_writes = 1;
       }
-      l_en = ((*coax_elem_rv_t_AG_Node(l_nodes, l_en, 20322))).next;
+      l_en = ((*coax_elem_rv_t_AG_Node(l_nodes, l_en, 20325))).next;
     }
     if (!l_has_writes)
     {
@@ -13899,7 +13922,7 @@ static _Bool coax_p_EVL_inline_sum_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_T
   {
     return 0;
   }
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20332));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20335));
   if (coax_p_EVL_is_sum((l_t).kind))
   {
     return 1;
@@ -13920,14 +13943,14 @@ static _Bool coax_p_EVL_inline_sum_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_T
   {
     return 0;
   }
-  int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20338))).head;
+  int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20341))).head;
   while (l_f != INT64_C(0))
   {
-    if (coax_p_EVL_inline_sum_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20340))).type, l_seen, l_sn))
+    if (coax_p_EVL_inline_sum_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20343))).type, l_seen, l_sn))
     {
       return 1;
     }
-    l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20341))).next;
+    l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20344))).next;
   }
   return 0;
 }
@@ -13937,7 +13960,7 @@ static _Bool coax_p_EVL_inline_sum(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type 
   coax_v_s64 coax_t1549;
   coax_a64_s64 l_seen = ((coax_a64_s64){0});
   coax_a1_s64 l_sn = ((coax_a1_s64){0});
-  return (coax_t1548 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20349), coax_t1549 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20349), coax_p_EVL_inline_sum_rec(l_nodes, l_types, l_tid, coax_t1548, coax_t1549));
+  return (coax_t1548 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20352), coax_t1549 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20352), coax_p_EVL_inline_sum_rec(l_nodes, l_types, l_tid, coax_t1548, coax_t1549));
 }
 
 static _Bool coax_p_EVL_has_explicit_default_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_types, int64_t l_did, coax_v_s64 l_seen, coax_v_s64 l_sn) {
@@ -13952,16 +13975,16 @@ static _Bool coax_p_EVL_has_explicit_default_rec(coax_rv_t_AG_Node l_nodes, coax
   int64_t l_f = (((l_nodes).data[(int64_t)(l_did)])).head;
   while (l_f != INT64_C(0))
   {
-    if (((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20357))).b != INT64_C(0))
+    if (((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20360))).b != INT64_C(0))
     {
       return 1;
     }
-    int64_t l_ft = coax_p_AG_physical_type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20358))).type);
-    if ((((*coax_elem_rv_t_AG_Type(l_types, l_ft, 20359))).kind == ((uint8_t)UINT64_C(8))) && coax_p_EVL_has_explicit_default_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Type(l_types, l_ft, 20360))).decl, l_seen, l_sn))
+    int64_t l_ft = coax_p_AG_physical_type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20361))).type);
+    if ((((*coax_elem_rv_t_AG_Type(l_types, l_ft, 20362))).kind == ((uint8_t)UINT64_C(8))) && coax_p_EVL_has_explicit_default_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Type(l_types, l_ft, 20363))).decl, l_seen, l_sn))
     {
       return 1;
     }
-    l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20363))).next;
+    l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20366))).next;
   }
   return 0;
 }
@@ -13971,7 +13994,7 @@ static _Bool coax_p_EVL_has_explicit_default(coax_rv_t_AG_Node l_nodes, coax_rv_
   coax_v_s64 coax_t1551;
   coax_a64_s64 l_seen = ((coax_a64_s64){0});
   coax_a1_s64 l_sn = ((coax_a1_s64){0});
-  return (coax_t1550 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20371), coax_t1551 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20371), coax_p_EVL_has_explicit_default_rec(l_nodes, l_types, l_did, coax_t1550, coax_t1551));
+  return (coax_t1550 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20374), coax_t1551 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20374), coax_p_EVL_has_explicit_default_rec(l_nodes, l_types, l_did, coax_t1550, coax_t1551));
 }
 
 static _Bool coax_p_EVL_can_zero_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_types, int64_t l_tid, coax_v_s64 l_seen, coax_v_s64 l_sn) {
@@ -13984,7 +14007,7 @@ static _Bool coax_p_EVL_can_zero_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Typ
   {
     return 0;
   }
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20378));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20381));
   if (coax_p_EVL_is_sum((l_t).kind))
   {
     return ((l_t).sum_default >= INT64_C(0));
@@ -14000,14 +14023,14 @@ static _Bool coax_p_EVL_can_zero_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Typ
   }
   if ((((l_t).kind == ((uint8_t)UINT64_C(8))) && ((l_t).decl >= INT64_C(1))) && ((l_t).decl < (l_nodes).count))
   {
-    int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20384))).head;
+    int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20387))).head;
     while (l_f != INT64_C(0))
     {
-      if ((((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20386))).b == INT64_C(0)) && (!coax_p_EVL_can_zero_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20386))).type, l_seen, l_sn)))
+      if ((((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20389))).b == INT64_C(0)) && (!coax_p_EVL_can_zero_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20389))).type, l_seen, l_sn)))
       {
         return 0;
       }
-      l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20387))).next;
+      l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20390))).next;
     }
   }
   return 1;
@@ -14018,7 +14041,7 @@ static _Bool coax_p_EVL_can_zero_type(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Ty
   coax_v_s64 coax_t1553;
   coax_a64_s64 l_seen = ((coax_a64_s64){0});
   coax_a1_s64 l_sn = ((coax_a1_s64){0});
-  return (coax_t1552 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20396), coax_t1553 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20396), coax_p_EVL_can_zero_rec(l_nodes, l_types, l_tid, coax_t1552, coax_t1553));
+  return (coax_t1552 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20399), coax_t1553 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20399), coax_p_EVL_can_zero_rec(l_nodes, l_types, l_tid, coax_t1552, coax_t1553));
 }
 
 static _Bool coax_p_EVL_tx_views_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_types, int64_t l_tid, coax_v_s64 l_seen, coax_v_s64 l_sn) {
@@ -14027,7 +14050,7 @@ static _Bool coax_p_EVL_tx_views_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Typ
   {
     return 0;
   }
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20402));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20405));
   if ((l_t).kind == ((uint8_t)UINT64_C(11)))
   {
     return ((l_t).length == INT64_C(0));
@@ -14052,14 +14075,14 @@ static _Bool coax_p_EVL_tx_views_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Typ
   {
     return 0;
   }
-  int64_t l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20411))).head;
+  int64_t l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20414))).head;
   while (l_m != INT64_C(0))
   {
-    if (coax_p_EVL_tx_views_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20413))).type, l_seen, l_sn))
+    if (coax_p_EVL_tx_views_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20416))).type, l_seen, l_sn))
     {
       return 1;
     }
-    l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20414))).next;
+    l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20417))).next;
   }
   return 0;
 }
@@ -14069,7 +14092,7 @@ static _Bool coax_p_EVL_tx_views(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_
   coax_v_s64 coax_t1555;
   coax_a64_s64 l_seen = ((coax_a64_s64){0});
   coax_a1_s64 l_sn = ((coax_a1_s64){0});
-  return (coax_t1554 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20421), coax_t1555 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20421), coax_p_EVL_tx_views_rec(l_nodes, l_types, l_tid, coax_t1554, coax_t1555));
+  return (coax_t1554 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20424), coax_t1555 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20424), coax_p_EVL_tx_views_rec(l_nodes, l_types, l_tid, coax_t1554, coax_t1555));
 }
 
 static _Bool coax_p_EVL_tx_depth_ok(int64_t l_depth) {
@@ -14086,7 +14109,7 @@ static _Bool coax_p_EVL_writable_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Typ
   {
     return 1;
   }
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20435));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20438));
   if ((coax_p_EVL_is_scalar((l_t).kind) || ((l_t).kind == ((uint8_t)UINT64_C(5)))) || ((l_t).kind == ((uint8_t)UINT64_C(1))))
   {
     return 0;
@@ -14114,14 +14137,14 @@ static _Bool coax_p_EVL_writable_rec(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Typ
     {
       return 1;
     }
-    int64_t l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20448))).head;
+    int64_t l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20451))).head;
     while (l_m != INT64_C(0))
     {
-      if (coax_p_EVL_writable_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20450))).type, l_seen, l_sn))
+      if (coax_p_EVL_writable_rec(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20453))).type, l_seen, l_sn))
       {
         return 1;
       }
-      l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20451))).next;
+      l_m = ((*coax_elem_rv_t_AG_Node(l_nodes, l_m, 20454))).next;
     }
     return 0;
   }
@@ -14133,7 +14156,7 @@ static _Bool coax_p_EVL_writable(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_
   coax_v_s64 coax_t1557;
   coax_a64_s64 l_seen = ((coax_a64_s64){0});
   coax_a1_s64 l_sn = ((coax_a1_s64){0});
-  return (coax_t1556 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20461), coax_t1557 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20461), coax_p_EVL_writable_rec(l_nodes, l_types, l_tid, coax_t1556, coax_t1557));
+  return (coax_t1556 = coax_mkview_v_s64((l_seen).e, 64, 0, 64, 20464), coax_t1557 = coax_mkview_v_s64((l_sn).e, 1, 0, 1, 20464), coax_p_EVL_writable_rec(l_nodes, l_types, l_tid, coax_t1556, coax_t1557));
 }
 
 static _Bool coax_p_EVL_small(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_types, int64_t l_tid) {
@@ -14142,31 +14165,31 @@ static _Bool coax_p_EVL_small(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_typ
   {
     return 0;
   }
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20467));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20470));
   if ((l_t).kind == ((uint8_t)UINT64_C(10)))
   {
     int64_t l_et = coax_p_AG_physical_type(l_types, (l_t).elem);
-    return (((l_t).length <= INT64_C(8)) && coax_p_EVL_is_leaf(((*coax_elem_rv_t_AG_Type(l_types, l_et, 20470))).kind));
+    return (((l_t).length <= INT64_C(8)) && coax_p_EVL_is_leaf(((*coax_elem_rv_t_AG_Type(l_types, l_et, 20473))).kind));
   }
   if ((((l_t).kind != ((uint8_t)UINT64_C(8))) || ((l_t).decl < INT64_C(1))) || ((l_t).decl >= (l_nodes).count))
   {
     return 0;
   }
   int64_t l_cnt = INT64_C(0);
-  int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20474))).head;
+  int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20477))).head;
   while (l_f != INT64_C(0))
   {
-    l_cnt = coax_add_s64(l_cnt, INT64_C(1), 20476);
+    l_cnt = coax_add_s64(l_cnt, INT64_C(1), 20479);
     if (l_cnt > INT64_C(8))
     {
       return 0;
     }
-    int64_t l_ft = coax_p_AG_physical_type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20478))).type);
-    if (!coax_p_EVL_is_leaf(((*coax_elem_rv_t_AG_Type(l_types, l_ft, 20479))).kind))
+    int64_t l_ft = coax_p_AG_physical_type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20481))).type);
+    if (!coax_p_EVL_is_leaf(((*coax_elem_rv_t_AG_Type(l_types, l_ft, 20482))).kind))
     {
       return 0;
     }
-    l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20480))).next;
+    l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20483))).next;
   }
   return 1;
 }
@@ -14177,33 +14200,33 @@ static void coax_p_EVL_lend_drop(coax_rv_t_AG_Node l_nodes, int64_t l_place_id, 
   int64_t l_cur = l_place_id;
   while (l_cur != INT64_C(0))
   {
-    uint32_t l_k = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 20488))).kind;
+    uint32_t l_k = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 20491))).kind;
     if ((((l_k == ((uint32_t)UINT64_C(25))) || (l_k == ((uint32_t)UINT64_C(26)))) || (l_k == ((uint32_t)UINT64_C(27)))) || (l_k == ((uint32_t)UINT64_C(30))))
     {
-      l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 20490))).a;
+      l_cur = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 20493))).a;
     }
     else
     {
       break;
     }
   }
-  if ((l_cur == INT64_C(0)) || (((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 20495))).kind != ((uint32_t)UINT64_C(20))))
+  if ((l_cur == INT64_C(0)) || (((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 20498))).kind != ((uint32_t)UINT64_C(20))))
   {
     return;
   }
-  coax_string l_nm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 20496))).name;
-  int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 20497))).head;
+  coax_string l_nm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cur, 20499))).name;
+  int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_proc_id, 20500))).head;
   int64_t l_idx = INT64_C(0);
   while ((l_prm != INT64_C(0)) && (l_idx < INT64_C(64)))
   {
-    if (coax_string_eq(((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20500))).name, l_nm))
+    if (coax_string_eq(((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20503))).name, l_nm))
     {
-      coax_t1558 = &((*coax_elem_v_u64(l_bits, INT64_C(0), 20501)));
-      coax_t1559 = ((uint64_t)(coax_shl_u64(UINT64_C(1), (int64_t)(l_idx), 20501) ^ UINT64_C(18446744073709551615)));
+      coax_t1558 = &((*coax_elem_v_u64(l_bits, INT64_C(0), 20504)));
+      coax_t1559 = ((uint64_t)(coax_shl_u64(UINT64_C(1), (int64_t)(l_idx), 20504) ^ UINT64_C(18446744073709551615)));
       (*coax_t1558) = ((uint64_t)((*coax_t1558) & coax_t1559));
     }
-    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20503))).next;
-    l_idx = coax_add_s64(l_idx, INT64_C(1), 20504);
+    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20506))).next;
+    l_idx = coax_add_s64(l_idx, INT64_C(1), 20507);
   }
 }
 
@@ -14212,7 +14235,7 @@ static void coax_p_EVL_lend_scan_expr(coax_rv_t_AG_Node l_nodes, int64_t l_eid, 
   {
     return;
   }
-  coax_t_AG_Node l_e = (*coax_elem_rv_t_AG_Node(l_nodes, l_eid, 20510));
+  coax_t_AG_Node l_e = (*coax_elem_rv_t_AG_Node(l_nodes, l_eid, 20513));
   if ((l_e).kind == ((uint32_t)UINT64_C(27)))
   {
     coax_p_EVL_lend_drop(l_nodes, (l_e).a, l_proc_id, l_bits);
@@ -14226,7 +14249,7 @@ static void coax_p_EVL_lend_scan_expr(coax_rv_t_AG_Node l_nodes, int64_t l_eid, 
     while (l_ch != INT64_C(0))
     {
       coax_p_EVL_lend_scan_expr(l_nodes, l_ch, l_proc_id, l_bits);
-      l_ch = ((*coax_elem_rv_t_AG_Node(l_nodes, l_ch, 20519))).next;
+      l_ch = ((*coax_elem_rv_t_AG_Node(l_nodes, l_ch, 20522))).next;
     }
   }
   else
@@ -14235,8 +14258,8 @@ static void coax_p_EVL_lend_scan_expr(coax_rv_t_AG_Node l_nodes, int64_t l_eid, 
     int64_t l_fi = (l_e).head;
     while (l_fi != INT64_C(0))
     {
-      coax_p_EVL_lend_scan_expr(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, l_fi, 20524))).a, l_proc_id, l_bits);
-      l_fi = ((*coax_elem_rv_t_AG_Node(l_nodes, l_fi, 20525))).next;
+      coax_p_EVL_lend_scan_expr(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, l_fi, 20527))).a, l_proc_id, l_bits);
+      l_fi = ((*coax_elem_rv_t_AG_Node(l_nodes, l_fi, 20528))).next;
     }
   }
 }
@@ -14246,10 +14269,10 @@ static void coax_p_EVL_lend_scan_stmt(coax_rv_t_AG_Node l_nodes, int64_t l_sid, 
   {
     return;
   }
-  coax_t_AG_Node l_s = (*coax_elem_rv_t_AG_Node(l_nodes, l_sid, 20532));
+  coax_t_AG_Node l_s = (*coax_elem_rv_t_AG_Node(l_nodes, l_sid, 20535));
   if ((((l_s).kind == ((uint32_t)UINT64_C(54))) || ((l_s).kind == ((uint32_t)UINT64_C(55)))) || ((l_s).kind == ((uint32_t)UINT64_C(56))))
   {
-    (*coax_elem_v_u64(l_bits, INT64_C(0), 20534)) = UINT64_C(0);
+    (*coax_elem_v_u64(l_bits, INT64_C(0), 20537)) = UINT64_C(0);
     return;
   }
   if ((l_s).kind == ((uint32_t)UINT64_C(43)))
@@ -14265,13 +14288,13 @@ static void coax_p_EVL_lend_scan_stmt(coax_rv_t_AG_Node l_nodes, int64_t l_sid, 
   while (l_dec != INT64_C(0))
   {
     coax_p_EVL_lend_scan_expr(l_nodes, l_dec, l_proc_id, l_bits);
-    l_dec = ((*coax_elem_rv_t_AG_Node(l_nodes, l_dec, 20548))).next;
+    l_dec = ((*coax_elem_rv_t_AG_Node(l_nodes, l_dec, 20551))).next;
   }
   int64_t l_inv = (l_s).contract_head;
   while (l_inv != INT64_C(0))
   {
-    coax_p_EVL_lend_scan_expr(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, l_inv, 20552))).a, l_proc_id, l_bits);
-    l_inv = ((*coax_elem_rv_t_AG_Node(l_nodes, l_inv, 20553))).next;
+    coax_p_EVL_lend_scan_expr(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, l_inv, 20555))).a, l_proc_id, l_bits);
+    l_inv = ((*coax_elem_rv_t_AG_Node(l_nodes, l_inv, 20556))).next;
   }
   if ((l_s).kind == ((uint32_t)UINT64_C(40)))
   {
@@ -14279,7 +14302,7 @@ static void coax_p_EVL_lend_scan_stmt(coax_rv_t_AG_Node l_nodes, int64_t l_sid, 
     while (l_ch != INT64_C(0))
     {
       coax_p_EVL_lend_scan_stmt(l_nodes, l_ch, l_proc_id, l_rm_stmt_id, l_bits);
-      l_ch = ((*coax_elem_rv_t_AG_Node(l_nodes, l_ch, 20559))).next;
+      l_ch = ((*coax_elem_rv_t_AG_Node(l_nodes, l_ch, 20562))).next;
     }
   }
   else
@@ -14288,8 +14311,8 @@ static void coax_p_EVL_lend_scan_stmt(coax_rv_t_AG_Node l_nodes, int64_t l_sid, 
     int64_t l_arm = (l_s).head;
     while (l_arm != INT64_C(0))
     {
-      coax_p_EVL_lend_scan_stmt(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, l_arm, 20564))).b, l_proc_id, l_rm_stmt_id, l_bits);
-      l_arm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_arm, 20565))).next;
+      coax_p_EVL_lend_scan_stmt(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, l_arm, 20567))).b, l_proc_id, l_rm_stmt_id, l_bits);
+      l_arm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_arm, 20568))).next;
     }
   }
   else
@@ -14315,33 +14338,33 @@ static uint64_t coax_p_EVL_lendable(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type
   int64_t l_idx = INT64_C(0);
   while (l_prm != INT64_C(0))
   {
-    int64_t l_pt = coax_p_AG_physical_type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20580))).type);
+    int64_t l_pt = coax_p_AG_physical_type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20583))).type);
     if (coax_p_EVL_writable(l_nodes, l_types, l_pt))
     {
       return UINT64_C(0);
     }
-    if (((l_idx < INT64_C(64)) && coax_p_EVL_is_agg(((*coax_elem_rv_t_AG_Type(l_types, l_pt, 20582))).kind)) && (!coax_p_EVL_small(l_nodes, l_types, l_pt)))
+    if (((l_idx < INT64_C(64)) && coax_p_EVL_is_agg(((*coax_elem_rv_t_AG_Type(l_types, l_pt, 20585))).kind)) && (!coax_p_EVL_small(l_nodes, l_types, l_pt)))
     {
       coax_t1560 = &((l_bits).e[(int64_t)(INT64_C(0))]);
       coax_t1561 = ((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(l_idx)));
       (*coax_t1560) = ((uint64_t)((*coax_t1560) | coax_t1561));
     }
-    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20585))).next;
-    l_idx = coax_add_s64(l_idx, INT64_C(1), 20586);
+    l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20588))).next;
+    l_idx = coax_add_s64(l_idx, INT64_C(1), 20589);
   }
   int64_t l_cl = (l_p).contract_head;
   while (l_cl != INT64_C(0))
   {
-    (coax_t1562 = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cl, 20590))).a, coax_t1563 = coax_mkview_v_u64((l_bits).e, 1, 0, 1, 20590), coax_p_EVL_lend_scan_expr(l_nodes, coax_t1562, l_proc_id, coax_t1563));
-    l_cl = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cl, 20591))).next;
+    (coax_t1562 = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cl, 20593))).a, coax_t1563 = coax_mkview_v_u64((l_bits).e, 1, 0, 1, 20593), coax_p_EVL_lend_scan_expr(l_nodes, coax_t1562, l_proc_id, coax_t1563));
+    l_cl = ((*coax_elem_rv_t_AG_Node(l_nodes, l_cl, 20594))).next;
   }
   int64_t l_dec = (l_p).decreases_head;
   while (l_dec != INT64_C(0))
   {
-    coax_p_EVL_lend_scan_expr(l_nodes, l_dec, l_proc_id, coax_mkview_v_u64((l_bits).e, 1, 0, 1, 20595));
-    l_dec = ((*coax_elem_rv_t_AG_Node(l_nodes, l_dec, 20596))).next;
+    coax_p_EVL_lend_scan_expr(l_nodes, l_dec, l_proc_id, coax_mkview_v_u64((l_bits).e, 1, 0, 1, 20598));
+    l_dec = ((*coax_elem_rv_t_AG_Node(l_nodes, l_dec, 20599))).next;
   }
-  coax_p_EVL_lend_scan_stmt(l_nodes, (l_p).b, l_proc_id, l_rm_stmt_id, coax_mkview_v_u64((l_bits).e, 1, 0, 1, 20598));
+  coax_p_EVL_lend_scan_stmt(l_nodes, (l_p).b, l_proc_id, l_rm_stmt_id, coax_mkview_v_u64((l_bits).e, 1, 0, 1, 20601));
   return (l_bits).e[(int64_t)(INT64_C(0))];
 }
 
@@ -14350,7 +14373,7 @@ static _Bool coax_p_EVL_may_write(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l
   {
     return 0;
   }
-  coax_t_AG_Node l_e = (*coax_elem_rv_t_AG_Node(l_nodes, l_eid, 20604));
+  coax_t_AG_Node l_e = (*coax_elem_rv_t_AG_Node(l_nodes, l_eid, 20607));
   if ((l_e).kind == ((uint32_t)UINT64_C(21)))
   {
     if ((l_e).byte_intrinsic == ((uint32_t)UINT64_C(13)))
@@ -14360,14 +14383,14 @@ static _Bool coax_p_EVL_may_write(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l
     int64_t l_pid = (((l_eid == l_mut_node) && (l_mut_proc > INT64_C(0))) ? l_mut_proc : (l_e).proc);
     if (l_pid > INT64_C(0))
     {
-      int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_pid, 20609))).head;
+      int64_t l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_pid, 20612))).head;
       while (l_prm != INT64_C(0))
       {
-        if (coax_p_EVL_writable(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20611))).type))
+        if (coax_p_EVL_writable(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20614))).type))
         {
           return 1;
         }
-        l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20612))).next;
+        l_prm = ((*coax_elem_rv_t_AG_Node(l_nodes, l_prm, 20615))).next;
       }
     }
   }
@@ -14384,7 +14407,7 @@ static _Bool coax_p_EVL_may_write(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l
       {
         return 1;
       }
-      l_ch = ((*coax_elem_rv_t_AG_Node(l_nodes, l_ch, 20625))).next;
+      l_ch = ((*coax_elem_rv_t_AG_Node(l_nodes, l_ch, 20628))).next;
     }
   }
   else
@@ -14393,11 +14416,11 @@ static _Bool coax_p_EVL_may_write(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l
     int64_t l_fi = (l_e).head;
     while (l_fi != INT64_C(0))
     {
-      if (coax_p_EVL_may_write(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_fi, 20630))).a, l_mut_node, l_mut_proc))
+      if (coax_p_EVL_may_write(l_nodes, l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_fi, 20633))).a, l_mut_node, l_mut_proc))
       {
         return 1;
       }
-      l_fi = ((*coax_elem_rv_t_AG_Node(l_nodes, l_fi, 20631))).next;
+      l_fi = ((*coax_elem_rv_t_AG_Node(l_nodes, l_fi, 20634))).next;
     }
   }
   return 0;
@@ -14405,7 +14428,7 @@ static _Bool coax_p_EVL_may_write(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l
 
 static int64_t coax_p_EVL_lend_from(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_types, int64_t l_call_id, int64_t l_mut_node, int64_t l_mut_proc) {
   int64_t l_from = INT64_C(0);
-  int64_t l_arg = ((*coax_elem_rv_t_AG_Node(l_nodes, l_call_id, 20639))).head;
+  int64_t l_arg = ((*coax_elem_rv_t_AG_Node(l_nodes, l_call_id, 20642))).head;
   int64_t l_idx = INT64_C(0);
   while (l_arg != INT64_C(0))
   {
@@ -14413,8 +14436,8 @@ static int64_t coax_p_EVL_lend_from(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type
     {
       l_from = l_idx;
     }
-    l_arg = ((*coax_elem_rv_t_AG_Node(l_nodes, l_arg, 20643))).next;
-    l_idx = coax_add_s64(l_idx, INT64_C(1), 20644);
+    l_arg = ((*coax_elem_rv_t_AG_Node(l_nodes, l_arg, 20646))).next;
+    l_idx = coax_add_s64(l_idx, INT64_C(1), 20647);
   }
   return l_from;
 }
@@ -14425,7 +14448,7 @@ static int64_t coax_p_EVL_payload_type_quiet(coax_rv_t_AG_Node l_nodes, coax_rv_
   {
     return INT64_C(0);
   }
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20651));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20654));
   if ((l_t).kind == ((uint8_t)UINT64_C(14)))
   {
     if (l_tag < ((uint32_t)UINT64_C(2)))
@@ -14444,20 +14467,20 @@ static int64_t coax_p_EVL_payload_type_quiet(coax_rv_t_AG_Node l_nodes, coax_rv_
   }
   if ((((l_t).kind == ((uint8_t)UINT64_C(13))) && ((l_t).decl >= INT64_C(1))) && ((l_t).decl < (l_nodes).count))
   {
-    int64_t l_v = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20661))).head;
+    int64_t l_v = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20664))).head;
     uint32_t l_idx = ((uint32_t)UINT64_C(0));
     while (l_v != INT64_C(0))
     {
       if (l_idx == l_tag)
       {
-        if (((uint32_t)coax_cast_uu((uint64_t)(((*coax_elem_rv_t_AG_Node(l_nodes, l_v, 20665))).value), UINT64_C(4294967295), 20665)) == l_tag)
+        if (((uint32_t)coax_cast_uu((uint64_t)(((*coax_elem_rv_t_AG_Node(l_nodes, l_v, 20668))).value), UINT64_C(4294967295), 20668)) == l_tag)
         {
-          return ((*coax_elem_rv_t_AG_Node(l_nodes, l_v, 20665))).type;
+          return ((*coax_elem_rv_t_AG_Node(l_nodes, l_v, 20668))).type;
         }
         return INT64_C(0);
       }
-      l_v = ((*coax_elem_rv_t_AG_Node(l_nodes, l_v, 20668))).next;
-      l_idx = coax_add_u32(l_idx, ((uint32_t)UINT64_C(1)), 20669);
+      l_v = ((*coax_elem_rv_t_AG_Node(l_nodes, l_v, 20671))).next;
+      l_idx = coax_add_u32(l_idx, ((uint32_t)UINT64_C(1)), 20672);
     }
   }
   return INT64_C(0);
@@ -14472,23 +14495,23 @@ static _Bool coax_p_EVL_shape_below(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type
   {
     return 0;
   }
-  coax_t_EVM_Storage l_st = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20684));
+  coax_t_EVM_Storage l_st = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20687));
   int64_t l_n = (l_st).len;
-  ((*coax_elem_v_t_EVL_Shape(l_s, INT64_C(0), 20686))).storages = coax_add_u64(((*coax_elem_v_t_EVL_Shape(l_s, INT64_C(0), 20686))).storages, UINT64_C(1), 20686);
-  coax_t1564 = &(((*coax_elem_v_t_EVL_Shape(l_s, INT64_C(0), 20687))).slots);
-  coax_t1565 = ((uint64_t)coax_cast_su((int64_t)(l_n), UINT64_C(18446744073709551615), 20687));
-  (*coax_t1564) = coax_add_u64((*coax_t1564), coax_t1565, 20687);
-  coax_t1566 = &(((*coax_elem_v_t_EVL_Shape(l_s, INT64_C(0), 20688))).visits);
-  coax_t1567 = ((uint64_t)coax_cast_su((int64_t)(l_n), UINT64_C(18446744073709551615), 20688));
-  (*coax_t1566) = coax_add_u64((*coax_t1566), coax_t1567, 20688);
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, coax_p_AG_physical_type(l_types, (l_v).type), 20689));
+  ((*coax_elem_v_t_EVL_Shape(l_s, INT64_C(0), 20689))).storages = coax_add_u64(((*coax_elem_v_t_EVL_Shape(l_s, INT64_C(0), 20689))).storages, UINT64_C(1), 20689);
+  coax_t1564 = &(((*coax_elem_v_t_EVL_Shape(l_s, INT64_C(0), 20690))).slots);
+  coax_t1565 = ((uint64_t)coax_cast_su((int64_t)(l_n), UINT64_C(18446744073709551615), 20690));
+  (*coax_t1564) = coax_add_u64((*coax_t1564), coax_t1565, 20690);
+  coax_t1566 = &(((*coax_elem_v_t_EVL_Shape(l_s, INT64_C(0), 20691))).visits);
+  coax_t1567 = ((uint64_t)coax_cast_su((int64_t)(l_n), UINT64_C(18446744073709551615), 20691));
+  (*coax_t1566) = coax_add_u64((*coax_t1566), coax_t1567, 20691);
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, coax_p_AG_physical_type(l_types, (l_v).type), 20692));
   if ((l_t).kind == ((uint8_t)UINT64_C(8)))
   {
     if (((l_t).decl < INT64_C(1)) || ((l_t).decl >= (l_nodes).count))
     {
       return 0;
     }
-    int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20692))).head;
+    int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 20695))).head;
     int64_t l_i = INT64_C(0);
     while (l_f != INT64_C(0))
     {
@@ -14496,12 +14519,12 @@ static _Bool coax_p_EVL_shape_below(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type
       {
         return 0;
       }
-      int64_t l_ft = coax_p_AG_physical_type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20696))).type);
-      if ((!coax_p_EVL_is_leaf(((*coax_elem_rv_t_AG_Type(l_types, l_ft, 20697))).kind)) && (!coax_p_EVL_shape_of(l_nodes, l_types, l_storages, l_slots_buf, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_st).off, l_i, 20697), 20697)), l_s)))
+      int64_t l_ft = coax_p_AG_physical_type(l_types, ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20699))).type);
+      if ((!coax_p_EVL_is_leaf(((*coax_elem_rv_t_AG_Type(l_types, l_ft, 20700))).kind)) && (!coax_p_EVL_shape_of(l_nodes, l_types, l_storages, l_slots_buf, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_st).off, l_i, 20700), 20700)), l_s)))
       {
         return 0;
       }
-      l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20700))).next;
+      l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 20703))).next;
       l_i = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
     }
     return (l_i == l_n);
@@ -14513,7 +14536,7 @@ static _Bool coax_p_EVL_shape_below(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type
       return 0;
     }
     int64_t l_et = coax_p_AG_physical_type(l_types, (l_t).elem);
-    if (coax_p_EVL_is_leaf(((*coax_elem_rv_t_AG_Type(l_types, l_et, 20708))).kind))
+    if (coax_p_EVL_is_leaf(((*coax_elem_rv_t_AG_Type(l_types, l_et, 20711))).kind))
     {
       return 1;
     }
@@ -14523,7 +14546,7 @@ static _Bool coax_p_EVL_shape_below(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type
     int64_t coax_hi1568 = l_n;
     for (int64_t l_i = coax_lo1568; l_i < coax_hi1568; l_i++)
     {
-      if (!coax_p_EVL_shape_of(l_nodes, l_types, l_storages, l_slots_buf, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_st).off, l_i, 20711), 20711)), l_s))
+      if (!coax_p_EVL_shape_of(l_nodes, l_types, l_storages, l_slots_buf, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_st).off, l_i, 20714), 20714)), l_s))
       {
         return 0;
       }
@@ -14538,7 +14561,7 @@ static _Bool coax_p_EVL_shape_of(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_
   {
     return 0;
   }
-  uint8_t l_tk = ((*coax_elem_rv_t_AG_Type(l_types, l_cur, 20726))).kind;
+  uint8_t l_tk = ((*coax_elem_rv_t_AG_Type(l_types, l_cur, 20729))).kind;
   if (coax_p_EVL_is_agg(l_tk))
   {
     return coax_p_EVL_shape_below(l_nodes, l_types, l_storages, l_slots_buf, l_v, l_s);
@@ -14554,11 +14577,11 @@ static _Bool coax_p_EVL_shape_of(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Type l_
     {
       return ((l_v).agg_id == INT64_C(0));
     }
-    if ((((l_v).agg_id < INT64_C(1)) || ((l_v).agg_id >= (l_storages).count)) || (((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20734))).len != INT64_C(1)))
+    if ((((l_v).agg_id < INT64_C(1)) || ((l_v).agg_id >= (l_storages).count)) || (((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20737))).len != INT64_C(1)))
     {
       return 0;
     }
-    if (((*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20735))).off, 20735))).type != l_pt)
+    if (((*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20738))).off, 20738))).type != l_pt)
     {
       return 0;
     }
@@ -14575,7 +14598,7 @@ static _Bool coax_p_EVL_same_value(coax_rv_t_AG_Type l_types, coax_rv_t_EVM_Stor
     return 0;
   }
   int64_t l_cur = coax_p_AG_physical_type(l_types, (l_a).type);
-  uint8_t l_tk = ((*coax_elem_rv_t_AG_Type(l_types, l_cur, 20753))).kind;
+  uint8_t l_tk = ((*coax_elem_rv_t_AG_Type(l_types, l_cur, 20756))).kind;
   if ((!coax_p_EVL_is_agg(l_tk)) && (!coax_p_EVL_is_sum(l_tk)))
   {
     return ((l_a).agg_id == (l_b).agg_id);
@@ -14584,8 +14607,8 @@ static _Bool coax_p_EVL_same_value(coax_rv_t_AG_Type l_types, coax_rv_t_EVM_Stor
   {
     return ((l_a).agg_id == (l_b).agg_id);
   }
-  coax_t_EVM_Storage l_sa = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_a).agg_id, 20756));
-  coax_t_EVM_Storage l_sb = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_b).agg_id, 20757));
+  coax_t_EVM_Storage l_sa = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_a).agg_id, 20759));
+  coax_t_EVM_Storage l_sb = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_b).agg_id, 20760));
   if ((l_sa).len != (l_sb).len)
   {
     return 0;
@@ -14595,7 +14618,7 @@ static _Bool coax_p_EVL_same_value(coax_rv_t_AG_Type l_types, coax_rv_t_EVM_Stor
     int64_t coax_hi1569 = (l_sa).len;
     for (int64_t l_i = coax_lo1569; l_i < coax_hi1569; l_i++)
     {
-      if (!(coax_t1570 = (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_sa).off, l_i, 20760), 20760)), coax_t1571 = (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_sb).off, l_i, 20760), 20760)), coax_p_EVL_same_value(l_types, l_storages, l_slots_buf, coax_t1570, coax_t1571)))
+      if (!(coax_t1570 = (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_sa).off, l_i, 20763), 20763)), coax_t1571 = (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_sb).off, l_i, 20763), 20763)), coax_p_EVL_same_value(l_types, l_storages, l_slots_buf, coax_t1570, coax_t1571)))
       {
         return 0;
       }
@@ -14620,7 +14643,7 @@ static _Bool coax_p_EVL_val_bits_eq(coax_rv_t_AG_Type l_types, coax_rv_t_EVM_Sto
   {
     return 1;
   }
-  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20777));
+  coax_t_AG_Type l_t = (*coax_elem_rv_t_AG_Type(l_types, l_cur, 20780));
   if ((l_t).kind == ((uint8_t)UINT64_C(3)))
   {
     if ((l_t).bits == INT64_C(32))
@@ -14639,16 +14662,16 @@ static _Bool coax_p_EVL_val_bits_eq(coax_rv_t_AG_Type l_types, coax_rv_t_EVM_Sto
     {
       return ((l_a).agg_id == (l_b).agg_id);
     }
-    if (coax_t1574 = ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_a).agg_id, 20787))).len, coax_t1575 = ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_b).agg_id, 20787))).len, (coax_t1574 != coax_t1575))
+    if (coax_t1574 = ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_a).agg_id, 20790))).len, coax_t1575 = ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_b).agg_id, 20790))).len, (coax_t1574 != coax_t1575))
     {
       return 0;
     }
     {
       int64_t coax_lo1576 = INT64_C(0);
-      int64_t coax_hi1576 = ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_a).agg_id, 20788))).len;
+      int64_t coax_hi1576 = ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_a).agg_id, 20791))).len;
       for (int64_t l_i = coax_lo1576; l_i < coax_hi1576; l_i++)
       {
-        if (!(coax_t1577 = (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_a).agg_id, 20789))).off, l_i, 20789), 20789)), coax_t1578 = (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_b).agg_id, 20789))).off, l_i, 20789), 20789)), coax_p_EVL_val_bits_eq(l_types, l_storages, l_slots_buf, coax_t1577, coax_t1578)))
+        if (!(coax_t1577 = (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_a).agg_id, 20792))).off, l_i, 20792), 20792)), coax_t1578 = (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_rv_t_EVM_Storage(l_storages, (l_b).agg_id, 20792))).off, l_i, 20792), 20792)), coax_p_EVL_val_bits_eq(l_types, l_storages, l_slots_buf, coax_t1577, coax_t1578)))
         {
           return 0;
         }
@@ -14678,7 +14701,7 @@ static coax_t_EVL_FD_Res coax_p_EVL_fd_domain(uint32_t l_kind, uint32_t l_bits, 
     (l_d).count = ((uint64_t)((uint64_t)(UINT64_C(1)) << (int64_t)(((int64_t)(l_bits)))));
     if (l_is_signed)
     {
-      (l_d).first = coax_neg_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((int64_t)((uint64_t)(((int64_t)(l_bits))) - (uint64_t)(INT64_C(1))))))), 20810);
+      (l_d).first = coax_neg_s64(((int64_t)((uint64_t)(INT64_C(1)) << (int64_t)(((int64_t)((uint64_t)(((int64_t)(l_bits))) - (uint64_t)(INT64_C(1))))))), 20813);
     }
     return ((coax_t_EVL_FD_Res){.reason = ((uint32_t)UINT64_C(0)), .dom = l_d});
   }
@@ -14703,7 +14726,7 @@ static coax_t_EVL_FD_Res coax_p_EVL_fd_domain(uint32_t l_kind, uint32_t l_bits, 
     {
       return ((coax_t_EVL_FD_Res){.reason = ((uint32_t)UINT64_C(2))});
     }
-    uint64_t l_span = coax_sub_u64(((uint64_t)(((uint64_t)(l_last)) ^ UINT64_C(9223372036854775808))), ((uint64_t)(((uint64_t)(l_first)) ^ UINT64_C(9223372036854775808))), 20823);
+    uint64_t l_span = coax_sub_u64(((uint64_t)(((uint64_t)(l_last)) ^ UINT64_C(9223372036854775808))), ((uint64_t)(((uint64_t)(l_first)) ^ UINT64_C(9223372036854775808))), 20826);
     if (l_span > UINT64_C(16777216))
     {
       return ((coax_t_EVL_FD_Res){.reason = ((uint32_t)UINT64_C(4))});
@@ -14759,35 +14782,35 @@ static uint32_t coax_p_EVL_fd_tuple(coax_rv_t_EVL_FD_Domain l_ds, coax_rv_u64 l_
   while (l_i > INT64_C(0))
   {
     l_i = ((int64_t)((uint64_t)(l_i) - (uint64_t)(INT64_C(1))));
-    coax_t_EVL_FD_Domain l_d = (*coax_elem_rv_t_EVL_FD_Domain(l_ds, l_i, 20853));
-    uint64_t l_idx = coax_mod_u64(l_rem, (l_d).count, 20854);
-    l_rem = coax_div_u64(l_rem, (l_d).count, 20855);
+    coax_t_EVL_FD_Domain l_d = (*coax_elem_rv_t_EVL_FD_Domain(l_ds, l_i, 20856));
+    uint64_t l_idx = coax_mod_u64(l_rem, (l_d).count, 20857);
+    l_rem = coax_div_u64(l_rem, (l_d).count, 20858);
     if (((l_d).kind == ((uint32_t)UINT64_C(1))) || ((l_d).kind == ((uint32_t)UINT64_C(3))))
     {
-      (*coax_elem_v_u64(l_out, l_i, 20857)) = l_idx;
+      (*coax_elem_v_u64(l_out, l_i, 20860)) = l_idx;
     }
     else
     if (((l_d).kind == ((uint32_t)UINT64_C(2))) || ((l_d).kind == ((uint32_t)UINT64_C(5))))
     {
-      coax_t1580 = &((*coax_elem_v_u64(l_out, l_i, 20859)));
-      *coax_t1580 = ((uint64_t)(coax_add_u64(((uint64_t)(((uint64_t)((l_d).first)) ^ UINT64_C(9223372036854775808))), l_idx, 20859) ^ UINT64_C(9223372036854775808)));
+      coax_t1580 = &((*coax_elem_v_u64(l_out, l_i, 20862)));
+      *coax_t1580 = ((uint64_t)(coax_add_u64(((uint64_t)(((uint64_t)((l_d).first)) ^ UINT64_C(9223372036854775808))), l_idx, 20862) ^ UINT64_C(9223372036854775808)));
     }
     else
     {
-      coax_t1581 = &((*coax_elem_v_u64(l_out, l_i, 20861)));
-      *coax_t1581 = (*coax_elem_rv_u64(l_enum_words, coax_add_s64((l_d).val_off, ((int64_t)coax_cast_us((uint64_t)(l_idx), INT64_C(9223372036854775807), 20861)), 20861), 20861));
+      coax_t1581 = &((*coax_elem_v_u64(l_out, l_i, 20864)));
+      *coax_t1581 = (*coax_elem_rv_u64(l_enum_words, coax_add_s64((l_d).val_off, ((int64_t)coax_cast_us((uint64_t)(l_idx), INT64_C(9223372036854775807), 20864)), 20864), 20864));
     }
   }
   return ((uint32_t)UINT64_C(0));
 }
 
 static _Bool coax_p_EVL_put_u8(coax_v_u8 l_out, coax_v_s64 l_pos, uint8_t l_x) {
-  if ((*coax_elem_v_s64(l_pos, INT64_C(0), 20867)) >= (l_out).count)
+  if ((*coax_elem_v_s64(l_pos, INT64_C(0), 20870)) >= (l_out).count)
   {
     return 0;
   }
-  (*coax_elem_v_u8(l_out, (*coax_elem_v_s64(l_pos, INT64_C(0), 20868)), 20868)) = l_x;
-  (*coax_elem_v_s64(l_pos, INT64_C(0), 20869)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20869)), INT64_C(1), 20869);
+  (*coax_elem_v_u8(l_out, (*coax_elem_v_s64(l_pos, INT64_C(0), 20871)), 20871)) = l_x;
+  (*coax_elem_v_s64(l_pos, INT64_C(0), 20872)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20872)), INT64_C(1), 20872);
   return 1;
 }
 
@@ -14795,7 +14818,7 @@ static _Bool coax_p_EVL_put_u32_le(coax_v_u8 l_out, coax_v_s64 l_pos, uint32_t l
   int64_t coax_t1582;
   int64_t coax_t1583;
   uint8_t * coax_t1585;
-  if (coax_t1582 = (*coax_elem_v_s64(l_pos, INT64_C(0), 20874)), coax_t1583 = ((int64_t)((uint64_t)((l_out).count) - (uint64_t)(INT64_C(4)))), (coax_t1582 > coax_t1583))
+  if (coax_t1582 = (*coax_elem_v_s64(l_pos, INT64_C(0), 20877)), coax_t1583 = ((int64_t)((uint64_t)((l_out).count) - (uint64_t)(INT64_C(4)))), (coax_t1582 > coax_t1583))
   {
     return 0;
   }
@@ -14804,11 +14827,11 @@ static _Bool coax_p_EVL_put_u32_le(coax_v_u8 l_out, coax_v_s64 l_pos, uint32_t l
     int64_t coax_hi1584 = INT64_C(4);
     for (int64_t l_i = coax_lo1584; l_i < coax_hi1584; l_i++)
     {
-      coax_t1585 = &((*coax_elem_v_u8(l_out, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20876)), l_i, 20876), 20876)));
+      coax_t1585 = &((*coax_elem_v_u8(l_out, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20879)), l_i, 20879), 20879)));
       *coax_t1585 = ((uint8_t)(((uint32_t)(((uint32_t)((uint32_t)(l_x) >> (int64_t)(((int64_t)((uint64_t)(l_i) * (uint64_t)(INT64_C(8))))))) & ((uint32_t)UINT64_C(255))))));
     }
   }
-  (*coax_elem_v_s64(l_pos, INT64_C(0), 20878)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20878)), INT64_C(4), 20878);
+  (*coax_elem_v_s64(l_pos, INT64_C(0), 20881)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20881)), INT64_C(4), 20881);
   return 1;
 }
 
@@ -14816,7 +14839,7 @@ static _Bool coax_p_EVL_put_u64_le(coax_v_u8 l_out, coax_v_s64 l_pos, uint64_t l
   int64_t coax_t1586;
   int64_t coax_t1587;
   uint8_t * coax_t1589;
-  if (coax_t1586 = (*coax_elem_v_s64(l_pos, INT64_C(0), 20883)), coax_t1587 = ((int64_t)((uint64_t)((l_out).count) - (uint64_t)(INT64_C(8)))), (coax_t1586 > coax_t1587))
+  if (coax_t1586 = (*coax_elem_v_s64(l_pos, INT64_C(0), 20886)), coax_t1587 = ((int64_t)((uint64_t)((l_out).count) - (uint64_t)(INT64_C(8)))), (coax_t1586 > coax_t1587))
   {
     return 0;
   }
@@ -14825,11 +14848,11 @@ static _Bool coax_p_EVL_put_u64_le(coax_v_u8 l_out, coax_v_s64 l_pos, uint64_t l
     int64_t coax_hi1588 = INT64_C(8);
     for (int64_t l_i = coax_lo1588; l_i < coax_hi1588; l_i++)
     {
-      coax_t1589 = &((*coax_elem_v_u8(l_out, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20885)), l_i, 20885), 20885)));
+      coax_t1589 = &((*coax_elem_v_u8(l_out, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20888)), l_i, 20888), 20888)));
       *coax_t1589 = ((uint8_t)(((uint64_t)(((uint64_t)((uint64_t)(l_x) >> (int64_t)(((int64_t)((uint64_t)(l_i) * (uint64_t)(INT64_C(8))))))) & UINT64_C(255)))));
     }
   }
-  (*coax_elem_v_s64(l_pos, INT64_C(0), 20887)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20887)), INT64_C(8), 20887);
+  (*coax_elem_v_s64(l_pos, INT64_C(0), 20890)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20890)), INT64_C(8), 20890);
   return 1;
 }
 
@@ -14839,7 +14862,7 @@ static _Bool coax_p_EVL_write_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_T
   {
     return 0;
   }
-  uint8_t l_k = ((*coax_elem_rv_t_AG_Type(l_types, (l_v).type, 20903))).kind;
+  uint8_t l_k = ((*coax_elem_rv_t_AG_Type(l_types, (l_v).type, 20906))).kind;
   if (((l_k == ((uint8_t)UINT64_C(2))) || (l_k == ((uint8_t)UINT64_C(4)))) || (l_k == ((uint8_t)UINT64_C(9))))
   {
     return (coax_p_EVL_put_u8(l_out, l_pos, ((uint8_t)UINT64_C(1))) && coax_p_EVL_put_u64_le(l_out, l_pos, (l_v).bits));
@@ -14854,11 +14877,11 @@ static _Bool coax_p_EVL_write_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_T
     {
       return 0;
     }
-    if ((!coax_p_EVL_put_u8(l_out, l_pos, ((uint8_t)UINT64_C(3)))) || (!coax_p_EVL_put_u32_le(l_out, l_pos, ((uint32_t)coax_cast_su((int64_t)((l_v).count), UINT64_C(4294967295), 20912)))))
+    if ((!coax_p_EVL_put_u8(l_out, l_pos, ((uint8_t)UINT64_C(3)))) || (!coax_p_EVL_put_u32_le(l_out, l_pos, ((uint32_t)coax_cast_su((int64_t)((l_v).count), UINT64_C(4294967295), 20915)))))
     {
       return 0;
     }
-    if ((l_v).count > coax_sub_s64((l_out).count, (*coax_elem_v_s64(l_pos, INT64_C(0), 20913)), 20913))
+    if ((l_v).count > coax_sub_s64((l_out).count, (*coax_elem_v_s64(l_pos, INT64_C(0), 20916)), 20916))
     {
       return 0;
     }
@@ -14867,11 +14890,11 @@ static _Bool coax_p_EVL_write_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_T
       int64_t coax_hi1590 = (l_v).count;
       for (int64_t l_i = coax_lo1590; l_i < coax_hi1590; l_i++)
       {
-        coax_t1591 = &((*coax_elem_v_u8(l_out, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20915)), l_i, 20915), 20915)));
+        coax_t1591 = &((*coax_elem_v_u8(l_out, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20918)), l_i, 20918), 20918)));
         *coax_t1591 = coax_p_EVS_text_byte(l_nodes, l_storages, l_slots_buf, l_strs, l_str_bytes, l_v, l_i);
       }
     }
-    (*coax_elem_v_s64(l_pos, INT64_C(0), 20917)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20917)), (l_v).count, 20917);
+    (*coax_elem_v_s64(l_pos, INT64_C(0), 20920)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20920)), (l_v).count, 20920);
     return 1;
   }
   if ((l_k == ((uint8_t)UINT64_C(8))) || (l_k == ((uint8_t)UINT64_C(10))))
@@ -14880,9 +14903,9 @@ static _Bool coax_p_EVL_write_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_T
     {
       return 0;
     }
-    coax_t_EVM_Storage l_st = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20922));
+    coax_t_EVM_Storage l_st = (*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20925));
     uint8_t l_tag = ((l_k == ((uint8_t)UINT64_C(8))) ? ((uint8_t)UINT64_C(4)) : ((uint8_t)UINT64_C(5)));
-    if ((!coax_p_EVL_put_u8(l_out, l_pos, l_tag)) || (!coax_p_EVL_put_u32_le(l_out, l_pos, ((uint32_t)coax_cast_su((int64_t)((l_st).len), UINT64_C(4294967295), 20924)))))
+    if ((!coax_p_EVL_put_u8(l_out, l_pos, l_tag)) || (!coax_p_EVL_put_u32_le(l_out, l_pos, ((uint32_t)coax_cast_su((int64_t)((l_st).len), UINT64_C(4294967295), 20927)))))
     {
       return 0;
     }
@@ -14891,7 +14914,7 @@ static _Bool coax_p_EVL_write_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_T
       int64_t coax_hi1592 = (l_st).len;
       for (int64_t l_i = coax_lo1592; l_i < coax_hi1592; l_i++)
       {
-        if (!coax_p_EVL_write_ct_value(l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_st).off, l_i, 20926), 20926)), l_out, l_pos))
+        if (!coax_p_EVL_write_ct_value(l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, coax_add_s64((l_st).off, l_i, 20929), 20929)), l_out, l_pos))
         {
           return 0;
         }
@@ -14901,14 +14924,14 @@ static _Bool coax_p_EVL_write_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_T
   }
   if (coax_p_EVL_is_sum(l_k))
   {
-    uint8_t l_has_p = ((((l_v).agg_id != INT64_C(0)) && (((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20933))).len != INT64_C(0))) ? ((uint8_t)UINT64_C(1)) : ((uint8_t)UINT64_C(0)));
+    uint8_t l_has_p = ((((l_v).agg_id != INT64_C(0)) && (((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20936))).len != INT64_C(0))) ? ((uint8_t)UINT64_C(1)) : ((uint8_t)UINT64_C(0)));
     if (((!coax_p_EVL_put_u8(l_out, l_pos, ((uint8_t)UINT64_C(6)))) || (!coax_p_EVL_put_u32_le(l_out, l_pos, (l_v).sum_tag))) || (!coax_p_EVL_put_u8(l_out, l_pos, l_has_p)))
     {
       return 0;
     }
     if (l_has_p == ((uint8_t)UINT64_C(1)))
     {
-      return coax_p_EVL_write_ct_value(l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20938))).off, 20938)), l_out, l_pos);
+      return coax_p_EVL_write_ct_value(l_nodes, l_types, l_storages, l_slots_buf, l_strs, l_str_bytes, (*coax_elem_rv_t_EVM_Val(l_slots_buf, ((*coax_elem_rv_t_EVM_Storage(l_storages, (l_v).agg_id, 20941))).off, 20941)), l_out, l_pos);
     }
     return 1;
   }
@@ -14920,7 +14943,7 @@ static _Bool coax_p_EVL_take_u32_le(coax_rv_u8 l_blob, coax_v_s64 l_pos, coax_v_
   int64_t coax_t1594;
   uint32_t coax_t1596;
   int64_t coax_t1597;
-  if (coax_t1593 = (*coax_elem_v_s64(l_pos, INT64_C(0), 20946)), coax_t1594 = ((int64_t)((uint64_t)((l_blob).count) - (uint64_t)(INT64_C(4)))), (coax_t1593 > coax_t1594))
+  if (coax_t1593 = (*coax_elem_v_s64(l_pos, INT64_C(0), 20949)), coax_t1594 = ((int64_t)((uint64_t)((l_blob).count) - (uint64_t)(INT64_C(4)))), (coax_t1593 > coax_t1594))
   {
     return 0;
   }
@@ -14930,11 +14953,11 @@ static _Bool coax_p_EVL_take_u32_le(coax_rv_u8 l_blob, coax_v_s64 l_pos, coax_v_
     int64_t coax_hi1595 = INT64_C(4);
     for (int64_t l_i = coax_lo1595; l_i < coax_hi1595; l_i++)
     {
-      l_v = ((uint32_t)(l_v | (coax_t1596 = ((uint32_t)((*coax_elem_rv_u8(l_blob, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20949)), l_i, 20949), 20949)))), coax_t1597 = ((int64_t)((uint64_t)(l_i) * (uint64_t)(INT64_C(8)))), ((uint32_t)((uint64_t)(coax_t1596) << (int64_t)(coax_t1597))))));
+      l_v = ((uint32_t)(l_v | (coax_t1596 = ((uint32_t)((*coax_elem_rv_u8(l_blob, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20952)), l_i, 20952), 20952)))), coax_t1597 = ((int64_t)((uint64_t)(l_i) * (uint64_t)(INT64_C(8)))), ((uint32_t)((uint64_t)(coax_t1596) << (int64_t)(coax_t1597))))));
     }
   }
-  (*coax_elem_v_s64(l_pos, INT64_C(0), 20951)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20951)), INT64_C(4), 20951);
-  (*coax_elem_v_u32(l_out, INT64_C(0), 20952)) = l_v;
+  (*coax_elem_v_s64(l_pos, INT64_C(0), 20954)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20954)), INT64_C(4), 20954);
+  (*coax_elem_v_u32(l_out, INT64_C(0), 20955)) = l_v;
   return 1;
 }
 
@@ -14943,7 +14966,7 @@ static _Bool coax_p_EVL_take_u64_le(coax_rv_u8 l_blob, coax_v_s64 l_pos, coax_v_
   int64_t coax_t1599;
   uint64_t coax_t1601;
   int64_t coax_t1602;
-  if (coax_t1598 = (*coax_elem_v_s64(l_pos, INT64_C(0), 20957)), coax_t1599 = ((int64_t)((uint64_t)((l_blob).count) - (uint64_t)(INT64_C(8)))), (coax_t1598 > coax_t1599))
+  if (coax_t1598 = (*coax_elem_v_s64(l_pos, INT64_C(0), 20960)), coax_t1599 = ((int64_t)((uint64_t)((l_blob).count) - (uint64_t)(INT64_C(8)))), (coax_t1598 > coax_t1599))
   {
     return 0;
   }
@@ -14953,11 +14976,11 @@ static _Bool coax_p_EVL_take_u64_le(coax_rv_u8 l_blob, coax_v_s64 l_pos, coax_v_
     int64_t coax_hi1600 = INT64_C(8);
     for (int64_t l_i = coax_lo1600; l_i < coax_hi1600; l_i++)
     {
-      l_v = ((uint64_t)(l_v | (coax_t1601 = ((uint64_t)((*coax_elem_rv_u8(l_blob, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20960)), l_i, 20960), 20960)))), coax_t1602 = ((int64_t)((uint64_t)(l_i) * (uint64_t)(INT64_C(8)))), ((uint64_t)((uint64_t)(coax_t1601) << (int64_t)(coax_t1602))))));
+      l_v = ((uint64_t)(l_v | (coax_t1601 = ((uint64_t)((*coax_elem_rv_u8(l_blob, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20963)), l_i, 20963), 20963)))), coax_t1602 = ((int64_t)((uint64_t)(l_i) * (uint64_t)(INT64_C(8)))), ((uint64_t)((uint64_t)(coax_t1601) << (int64_t)(coax_t1602))))));
     }
   }
-  (*coax_elem_v_s64(l_pos, INT64_C(0), 20962)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20962)), INT64_C(8), 20962);
-  (*coax_elem_v_u64(l_out, INT64_C(0), 20963)) = l_v;
+  (*coax_elem_v_s64(l_pos, INT64_C(0), 20965)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20965)), INT64_C(8), 20965);
+  (*coax_elem_v_u64(l_out, INT64_C(0), 20966)) = l_v;
   return 1;
 }
 
@@ -14970,45 +14993,45 @@ static _Bool coax_p_EVL_read_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Ty
   coax_t_EVM_Val * coax_t1610;
   coax_t_EVM_Val * coax_t1611;
   coax_t_EVM_Val * coax_t1612;
-  if ((((*coax_elem_v_s64(l_pos, INT64_C(0), 20982)) >= (l_blob).count) || (l_tid < INT64_C(1))) || (l_tid >= (l_types).count))
+  if ((((*coax_elem_v_s64(l_pos, INT64_C(0), 20985)) >= (l_blob).count) || (l_tid < INT64_C(1))) || (l_tid >= (l_types).count))
   {
     return 0;
   }
-  uint8_t l_tag = (*coax_elem_rv_u8(l_blob, (*coax_elem_v_s64(l_pos, INT64_C(0), 20983)), 20983));
-  (*coax_elem_v_s64(l_pos, INT64_C(0), 20984)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20984)), INT64_C(1), 20984);
+  uint8_t l_tag = (*coax_elem_rv_u8(l_blob, (*coax_elem_v_s64(l_pos, INT64_C(0), 20986)), 20986));
+  (*coax_elem_v_s64(l_pos, INT64_C(0), 20987)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 20987)), INT64_C(1), 20987);
   coax_t_AG_Type l_t = ((l_types).data[(int64_t)(l_tid)]);
   uint8_t l_k = (l_t).kind;
   if ((l_tag == ((uint8_t)UINT64_C(1))) && (((l_k == ((uint8_t)UINT64_C(2))) || (l_k == ((uint8_t)UINT64_C(4)))) || (l_k == ((uint8_t)UINT64_C(9)))))
   {
     coax_a1_u64 l_bits = ((coax_a1_u64){0});
-    if (!coax_p_EVL_take_u64_le(l_blob, l_pos, coax_mkview_v_u64((l_bits).e, 1, 0, 1, 20989)))
+    if (!coax_p_EVL_take_u64_le(l_blob, l_pos, coax_mkview_v_u64((l_bits).e, 1, 0, 1, 20992)))
     {
       return 0;
     }
-    coax_t1603 = &((*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 20990)));
+    coax_t1603 = &((*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 20993)));
     *coax_t1603 = ((coax_t_EVM_Val){.type = l_tid, .bits = (l_bits).e[(int64_t)(INT64_C(0))]});
     return 1;
   }
   if ((l_tag == ((uint8_t)UINT64_C(2))) && (l_k == ((uint8_t)UINT64_C(3))))
   {
     coax_a1_u64 l_fb = ((coax_a1_u64){0});
-    if (!coax_p_EVL_take_u64_le(l_blob, l_pos, coax_mkview_v_u64((l_fb).e, 1, 0, 1, 20995)))
+    if (!coax_p_EVL_take_u64_le(l_blob, l_pos, coax_mkview_v_u64((l_fb).e, 1, 0, 1, 20998)))
     {
       return 0;
     }
-    coax_t1604 = &((*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 20996)));
+    coax_t1604 = &((*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 20999)));
     *coax_t1604 = ((coax_t_EVM_Val){.type = l_tid, .f_bits = coax_p_EVO_round_float_bits(((l_t).bits == INT64_C(32)), (l_fb).e[(int64_t)(INT64_C(0))])});
     return 1;
   }
   if ((l_tag == ((uint8_t)UINT64_C(3))) && (l_k == ((uint8_t)UINT64_C(5))))
   {
     coax_a1_u32 l_nb = ((coax_a1_u32){0});
-    if (!coax_p_EVL_take_u32_le(l_blob, l_pos, coax_mkview_v_u32((l_nb).e, 1, 0, 1, 21001)))
+    if (!coax_p_EVL_take_u32_le(l_blob, l_pos, coax_mkview_v_u32((l_nb).e, 1, 0, 1, 21004)))
     {
       return 0;
     }
     int64_t l_n = ((int64_t)((l_nb).e[(int64_t)(INT64_C(0))]));
-    if (l_n > coax_sub_s64((l_blob).count, (*coax_elem_v_s64(l_pos, INT64_C(0), 21003)), 21003))
+    if (l_n > coax_sub_s64((l_blob).count, (*coax_elem_v_s64(l_pos, INT64_C(0), 21006)), 21006))
     {
       return 0;
     }
@@ -15017,28 +15040,28 @@ static _Bool coax_p_EVL_read_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Ty
     {
       return 0;
     }
-    int64_t l_off = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 21006))).off;
+    int64_t l_off = ((*coax_elem_v_t_EVM_Str(l_strs, l_sid, 21009))).off;
     {
       int64_t coax_lo1605 = INT64_C(0);
       int64_t coax_hi1605 = l_n;
       for (int64_t l_i = coax_lo1605; l_i < coax_hi1605; l_i++)
       {
-        coax_t1606 = &((*coax_elem_v_u8(l_str_bytes, coax_add_s64(l_off, l_i, 21007), 21007)));
-        *coax_t1606 = (*coax_elem_rv_u8(l_blob, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 21007)), l_i, 21007), 21007));
+        coax_t1606 = &((*coax_elem_v_u8(l_str_bytes, coax_add_s64(l_off, l_i, 21010), 21010)));
+        *coax_t1606 = (*coax_elem_rv_u8(l_blob, coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 21010)), l_i, 21010), 21010));
       }
     }
-    (*coax_elem_v_s64(l_pos, INT64_C(0), 21008)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 21008)), l_n, 21008);
-    (*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 21009)) = ((coax_t_EVM_Val){.type = l_tid, .str_id = l_sid, .offset = INT64_C(0), .count = l_n});
+    (*coax_elem_v_s64(l_pos, INT64_C(0), 21011)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 21011)), l_n, 21011);
+    (*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 21012)) = ((coax_t_EVM_Val){.type = l_tid, .str_id = l_sid, .offset = INT64_C(0), .count = l_n});
     return 1;
   }
   if (((((l_tag == ((uint8_t)UINT64_C(4))) && (l_k == ((uint8_t)UINT64_C(8)))) && ((l_t).decl >= INT64_C(1))) && ((l_t).decl < (l_nodes).count)) || ((l_tag == ((uint8_t)UINT64_C(5))) && (l_k == ((uint8_t)UINT64_C(10)))))
   {
     coax_a1_u32 l_nb = ((coax_a1_u32){0});
-    if (!coax_p_EVL_take_u32_le(l_blob, l_pos, coax_mkview_v_u32((l_nb).e, 1, 0, 1, 21014)))
+    if (!coax_p_EVL_take_u32_le(l_blob, l_pos, coax_mkview_v_u32((l_nb).e, 1, 0, 1, 21017)))
     {
       return 0;
     }
-    int64_t l_expect_n = ((l_tag == ((uint8_t)UINT64_C(4))) ? coax_p_AG_list_count(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 21015))).head, (l_nodes).count) : (l_t).length);
+    int64_t l_expect_n = ((l_tag == ((uint8_t)UINT64_C(4))) ? coax_p_AG_list_count(l_nodes, ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 21018))).head, (l_nodes).count) : (l_t).length);
     int64_t l_n = ((int64_t)((l_nb).e[(int64_t)(INT64_C(0))]));
     if (l_n != l_expect_n)
     {
@@ -15054,41 +15077,41 @@ static _Bool coax_p_EVL_read_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Ty
       coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
       return 0;
     }
-    int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 21024))).head;
+    int64_t l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, (l_t).decl, 21027))).head;
     {
       int64_t coax_lo1607 = INT64_C(0);
       int64_t coax_hi1607 = l_n;
       for (int64_t l_i = coax_lo1607; l_i < coax_hi1607; l_i++)
       {
-        int64_t l_et = ((l_tag == ((uint8_t)UINT64_C(4))) ? ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 21026))).type : (l_t).elem);
+        int64_t l_et = ((l_tag == ((uint8_t)UINT64_C(4))) ? ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 21029))).type : (l_t).elem);
         coax_a1_t_EVM_Val l_el = ((coax_a1_t_EVM_Val){0});
-        if (!coax_p_EVL_read_ct_value(l_nodes, l_types, l_m, l_storages, l_slots_buf, l_strs, l_str_bytes, l_ht, l_blob, l_pos, l_et, l_loc, coax_mkview_v_t_EVM_Val((l_el).e, 1, 0, 1, 21028)))
+        if (!coax_p_EVL_read_ct_value(l_nodes, l_types, l_m, l_storages, l_slots_buf, l_strs, l_str_bytes, l_ht, l_blob, l_pos, l_et, l_loc, coax_mkview_v_t_EVM_Val((l_el).e, 1, 0, 1, 21031)))
         {
           coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
           return 0;
         }
-        coax_t1608 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 21032))).off, l_i, 21032), 21032)));
+        coax_t1608 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, coax_add_s64(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 21035))).off, l_i, 21035), 21035)));
         *coax_t1608 = (l_el).e[(int64_t)(INT64_C(0))];
-        coax_t1609 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 21033))).len);
+        coax_t1609 = &(((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 21036))).len);
         *coax_t1609 = ((int64_t)((uint64_t)(l_i) + (uint64_t)(INT64_C(1))));
         if (l_tag == ((uint8_t)UINT64_C(4)))
         {
-          l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 21034))).next;
+          l_f = ((*coax_elem_rv_t_AG_Node(l_nodes, l_f, 21037))).next;
         }
       }
     }
-    (*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 21036)) = ((coax_t_EVM_Val){.type = l_tid, .agg_id = l_sid});
+    (*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 21039)) = ((coax_t_EVM_Val){.type = l_tid, .agg_id = l_sid});
     return 1;
   }
   if ((l_tag == ((uint8_t)UINT64_C(6))) && coax_p_EVL_is_sum(l_k))
   {
     coax_a1_u32 l_stag = ((coax_a1_u32){0});
-    if ((!coax_p_EVL_take_u32_le(l_blob, l_pos, coax_mkview_v_u32((l_stag).e, 1, 0, 1, 21041))) || ((*coax_elem_v_s64(l_pos, INT64_C(0), 21041)) >= (l_blob).count))
+    if ((!coax_p_EVL_take_u32_le(l_blob, l_pos, coax_mkview_v_u32((l_stag).e, 1, 0, 1, 21044))) || ((*coax_elem_v_s64(l_pos, INT64_C(0), 21044)) >= (l_blob).count))
     {
       return 0;
     }
-    uint8_t l_has_p = (*coax_elem_rv_u8(l_blob, (*coax_elem_v_s64(l_pos, INT64_C(0), 21042)), 21042));
-    (*coax_elem_v_s64(l_pos, INT64_C(0), 21043)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 21043)), INT64_C(1), 21043);
+    uint8_t l_has_p = (*coax_elem_rv_u8(l_blob, (*coax_elem_v_s64(l_pos, INT64_C(0), 21045)), 21045));
+    (*coax_elem_v_s64(l_pos, INT64_C(0), 21046)) = coax_add_s64((*coax_elem_v_s64(l_pos, INT64_C(0), 21046)), INT64_C(1), 21046);
     int64_t l_pt = coax_p_EVL_payload_type_quiet(l_nodes, l_types, l_tid, (l_stag).e[(int64_t)(INT64_C(0))]);
     if (l_pt == INT64_C(0))
     {
@@ -15111,15 +15134,15 @@ static _Bool coax_p_EVL_read_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Ty
         return 0;
       }
       coax_a1_t_EVM_Val l_pl = ((coax_a1_t_EVM_Val){0});
-      if (!coax_p_EVL_read_ct_value(l_nodes, l_types, l_m, l_storages, l_slots_buf, l_strs, l_str_bytes, l_ht, l_blob, l_pos, l_pt, l_loc, coax_mkview_v_t_EVM_Val((l_pl).e, 1, 0, 1, 21055)))
+      if (!coax_p_EVL_read_ct_value(l_nodes, l_types, l_m, l_storages, l_slots_buf, l_strs, l_str_bytes, l_ht, l_blob, l_pos, l_pt, l_loc, coax_mkview_v_t_EVM_Val((l_pl).e, 1, 0, 1, 21058)))
       {
         coax_p_EVM_dec_storage(l_m, l_storages, l_slots_buf, l_strs, l_sid);
         return 0;
       }
-      coax_t1610 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 21059))).off, 21059)));
+      coax_t1610 = &((*coax_elem_v_t_EVM_Val(l_slots_buf, ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 21062))).off, 21062)));
       *coax_t1610 = (l_pl).e[(int64_t)(INT64_C(0))];
-      ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 21060))).len = INT64_C(1);
-      coax_t1611 = &((*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 21061)));
+      ((*coax_elem_v_t_EVM_Storage(l_storages, l_sid, 21063))).len = INT64_C(1);
+      coax_t1611 = &((*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 21064)));
       *coax_t1611 = ((coax_t_EVM_Val){.type = l_tid, .sum_tag = (l_stag).e[(int64_t)(INT64_C(0))], .agg_id = l_sid});
       return 1;
     }
@@ -15127,7 +15150,7 @@ static _Bool coax_p_EVL_read_ct_value(coax_rv_t_AG_Node l_nodes, coax_rv_t_AG_Ty
     {
       return 0;
     }
-    coax_t1612 = &((*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 21065)));
+    coax_t1612 = &((*coax_elem_v_t_EVM_Val(l_out_val, INT64_C(0), 21068)));
     *coax_t1612 = ((coax_t_EVM_Val){.type = l_tid, .sum_tag = (l_stag).e[(int64_t)(INT64_C(0))]});
     return 1;
   }

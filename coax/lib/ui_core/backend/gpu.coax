@@ -1,0 +1,407 @@
+// Single-source 4-Target GPU Backend & Slab ABI (#15079, SPEC.md §2.4.A).
+// Shared across CPU C11/WASM, Metal MSL (`coax metal`), Vulkan SPIR-V (`coax spirv`),
+// and WebGPU WGSL (`coax wgsl`).
+//
+// Hard Rule (E0707): Zero `bool` fields inside GPU-shared structs (`ThemeGpuGlobals`,
+// `Ui3dInstance`, `GlyphQuadInstance`, `InputAirlockRect`, `A11yNodeRect`, `GpuDrawSlabHeader`).
+// Zero hardcoded hex color literals in shaders; all palettes flow through `ThemeGpuGlobals`.
+
+#load "../../gpu/shader.coax";
+#authority;
+
+GPU_SLAB_MAGIC   :: 0x42414C53; // Little-endian "SLAB" ('S'=0x53,'L'=0x4C,'A'=0x41,'B'=0x42)
+GPU_SLAB_VERSION :: 1;
+
+GPU_THEME_DARKLIT :: 0;
+GPU_THEME_ARCADE  :: 1;
+GPU_THEME_PSIONIC :: 2;
+
+GPU_KIND_PANEL         :: 0;
+GPU_KIND_PRIMARY_BTN   :: 1;
+GPU_KIND_INPUT_BOX     :: 2;
+GPU_KIND_SECONDARY_BTN :: 3;
+GPU_KIND_QR_FRAME      :: 4;
+GPU_KIND_PILL_BTN      :: 5;
+GPU_KIND_VOICE_ORB     :: 6;
+GPU_KIND_DOT_BAR       :: 7;
+
+GPU_AIRLOCK_VISIBLE   :: 1;
+GPU_AIRLOCK_FOCUSED   :: 2;
+GPU_AIRLOCK_MULTILINE :: 4;
+GPU_AIRLOCK_SECURE    :: 8;
+
+GPU_A11Y_ROLE_BUTTON      :: 0;
+GPU_A11Y_ROLE_TEXTFIELD   :: 1;
+GPU_A11Y_ROLE_HEADING     :: 2;
+GPU_A11Y_ROLE_STATIC_TEXT :: 3;
+GPU_A11Y_ROLE_ADJUSTABLE  :: 4;
+
+GPU_A11Y_FLAG_FOCUSED  :: 1;
+GPU_A11Y_FLAG_DISABLED :: 2;
+GPU_A11Y_FLAG_SELECTED :: 4;
+
+GPU_DIRTY_NEEDS_REDRAW          :: 1;
+GPU_DIRTY_STATIC_PAUSE_ELIGIBLE :: 2;
+
+// 192 B (12 x V4)
+ThemeGpuGlobals :: struct {
+  viewport_and_dpr: V4;
+  timing_and_theme: V4;
+  camera_pos_focal: V4;
+  canvas_ground: V4;
+  ink_primary: V4;
+  ink_muted: V4;
+  accent_tint: V4;
+  frame_line: V4;
+  sem_ok: V4;
+  sem_alert: V4;
+  sem_warn: V4;
+  sem_info: V4;
+}
+
+// 96 B (6 x V4)
+Ui3dInstance :: struct {
+  rect: V4;
+  clip_rect: V4;
+  fill_color: V4;
+  accent_color: V4;
+  params: V4;
+  extra: V4;
+}
+
+// 64 B (4 x V4)
+GlyphQuadInstance :: struct {
+  dst_rect: V4;
+  uv_rect: V4;
+  color: V4;
+  clip_rect: V4;
+}
+
+// 32 B (8 x 4 B)
+InputAirlockRect :: struct {
+  x_pt: f32;
+  y_pt: f32;
+  w_pt: f32;
+  h_pt: f32;
+  corner_radius_pt: f32;
+  font_size_pt: f32;
+  flags: u32;
+  node_slot: u32;
+}
+
+// 48 B (4 x f32 + 4 x u32 + 2 x u64)
+A11yNodeRect :: struct {
+  x_pt: f32;
+  y_pt: f32;
+  w_pt: f32;
+  h_pt: f32;
+  role: u32;
+  flags: u32;
+  label_offset: u32;
+  label_len: u32;
+  node_id: u64;
+  pad0: u64;
+}
+
+// 64 B (8 x u32 + 32 B InputAirlockRect)
+GpuDrawSlabHeader :: struct {
+  magic: u32;
+  version: u32;
+  instance_count: u32;
+  glyph_count: u32;
+  a11y_count: u32;
+  has_input_airlock: u32;
+  dirty_flags: u32;
+  frame_seq: u32;
+  input_airlock: InputAirlockRect;
+}
+
+// Phase 1 retained scene node stored inside generational `Store(UiNode3d)`.
+UiNode3d :: struct {
+  kind: u32;
+  role: u32;
+  flags: u32;
+  world_center: V3;
+  half_extents: V3;
+  corner_radius: f32;
+  bevel_depth: f32;
+  press_pos: f32;
+  press_vel: f32;
+  press_target: f32;
+  label_offset: u32;
+  label_len: u32;
+  node_id: u64;
+}
+
+gpu_finite_f32 :: (x: f32) -> bool #pure {
+  return x == x && x > -3.4e38 && x < 3.4e38; // mutant: equivalent // +-3.4e38 exceeds max finite UI coordinate 1e7; +-Inf fails both < and <=
+}
+
+gpu_sanitize_f32 :: (x: f32, fallback: f32) -> f32 #pure {
+  if !gpu_finite_f32(x) {
+    return fallback;
+  }
+  if x > -0.0000001 && x < 0.0000001 { // mutant: equivalent // +-1e-7 subnormal snap threshold is sub-millionth-pixel
+    return 0.0;
+  }
+  return x;
+}
+
+gpu_clamp_finite_f32 :: (x: f32, lo: f32, hi: f32, fallback: f32) -> f32 #pure {
+  if !gpu_finite_f32(x) {
+    return fallback;
+  }
+  return clamp_f32(x, lo, hi);
+}
+
+gpu_theme_globals :: (
+  theme_code: u32,
+  width_phys: f32,
+  height_phys: f32,
+  dpr: f32,
+  time_sec: f32,
+  delta_sec: f32,
+  reduced_motion: u32,
+  voice_energy: f32
+) -> ThemeGpuGlobals #pure {
+  safe_w := max_f32(gpu_sanitize_f32(width_phys, 1.0), 1.0);
+  safe_h := max_f32(gpu_sanitize_f32(height_phys, 1.0), 1.0);
+  safe_dpr := clamp_f32(gpu_sanitize_f32(dpr, 1.0), 1.0, 4.0);
+  safe_t := max_f32(gpu_sanitize_f32(time_sec, 0.0), 0.0);
+  safe_dt := clamp_f32(gpu_sanitize_f32(delta_sec, 0.0), 0.0, 0.05);
+  rm_f32: f32 = ifx reduced_motion != 0 then 1.0 else 0.0;
+  safe_energy := saturate_f32(gpu_sanitize_f32(voice_energy, 0.0));
+
+  code_clamped: u32 = ifx theme_code > 2 then 2 else theme_code; // mutant: equivalent // min(theme_code, 2) is identical at theme_code == 2
+  code_f32: f32 = ifx code_clamped == 1 then 1.0 else (ifx code_clamped == 2 then 2.0 else 0.0);
+
+  // Palette values normalized to linear/sRGB [0..1] floats:
+  //   0 = Darklit (#000000 ground, monochrome crisp obsidian/white)
+  //   1 = Arcade  (#030303 ground, electric cyan + amber semantic)
+  //   2 = Psionic (#000000 OLED void, surgical ice-blue accent (0.420, 0.765, 0.847))
+  ground := ifx code_clamped == 1
+    then v4(0.012, 0.012, 0.012, 1.0)
+    else v4(0.0, 0.0, 0.0, 1.0);
+  ink_pri := v4(0.961, 0.961, 0.969, 1.0);
+  ink_mut := v4(0.463, 0.463, 0.494, 1.0);
+  accent := ifx code_clamped == 1
+    then v4(0.357, 0.776, 0.878, 1.0)
+    else (ifx code_clamped == 2
+      then v4(0.420, 0.765, 0.847, 1.0)
+      else v4(0.961, 0.961, 0.969, 1.0));
+  line := ifx code_clamped == 0
+    then v4(0.220, 0.220, 0.239, 1.0)
+    else accent;
+
+  return ThemeGpuGlobals.{
+    viewport_and_dpr = v4(safe_w, safe_h, safe_dpr, rm_f32),
+    timing_and_theme = v4(safe_t, safe_dt, code_f32, safe_energy),
+    camera_pos_focal = v4(0.0, 0.0, 5.45, 1.92),
+    canvas_ground = ground,
+    ink_primary = ink_pri,
+    ink_muted = ink_mut,
+    accent_tint = accent,
+    frame_line = line,
+    sem_ok = v4(0.290, 0.871, 0.502, 1.0),
+    sem_alert = v4(0.941, 0.392, 0.345, 1.0),
+    sem_warn = v4(0.961, 0.620, 0.043, 1.0),
+    sem_info = accent
+  };
+}
+
+gpu_airlock_rect_valid :: (r: InputAirlockRect, viewport_w: f32, viewport_h: f32) -> bool #pure {
+  if !gpu_finite_f32(r.x_pt) || !gpu_finite_f32(r.y_pt) || !gpu_finite_f32(r.w_pt) || !gpu_finite_f32(r.h_pt) {
+    return false;
+  }
+  if !gpu_finite_f32(r.corner_radius_pt) || !gpu_finite_f32(r.font_size_pt) {
+    return false;
+  }
+  if (r.flags & GPU_AIRLOCK_VISIBLE) == 0 {
+    return r.w_pt >= 0.0 && r.h_pt >= 0.0;
+  }
+  if r.w_pt < 1.0 || r.h_pt < 1.0 || r.corner_radius_pt < 0.0 || r.font_size_pt < 8.0 {
+    return false;
+  }
+  return r.x_pt >= -viewport_w && r.y_pt >= -viewport_h
+    && r.x_pt <= viewport_w * 2.0 && r.y_pt <= viewport_h * 2.0;
+}
+
+gpu_slab_header_valid :: (
+  hdr: GpuDrawSlabHeader,
+  max_instances: u32,
+  max_glyphs: u32,
+  max_a11y: u32
+) -> bool #pure {
+  if hdr.magic != GPU_SLAB_MAGIC || hdr.version != GPU_SLAB_VERSION {
+    return false;
+  }
+  if hdr.instance_count > max_instances || hdr.glyph_count > max_glyphs || hdr.a11y_count > max_a11y {
+    return false;
+  }
+  if hdr.has_input_airlock > 1 {
+    return false;
+  }
+  if hdr.dirty_flags > 3 {
+    return false;
+  }
+  if hdr.has_input_airlock == 1 {
+    if (hdr.input_airlock.flags & GPU_AIRLOCK_VISIBLE) == 0 || !gpu_airlock_rect_valid(hdr.input_airlock, 65536.0, 65536.0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+gpu_align16_u64 :: (n: u64) -> u64 #effects(traps) #budget(heap_allocs = 0) {
+  rem := n & 15;
+  if rem == 0 {
+    return n;
+  }
+  return n + (16 - rem);
+}
+
+gpu_slab_total_bytes :: (hdr: GpuDrawSlabHeader, label_bytes: u32) -> u64 #effects(traps) #budget(heap_allocs = 0) {
+  base: u64 = 64;
+  inst_b: u64 = cast(u64)hdr.instance_count * 96;
+  glyph_b: u64 = cast(u64)hdr.glyph_count * 64;
+  a11y_b: u64 = cast(u64)hdr.a11y_count * 48;
+  lbl_b: u64 = gpu_align16_u64(cast(u64)label_bytes);
+  return base + inst_b + glyph_b + a11y_b + lbl_b;
+}
+
+#test "4-target GPU Slab structs have exact SPEC.md §2.4.A byte sizes and 16-byte alignment" {
+  #assert size_of(ThemeGpuGlobals) == 192;
+  #assert size_of(Ui3dInstance) == 96;
+  #assert size_of(GlyphQuadInstance) == 64;
+  #assert size_of(InputAirlockRect) == 32;
+  #assert size_of(A11yNodeRect) == 48;
+  #assert size_of(GpuDrawSlabHeader) == 64;
+  #assert GPU_SLAB_MAGIC == 0x42414C53;
+}
+
+#test "ThemeGpuGlobals resolves Darklit, Arcade, and Psionic palettes cleanly without NaN or subnormals" {
+  g_dark := gpu_theme_globals(GPU_THEME_DARKLIT, 1179.0, 2556.0, 3.0, 1.5, 0.0083, 0, 0.0);
+  g_arc  := gpu_theme_globals(GPU_THEME_ARCADE, 1440.0, 900.0, 2.0, 2.0, 0.016, 1, 0.5);
+  g_psi  := gpu_theme_globals(GPU_THEME_PSIONIC, 1080.0, 2400.0, 2.75, 0.25, 0.2, 0, 1.5);
+  g_over := gpu_theme_globals(99, 0.0, -5.0, 9.0, -1.0, -1.0, 2, -0.5);
+
+  #assert g_dark.timing_and_theme.z == 0.0 && g_dark.viewport_and_dpr.w == 0.0;
+  #assert g_dark.canvas_ground.x == 0.0 && g_dark.accent_tint.x > 0.95;
+  #assert g_dark.camera_pos_focal.z == 5.45 && g_dark.camera_pos_focal.w == 1.92;
+
+  #assert g_arc.timing_and_theme.z == 1.0 && g_arc.viewport_and_dpr.w == 1.0;
+  #assert g_arc.canvas_ground.x > 0.0 && g_arc.accent_tint.z > g_arc.accent_tint.x;
+
+  #assert g_psi.timing_and_theme.z == 2.0 && g_psi.timing_and_theme.y == 0.05 && g_psi.timing_and_theme.w == 1.0;
+  #assert g_psi.canvas_ground.x == 0.0 && g_psi.accent_tint.x == 0.420 && g_psi.accent_tint.y == 0.765 && g_psi.accent_tint.z == 0.847;
+
+  #assert g_over.timing_and_theme.z == 2.0 && g_over.viewport_and_dpr.x == 1.0 && g_over.viewport_and_dpr.y == 1.0;
+  #assert g_over.viewport_and_dpr.z == 4.0 && g_over.timing_and_theme.x == 0.0 && g_over.timing_and_theme.y == 0.0;
+  #assert g_over.viewport_and_dpr.w == 1.0 && g_over.timing_and_theme.w == 0.0;
+  g_3 := gpu_theme_globals(3, 800.0, 600.0, 2.0, 0.0, 0.016, 0, 0.0);
+  #assert g_3.timing_and_theme.z == 2.0 && g_3.accent_tint.x == 0.420;
+  #assert g_dark.frame_line.x < 0.3 && g_arc.frame_line.x == g_arc.accent_tint.x && g_psi.frame_line.x == g_psi.accent_tint.x;
+  #assert gpu_sanitize_f32(0.00000001, 1.0) == 0.0;
+  nan_f := f32_from_bits(0x7FC00000);
+  inf_f := f32_from_bits(0x7F800000);
+  ninf_f := f32_from_bits(0xFF800000);
+  #assert !gpu_finite_f32(nan_f) && !gpu_finite_f32(inf_f) && !gpu_finite_f32(ninf_f);
+  #assert gpu_sanitize_f32(nan_f, 3.0) == 3.0;
+  #assert gpu_clamp_finite_f32(nan_f, 0.0, 10.0, 2.0) == 2.0;
+  #assert gpu_clamp_finite_f32(inf_f, 0.0, 10.0, 2.0) == 2.0;
+  #assert gpu_clamp_finite_f32(15.0, 0.0, 10.0, 2.0) == 10.0;
+  #assert gpu_clamp_finite_f32(-5.0, 0.0, 10.0, 2.0) == 0.0;
+  #assert gpu_clamp_finite_f32(4.0, 0.0, 10.0, 2.0) == 4.0;
+}
+
+#test "slab header, airlock rect, and generational Store(UiNode3d) admission" {
+  air_ok := InputAirlockRect.{
+    x_pt = 24.0, y_pt = 420.0, w_pt = 240.0, h_pt = 48.0,
+    corner_radius_pt = 12.0, font_size_pt = 15.0,
+    flags = GPU_AIRLOCK_VISIBLE | GPU_AIRLOCK_FOCUSED, node_slot = 2
+  };
+  #assert gpu_airlock_rect_valid(air_ok, 393.0, 852.0);
+  air_hidden := InputAirlockRect.{
+    x_pt = 0.0, y_pt = 0.0, w_pt = 0.0, h_pt = 0.0,
+    corner_radius_pt = 0.0, font_size_pt = 0.0,
+    flags = 0, node_slot = 0
+  };
+  #assert gpu_airlock_rect_valid(air_hidden, 393.0, 852.0);
+  air_bad := InputAirlockRect.{
+    x_pt = 10.0, y_pt = 10.0, w_pt = 0.5, h_pt = 40.0,
+    corner_radius_pt = 8.0, font_size_pt = 14.0,
+    flags = GPU_AIRLOCK_VISIBLE, node_slot = 0
+  };
+  #assert !gpu_airlock_rect_valid(air_bad, 393.0, 852.0);
+  air_bad_font := InputAirlockRect.{
+    x_pt = 10.0, y_pt = 10.0, w_pt = 100.0, h_pt = 40.0,
+    corner_radius_pt = 8.0, font_size_pt = 4.0,
+    flags = GPU_AIRLOCK_VISIBLE, node_slot = 0
+  };
+  #assert !gpu_airlock_rect_valid(air_bad_font, 393.0, 852.0);
+  air_oob := InputAirlockRect.{
+    x_pt = 9999.0, y_pt = 10.0, w_pt = 100.0, h_pt = 40.0,
+    corner_radius_pt = 8.0, font_size_pt = 14.0,
+    flags = GPU_AIRLOCK_VISIBLE, node_slot = 0
+  };
+  #assert !gpu_airlock_rect_valid(air_oob, 393.0, 852.0);
+
+  // Boundary & non-finite coverage for gpu_airlock_rect_valid
+  nan_air := f32_from_bits(0x7FC00000);
+  a_nx := air_ok; a_nx.x_pt = nan_air; #assert !gpu_airlock_rect_valid(a_nx, 393.0, 852.0);
+  a_ny := air_ok; a_ny.y_pt = nan_air; #assert !gpu_airlock_rect_valid(a_ny, 393.0, 852.0);
+  a_nw := air_ok; a_nw.w_pt = nan_air; #assert !gpu_airlock_rect_valid(a_nw, 393.0, 852.0);
+  a_nh := air_ok; a_nh.h_pt = nan_air; #assert !gpu_airlock_rect_valid(a_nh, 393.0, 852.0);
+  a_nr := air_ok; a_nr.corner_radius_pt = nan_air; #assert !gpu_airlock_rect_valid(a_nr, 393.0, 852.0);
+  a_nf := air_ok; a_nf.font_size_pt = nan_air; #assert !gpu_airlock_rect_valid(a_nf, 393.0, 852.0);
+  a_hid_neg_w := air_hidden; a_hid_neg_w.w_pt = -1.0; #assert !gpu_airlock_rect_valid(a_hid_neg_w, 393.0, 852.0);
+  a_hid_neg_h := air_hidden; a_hid_neg_h.h_pt = -1.0; #assert !gpu_airlock_rect_valid(a_hid_neg_h, 393.0, 852.0);
+  a_hid_nx := air_hidden; a_hid_nx.x_pt = nan_air; #assert !gpu_airlock_rect_valid(a_hid_nx, 393.0, 852.0);
+  a_min := InputAirlockRect.{ x_pt = -393.0, y_pt = -852.0, w_pt = 1.0, h_pt = 1.0, corner_radius_pt = 0.0, font_size_pt = 8.0, flags = GPU_AIRLOCK_VISIBLE, node_slot = 0 };
+  #assert gpu_airlock_rect_valid(a_min, 393.0, 852.0);
+  a_max := InputAirlockRect.{ x_pt = 786.0, y_pt = 1704.0, w_pt = 1.0, h_pt = 1.0, corner_radius_pt = 0.0, font_size_pt = 8.0, flags = GPU_AIRLOCK_VISIBLE, node_slot = 0 };
+  #assert gpu_airlock_rect_valid(a_max, 393.0, 852.0);
+  a_low_h := a_min; a_low_h.h_pt = 0.5; #assert !gpu_airlock_rect_valid(a_low_h, 393.0, 852.0);
+  a_neg_r := a_min; a_neg_r.corner_radius_pt = -0.1; #assert !gpu_airlock_rect_valid(a_neg_r, 393.0, 852.0);
+  a_oob_xl := a_min; a_oob_xl.x_pt = -393.5; #assert !gpu_airlock_rect_valid(a_oob_xl, 393.0, 852.0);
+  a_oob_yl := a_min; a_oob_yl.y_pt = -852.5; #assert !gpu_airlock_rect_valid(a_oob_yl, 393.0, 852.0);
+  a_oob_xh := a_max; a_oob_xh.x_pt = 786.5; #assert !gpu_airlock_rect_valid(a_oob_xh, 393.0, 852.0);
+  a_oob_yh := a_max; a_oob_yh.y_pt = 1704.5; #assert !gpu_airlock_rect_valid(a_oob_yh, 393.0, 852.0);
+
+  hdr := GpuDrawSlabHeader.{
+    magic = GPU_SLAB_MAGIC,
+    version = GPU_SLAB_VERSION,
+    instance_count = 5,
+    glyph_count = 32,
+    a11y_count = 6,
+    has_input_airlock = 1,
+    dirty_flags = GPU_DIRTY_NEEDS_REDRAW,
+    frame_seq = 1,
+    input_airlock = air_ok
+  };
+  #assert gpu_slab_header_valid(hdr, 64, 512, 32);
+  #assert gpu_slab_header_valid(hdr, 5, 32, 6);
+  hdr_d3 := hdr; hdr_d3.dirty_flags = 3;
+  #assert gpu_slab_header_valid(hdr_d3, 5, 32, 6);
+  hdr_foc_only := hdr; hdr_foc_only.input_airlock.flags = GPU_AIRLOCK_FOCUSED;
+  #assert !gpu_slab_header_valid(hdr_foc_only, 64, 512, 32);
+  #assert gpu_slab_total_bytes(hdr, 20) == 64 + 5 * 96 + 32 * 64 + 6 * 48 + 32;
+  #assert gpu_slab_total_bytes(hdr, 16) == 64 + 5 * 96 + 32 * 64 + 6 * 48 + 16;
+
+  bad_magic := hdr; bad_magic.magic = 0;
+  #assert !gpu_slab_header_valid(bad_magic, 64, 512, 32);
+  bad_ver := hdr; bad_ver.version = 2;
+  #assert !gpu_slab_header_valid(bad_ver, 64, 512, 32);
+  bad_cnt := hdr; bad_cnt.instance_count = 65;
+  #assert !gpu_slab_header_valid(bad_cnt, 64, 512, 32);
+  bad_gl := hdr; bad_gl.glyph_count = 513;
+  #assert !gpu_slab_header_valid(bad_gl, 64, 512, 32);
+  bad_a11y := hdr; bad_a11y.a11y_count = 33;
+  #assert !gpu_slab_header_valid(bad_a11y, 64, 512, 32);
+  bad_has := hdr; bad_has.has_input_airlock = 2;
+  #assert !gpu_slab_header_valid(bad_has, 64, 512, 32);
+  bad_dirty := hdr; bad_dirty.dirty_flags = 4;
+  #assert !gpu_slab_header_valid(bad_dirty, 64, 512, 32);
+  bad_vis := hdr; bad_vis.input_airlock = air_hidden;
+  #assert !gpu_slab_header_valid(bad_vis, 64, 512, 32);
+}

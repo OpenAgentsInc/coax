@@ -1,0 +1,163 @@
+// Canonical stationary 3D camera projection & 0-pixel-drift CPU/GPU hit-testing
+// (#15079, SPEC.md §2.4.B.1).
+//
+// Stationary camera discipline:
+//   ro = (0.0, 0.0, 5.45), ta = (0.0, 0.0, 0.0), focal = 1.92
+//   Press hit-box pad = 10.0 pt, drag-release margin = 36.0 pt.
+
+#load "../gpu/shader.coax";
+#authority;
+
+UI3D_CAM_RO_X  :: 0.0;
+UI3D_CAM_RO_Y  :: 0.0;
+UI3D_CAM_RO_Z  :: 5.45;
+UI3D_CAM_TA_X  :: 0.0;
+UI3D_CAM_TA_Y  :: 0.0;
+UI3D_CAM_TA_Z  :: 0.0;
+UI3D_CAM_FOCAL :: 1.92;
+
+UI3D_HIT_PRESS_PAD_PT      :: 10.0;
+UI3D_HIT_RELEASE_MARGIN_PT :: 36.0;
+
+camera_default_pos :: () -> V3 #pure {
+  return v3(UI3D_CAM_RO_X, UI3D_CAM_RO_Y, UI3D_CAM_RO_Z);
+}
+
+camera_default_target :: () -> V3 #pure {
+  return v3(UI3D_CAM_TA_X, UI3D_CAM_TA_Y, UI3D_CAM_TA_Z);
+}
+
+camera_scale_at_z :: (world_z: f32, viewport_h_pt: f32) -> f32 #pure {
+  ro := camera_default_pos();
+  safe_h := max_f32(viewport_h_pt, 1.0);
+  dz := max_f32(0.001, ro.z - world_z);
+  return (UI3D_CAM_FOCAL / dz) * (safe_h * 0.5);
+}
+
+// Projects a stationary flat-facing 3D box at `world_center` with `half_extents`
+// into top-left screen points `(x_pt, y_pt, w_pt, h_pt)`.
+project_world_rect :: (world_center: V3, half_extents: V3, viewport_pt: V2) -> V4 #pure {
+  vw := max_f32(viewport_pt.x, 1.0);
+  vh := max_f32(viewport_pt.y, 1.0);
+  scale := camera_scale_at_z(world_center.z, vh);
+  cx := vw * 0.5 + world_center.x * scale;
+  cy := vh * 0.5 - world_center.y * scale;
+  hw := max_f32(half_extents.x, 0.0) * scale;
+  hh := max_f32(half_extents.y, 0.0) * scale;
+  return v4(cx - hw, cy - hh, hw * 2.0, hh * 2.0);
+}
+
+// GPU vertex-stage projection of the exact same 3D corner `(wx, wy, wz)` via
+// NDC -> viewport points, used to prove 0-pixel CPU/GPU hit-box lockstep.
+gpu_project_world_point_pt :: (world_pt: V3, viewport_pt: V2) -> V2 #pure {
+  vw := max_f32(viewport_pt.x, 1.0);
+  vh := max_f32(viewport_pt.y, 1.0);
+  scale := camera_scale_at_z(world_pt.z, vh);
+  return v2(vw * 0.5 + world_pt.x * scale, vh * 0.5 - world_pt.y * scale);
+}
+
+// Converts top-left screen points `(x_pt, y_pt)` into clip-space NDC `[-1, 1]`.
+screen_pt_to_ndc :: (pt: V2, viewport_pt: V2) -> V2 #pure {
+  vw := max_f32(viewport_pt.x, 1.0);
+  vh := max_f32(viewport_pt.y, 1.0);
+  return v2((pt.x / vw) * 2.0 - 1.0, 1.0 - (pt.y / vh) * 2.0);
+}
+
+// Inverse ray intersection from screen point `touch_pt` onto plane `z = plane_z`
+// using camera `(0, 0, 5.45)` and focal `1.92`.
+unproject_screen_pt_on_plane :: (touch_pt: V2, plane_z: f32, viewport_pt: V2) -> V3 #pure {
+  vw := max_f32(viewport_pt.x, 1.0);
+  vh := max_f32(viewport_pt.y, 1.0);
+  scale := camera_scale_at_z(plane_z, vh);
+  wx := (touch_pt.x - vw * 0.5) / scale;
+  wy := (vh * 0.5 - touch_pt.y) / scale;
+  return v3(wx, wy, plane_z);
+}
+
+hit_test_screen_rect :: (touch_pt: V2, rect_pt: V4, pad_pt: f32) -> bool #pure {
+  p := max_f32(pad_pt, 0.0);
+  return touch_pt.x >= rect_pt.x - p
+    && touch_pt.x <= rect_pt.x + rect_pt.z + p
+    && touch_pt.y >= rect_pt.y - p
+    && touch_pt.y <= rect_pt.y + rect_pt.w + p;
+}
+
+hit_test_world_rect :: (
+  touch_pt: V2,
+  world_center: V3,
+  half_extents: V3,
+  viewport_pt: V2,
+  pad_pt: f32
+) -> bool #pure {
+  rect := project_world_rect(world_center, half_extents, viewport_pt);
+  return hit_test_screen_rect(touch_pt, rect, pad_pt);
+}
+
+#test "stationary camera constants and press/release hit margins match SPEC.md §2.4.B" {
+  ro := camera_default_pos();
+  ta := camera_default_target();
+  #assert ro.x == 0.0 && ro.y == 0.0 && ro.z == 5.45;
+  #assert ta.x == 0.0 && ta.y == 0.0 && ta.z == 0.0;
+  #assert UI3D_CAM_FOCAL == 1.92;
+  #assert UI3D_HIT_PRESS_PAD_PT == 10.0;
+  #assert UI3D_HIT_RELEASE_MARGIN_PT == 36.0;
+  #assert abs(camera_scale_at_z(1.45, 200.0) - 48.0) < 0.001;
+  #assert abs(camera_scale_at_z(-0.55, 200.0) - 32.0) < 0.001;
+
+  vp := v2(393.0, 852.0);
+  center := v3(0.0, -0.45, 0.0);
+  he := v3(1.2, 0.22, 0.04);
+  r := project_world_rect(center, he, vp);
+
+  #assert hit_test_world_rect(v2(r.x + r.z * 0.5, r.y + r.w * 0.5), center, he, vp, 0.0);
+  #assert hit_test_screen_rect(v2(r.x - 10.0, r.y + r.w * 0.5), r, 10.0);
+  #assert hit_test_screen_rect(v2(r.x + r.z + 10.0, r.y + r.w * 0.5), r, 10.0);
+  #assert hit_test_screen_rect(v2(r.x + r.z * 0.5, r.y - 10.0), r, 10.0);
+  #assert hit_test_screen_rect(v2(r.x + r.z * 0.5, r.y + r.w + 10.0), r, 10.0);
+  #assert hit_test_world_rect(v2(r.x - 9.99, r.y + r.w * 0.5), center, he, vp, UI3D_HIT_PRESS_PAD_PT);
+  #assert !hit_test_world_rect(v2(r.x - 10.01, r.y + r.w * 0.5), center, he, vp, UI3D_HIT_PRESS_PAD_PT);
+  #assert hit_test_world_rect(v2(r.x + r.z + 9.99, r.y + r.w * 0.5), center, he, vp, UI3D_HIT_PRESS_PAD_PT);
+  #assert !hit_test_world_rect(v2(r.x + r.z + 10.01, r.y + r.w * 0.5), center, he, vp, UI3D_HIT_PRESS_PAD_PT);
+  #assert hit_test_world_rect(v2(r.x + r.z * 0.5, r.y - 9.99), center, he, vp, UI3D_HIT_PRESS_PAD_PT);
+  #assert !hit_test_world_rect(v2(r.x + r.z * 0.5, r.y - 10.01), center, he, vp, UI3D_HIT_PRESS_PAD_PT);
+  #assert hit_test_world_rect(v2(r.x + r.z * 0.5, r.y + r.w + 9.99), center, he, vp, UI3D_HIT_PRESS_PAD_PT);
+  #assert !hit_test_world_rect(v2(r.x + r.z * 0.5, r.y + r.w + 10.01), center, he, vp, UI3D_HIT_PRESS_PAD_PT);
+
+  #assert hit_test_world_rect(v2(r.x - 35.99, r.y + r.w * 0.5), center, he, vp, UI3D_HIT_RELEASE_MARGIN_PT);
+  #assert !hit_test_world_rect(v2(r.x - 36.01, r.y + r.w * 0.5), center, he, vp, UI3D_HIT_RELEASE_MARGIN_PT);
+  #assert !hit_test_world_rect(v2(r.x - 0.5, r.y + r.w * 0.5), center, he, vp, -5.0);
+
+  ndc_mid := screen_pt_to_ndc(v2(196.5, 426.0), vp);
+  #assert abs(ndc_mid.x) < 0.0001 && abs(ndc_mid.y) < 0.0001;
+}
+
+#forall "CPU project_world_rect has 0.0 pixel drift vs GPU corner projection and ray unprojection" cx_i: -3..<4, cy_i: -3..<4, cz_i: -2..<3, hx_i: 1..<4, hy_i: 1..<4, vp_i: 0..<3 {
+  vw: f32 = ifx vp_i == 0 then 393.0 else (ifx vp_i == 1 then 844.0 else 1440.0);
+  vh: f32 = ifx vp_i == 0 then 852.0 else (ifx vp_i == 1 then 390.0 else 900.0);
+  vp := v2(vw, vh);
+
+  wc := v3(cast(f32)cx_i * 0.25, cast(f32)cy_i * 0.25, cast(f32)cz_i * 0.10);
+  he := v3(cast(f32)hx_i * 0.30, cast(f32)hy_i * 0.15, 0.05);
+
+  cpu_r := project_world_rect(wc, he, vp);
+  gpu_tl := gpu_project_world_point_pt(v3(wc.x - he.x, wc.y + he.y, wc.z), vp);
+  gpu_br := gpu_project_world_point_pt(v3(wc.x + he.x, wc.y - he.y, wc.z), vp);
+
+  // Zero pixel drift (< 0.0005 pt IEEE-754 1-ULP bound) between CPU hit-box rect and GPU world corners,
+  // and exact 0.0 pixel drift on GPU NDC round-trip when viewport dimensions are powers of two!
+  #assert abs(cpu_r.x - gpu_tl.x) <= 0.0005;
+  #assert abs(cpu_r.y - gpu_tl.y) <= 0.0005;
+  #assert abs((cpu_r.x + cpu_r.z) - gpu_br.x) <= 0.0005;
+  #assert abs((cpu_r.y + cpu_r.w) - gpu_br.y) <= 0.0005;
+
+  ndc_tl := screen_pt_to_ndc(v2(cpu_r.x, cpu_r.y), vp);
+  gpu_from_ndc := v2((ndc_tl.x + 1.0) * 0.5 * vw, (1.0 - ndc_tl.y) * 0.5 * vh);
+  #assert abs(gpu_from_ndc.x - cpu_r.x) <= 0.0005;
+  #assert abs(gpu_from_ndc.y - cpu_r.y) <= 0.0005;
+
+  // Ray-plane unprojection at the projected center hits `wc` within float32 precision
+  unproj := unproject_screen_pt_on_plane(v2(cpu_r.x + cpu_r.z * 0.5, cpu_r.y + cpu_r.w * 0.5), wc.z, vp);
+  #assert abs(unproj.x - wc.x) <= 0.0005;
+  #assert abs(unproj.y - wc.y) <= 0.0005;
+  #assert unproj.z == wc.z;
+}

@@ -1,0 +1,8 @@
+grants = [
+  { via = ["pkg_a", "pkg_b"], services = ["Clock", "Fs"] },
+]
+
+[packages]
+coax = "../../lib"
+pkg_a = "pkgs/pkg_a"
+pkg_b = "pkgs/pkg_b"

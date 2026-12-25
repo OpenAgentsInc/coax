@@ -898,26 +898,26 @@ ECD_emit_c_for_stack :: (
   // 1. Split mode (parts >= cap_u = 6)
   r_sp := ECD_emit_c(env, w, pcb[..]);
   s_sp := cast(string)out_b[r_sp.c_src.off ..< r_sp.c_src.off + r_sp.c_src.len];
-  #assert r_sp.ok && r_sp.c_src.off == 0 && dst_st[0].out_len == 9558 && s_sp.count == 9558 && ECD_split_hash(s_sp) == 6878348412256952929 && r_sp.instance_c_bytes > 0 && pcb[13] > r_sp.instance_c_bytes;
+  #assert r_sp.ok && r_sp.c_src.off == 0 && dst_st[0].out_len == 9619 && s_sp.count == 9619 && ECD_split_hash(s_sp) == 7617807441807321642 && r_sp.instance_c_bytes > 0 && pcb[13] > r_sp.instance_c_bytes;
   #assert ERT_find_from(s_sp, "(coax c --split 6)", 0) >= 0 && ERT_find_from(s_sp, "/* coax-unit ", 0) >= 0 && ERT_find_from(s_sp, "/* coax-unit shared */", 0) >= 0;
   #assert ERT_find_from(s_sp, "coax_fcontract_ext_fn", 0) >= 0 && ERT_find_from(s_sp, "coax_dc_add1", 0) >= 0 && ERT_find_from(s_sp, "inst_dead", 0) < 0;
   // Split mode where parts < cap_u (split = 500, split_unit = 50) AND where parts < 4 (falls back to single!)
   env_sp2 := env; env_sp2.opts.split = 500; env_sp2.opts.split_unit = 50;
   r_sp2 := ECD_emit_c(env_sp2, w, pcb[..]);
   s_sp2 := cast(string)out_b[0..<r_sp2.c_src.len];
-  #assert r_sp2.ok && s_sp2.count == 9559 && ECD_split_hash(s_sp2) == 17217714450151254652;
+  #assert r_sp2.ok && s_sp2.count == 9620 && ECD_split_hash(s_sp2) == 1974471349068260701;
   env_sp_low := env; env_sp_low.opts.split_unit = 100000;
   pcb_sgl: [25]int;
   r_sp_low := ECD_emit_c(env_sp_low, w, pcb_sgl[..]);
   s_spl := cast(string)out_b[0..<r_sp_low.c_src.len];
-  #assert r_sp_low.ok && s_spl.count == 9562 && ECD_split_hash(s_spl) == 15723663916996459782 && r_sp_low.instance_c_bytes > 0 && pcb_sgl[13] > r_sp_low.instance_c_bytes && pcb_sgl[24] == 0;
+  #assert r_sp_low.ok && s_spl.count == 9623 && ECD_split_hash(s_spl) == 15716725914065452653 && r_sp_low.instance_c_bytes > 0 && pcb_sgl[13] > r_sp_low.instance_c_bytes && pcb_sgl[24] == 0;
 
   // 2. Single freestanding main (no sandbox) vs host lock_syscalls main (with sandbox) + lock_syscalls freestanding
   pcb_m: [27]int;
   env_fs_main := env; env_fs_main.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = false};
   r_fm := ECD_emit_c(env_fs_main, w, pcb_m[..]);
   s_fm := cast(string)out_b[0..<r_fm.c_src.len];
-  #assert r_fm.ok && r_fm.c_src.off == 0 && dst_st[0].out_len == 9114 && s_fm.count == 9114 && ECD_split_hash(s_fm) == 6102077659850386542 && r_fm.instance_c_bytes > 0 && pcb_m[26] > 0;
+  #assert r_fm.ok && r_fm.c_src.off == 0 && dst_st[0].out_len == 9175 && s_fm.count == 9175 && ECD_split_hash(s_fm) == 2196396732904276853 && r_fm.instance_c_bytes > 0 && pcb_m[26] > 0;
   env_fs_sb := env; env_fs_sb.opts = ECB_EmitOpts.{freestanding = true, no_float = true, lock_syscalls = true, library = false};
   r_fsb := ECD_emit_c(env_fs_sb, w, pcb_m[..]);
   s_fsb := cast(string)out_b[0..<r_fsb.c_src.len];
@@ -925,7 +925,7 @@ ECD_emit_c_for_stack :: (
   env_sb := env; env_sb.opts = ECB_EmitOpts.{lock_syscalls = true, library = false};
   r_sb := ECD_emit_c(env_sb, w, pcb[..]);
   s_sb := cast(string)out_b[0..<r_sb.c_src.len];
-  #assert r_sb.ok && s_sb.count == 12087 && ECD_split_hash(s_sb) == 9796695075398456559;
+  #assert r_sb.ok && s_sb.count == 13304 && ECD_split_hash(s_sb) == 4773531292751196746;
 
   // 3. BPF (custom license vs default GPL) & Metal (_Bool -> bool + bpf flag + overflows)
   env_bpf := env; env_bpf.opts = ECB_EmitOpts.{bpf = true}; env_bpf.has_contracts = false;
@@ -1047,7 +1047,7 @@ ECD_emit_c_for_stack :: (
   for z: 0..<36 { bb[z] = true; }
   r_sk_m := ECD_emit_c_for_stack(env, w, roots_empty[0..<0], spout[..], hcout[..], edg[..]);
   s_sk_m := cast(string)out_b[0..<r_sk_m.c_src.len];
-  #assert r_sk_m.ok && r_sk_m.has_c_main_wrapper && ECD_sc_str(w, r_sk_m.main_body_sym) == "coax_p_main" && s_sk_m.count == 9097 && ECD_split_hash(s_sk_m) == 2819750605022277589;
+  #assert r_sk_m.ok && r_sk_m.has_c_main_wrapper && ECD_sc_str(w, r_sk_m.main_body_sym) == "coax_p_main" && s_sk_m.count == 9158 && ECD_split_hash(s_sk_m) == 3698198710196844920;
   roots_main := [1]int.[26];
   r_sk_mc := ECD_emit_c_for_stack(env, w, roots_main[..], spout[..], hcout[..], edg[..]);
   #assert r_sk_mc.ok && ERT_find_from(cast(string)out_b[0..<r_sk_mc.c_src.len], "coax_su_keep_", 0) < 0;
@@ -1057,8 +1057,8 @@ ECD_emit_c_for_stack :: (
   roots2 := [2]int.[22, 24];
   r_sk_l := ECD_emit_c_for_stack(env_sk_lib, w, roots2[..], spout[..], hcout[..], edg[..]);
   s_sk_l := cast(string)out_b[0..<r_sk_l.c_src.len];
-  #assert r_sk_l.ok && !r_sk_l.has_c_main_wrapper && r_sk_l.proc_count == 4 && r_sk_l.edge_count == 82 && dst_st[0].out_len == 9942;
-  #assert s_sk_l.count == 9942 && ECD_split_hash(s_sk_l) == 7963524107953197383;
+  #assert r_sk_l.ok && !r_sk_l.has_c_main_wrapper && r_sk_l.proc_count == 4 && r_sk_l.edge_count == 82 && dst_st[0].out_len == 10003;
+  #assert s_sk_l.count == 10003 && ECD_split_hash(s_sk_l) == 8225819927666980712;
   env_sk_bpf := env; env_sk_bpf.opts = ECB_EmitOpts.{bpf = true}; env_sk_bpf.has_contracts = false; env_sk_bpf.bpf_license = "";
   ns[13].decreases_head = 0; ns[22].contract_head = 0; ns[11].a = 8;
   r_sk_b := ECD_emit_c_for_stack(env_sk_bpf, w, roots_empty[0..<0], spout[..], hcout[..], edg[..]);
@@ -1192,7 +1192,7 @@ ECD_emit_c_for_stack :: (
   for z: 0..<48 { bc[z] = false; }
   r_sp := ECD_emit_c_split(env, w, 16, pcb[..]);
   s_sp := cast(string)out_b[r_sp.c_src.off ..< r_sp.c_src.off + r_sp.c_src.len];
-  #assert r_sp.ok && dst_st[0].diag_count == 0 && em_st[0].unit_part == -1 && s_sp.count == 12925 && ECD_split_hash(s_sp) == 11965150535579996886;
+  #assert r_sp.ok && dst_st[0].diag_count == 0 && em_st[0].unit_part == -1 && s_sp.count == 14142 && ECD_split_hash(s_sp) == 7549272744974748745;
   #assert r_sp.instance_c_bytes == 56 && pcb[10] == 894 && pcb[14] == 164;
   env_sg := env; env_sg.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = false}; env_sg.procs = procs[0..<5];
   r_nomain := ECD_emit_c(env_sg, w, pcb[..]);
@@ -1201,7 +1201,7 @@ ECD_emit_c_for_stack :: (
   env_sg_lib := env; env_sg_lib.opts = ECB_EmitOpts.{library = true};
   r_sgl := ECD_emit_c(env_sg_lib, w, pcb2[..]);
   s_sgl := cast(string)out_b[r_sgl.c_src.off ..< r_sgl.c_src.off + r_sgl.c_src.len];
-  #assert r_sgl.ok && r_sgl.c_src.off == 0 && s_sgl.count == 13384 && ECD_split_hash(s_sgl) == 10699961373664798283 && r_sgl.instance_c_bytes == 63 && pcb2[10] == 915 && pcb2[14] == 245;
+  #assert r_sgl.ok && r_sgl.c_src.off == 0 && s_sgl.count == 14601 && ECD_split_hash(s_sgl) == 6371422614141403458 && r_sgl.instance_c_bytes == 63 && pcb2[10] == 915 && pcb2[14] == 245;
 
   // Stack plan with prune_active == false + 1 static root + exact helper/edge/arena checks!
   spout: [8]ECD_StackProcOut; hcout: [32]ERT_Span; edg: [256]ERT_HelperEdge;
@@ -1210,9 +1210,9 @@ ECD_emit_c_for_stack :: (
   dst_st[0] = ECD_State.{diag_count = 5, overflow = true};
   r_sk := ECD_emit_c_for_stack(env_sg_lib, w, roots1[..], spout[..], hcout[..], edg[..]);
   s_sk := cast(string)out_b[r_sk.c_src.off ..< r_sk.c_src.off + r_sk.c_src.len];
-  #assert r_sk.ok && r_sk.c_src.off == 0 && !r_sk.has_c_main_wrapper && r_sk.proc_count == 6 && r_sk.edge_count == 82 && spout[0].pid == 10 && spout[0].call_count == 7;
+  #assert r_sk.ok && r_sk.c_src.off == 0 && !r_sk.has_c_main_wrapper && r_sk.proc_count == 6 && r_sk.edge_count == 83 && spout[0].pid == 10 && spout[0].call_count == 7;
   #assert ECD_sc_str(w, spout[0].c_sym) == "coax_p_fn5" && edg[0].def_sym.count > 0 && dst_st[0].sc_len > spout[5].c_sym.off + spout[5].c_sym.len;
-  #assert s_sk.count == 13493 && ECD_split_hash(s_sk) == 9914908807627961041;
+  #assert s_sk.count == 14710 && ECD_split_hash(s_sk) == 3882727502297223770;
   // Also test prune_active == false with empty roots AND library = false with fake mains (20, 21)
   roots_none: [1]int;
   for z: 0..<48 { bb[z] = false; }
@@ -1300,7 +1300,7 @@ ECD_emit_c_for_stack :: (
   w_spa1 := w; w_spa1.span_a = spa[0..<1];
   r_sc_sp := ECD_emit_c_split(env_sc, w_spa1, 64, pcb[..]);
   s_sc_sp := cast(string)out_b[0..<r_sc_sp.c_src.len];
-  #assert r_sc_sp.ok && s_sc_sp.count == 6737 && ECD_split_hash(s_sc_sp) == 3709701724663070425 && pcb[13] == 50 && ERT_find_from(s_sc_sp, "/* coax-unit shared */", 0) < 0;
+  #assert r_sc_sp.ok && s_sc_sp.count == 6798 && ECD_split_hash(s_sc_sp) == 15853246738703435400 && pcb[13] == 50 && ERT_find_from(s_sc_sp, "/* coax-unit shared */", 0) < 0;
   #assert ECD_emit_c_for_stack(env_sc, w, empty_i[0..<0], spout[..], hcout[..], edg[..]).ok;
 
   // Cut % 8 == 0 ("p1") vs == 1 ("p2") + sc_b[0].len rewind at 678!
@@ -1436,7 +1436,7 @@ ECD_emit_c_for_stack :: (
   env_sk_tx := env_sc; env_sk_tx.procs = p_tx[..]; env_sk_tx.opts = ECB_EmitOpts.{freestanding = true, no_float = true, library = true, split = 4, metal = true};
   r_sktx := ECD_emit_c_for_stack(env_sk_tx, w, p_tx[..], spout[..], hcout[..], edg[..]);
   s_sktx := cast(string)out_b[0..<r_sktx.c_src.len];
-  #assert r_sktx.ok && r_sktx.edge_count == 80 && ERT_find_from(s_sktx, "metal_stdlib", 0) < 0 && ERT_find_from(s_sktx, "coax_su_keep_", 0) < 0;
+  #assert r_sktx.ok && r_sktx.edge_count == 81 && ERT_find_from(s_sktx, "metal_stdlib", 0) < 0 && ERT_find_from(s_sktx, "coax_su_keep_", 0) < 0;
 
   scc[35] = 1;
   ns[30] = AG_Node.{kind = AG_TAG_PROC, name = "c_leaf", type = 2, b = 31};

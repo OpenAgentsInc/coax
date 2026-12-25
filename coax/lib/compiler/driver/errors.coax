@@ -46,8 +46,8 @@ DRE_CharAt :: struct {
   pos: int;
 }
 
-DRE_ERROR_COUNT :: 280;
-DRE_ERRORS :: [280]DRE_Error.[
+DRE_ERROR_COUNT :: 284;
+DRE_ERRORS :: [284]DRE_Error.[
   // ---- E01xx: lexer ----
   DRE_Error.{code = "E0101", title = "block comment is never closed", explanation = "A /* comment has no matching */ before the end of the file. Block comments nest, so every /* inside needs its own */."},
   DRE_Error.{code = "E0102", title = "retired in 0.3.0", explanation = "Was: floating-point literals are not supported. Floats arrived in 0.3.0."},
@@ -255,6 +255,7 @@ DRE_ERRORS :: [280]DRE_Error.[
   DRE_Error.{code = "E0615", title = "export outside a logical module", explanation = "#export belongs to a unit under a logical module. Claim one with #module, or load the file from a unit that does."},
   DRE_Error.{code = "E0616", title = "emitted code calls a check unit", explanation = "A unit reached only through #load \"FILE.coax\" #test; is a check unit: its procedures are checked and counted for coverage and never emitted, and neither is a procedure that calls one. main and an #export_c procedure are always emitted, so they may not reach one. Load the file without #test, or move the procedure."},
   DRE_Error.{code = "E0617", title = "package #foreign declaration is not permitted by coax.toml", explanation = "Non-@coax packages loaded via #load \"@pkg/...\" cannot declare #foreign C procedures unless coax.toml grants allow_foreign = true under [packages.pkg] (or inline in [packages]). When foreign_symbols = [\"sym\", ...] is configured, only those exact C symbol names may be declared #foreign in @pkg."},
+  DRE_Error.{code = "E0618", title = "package capability or #foreign hop chain is not granted by coax.toml", explanation = "Packages loaded via #load \"@pkg/...\" default to allow_foreign = false and services = []. Direct package capabilities require services = [\"Service\", ...] under [packages.pkg], and transitive hop chains require an explicit grants = [{ via = [\"pkg_a\", \"pkg_b\"], services = [...] }] entry in the workspace root coax.toml; package-local coax.toml files cannot self-grant capabilities."},
   // ---- E07xx: device code ----
   DRE_Error.{code = "E0700", title = "outside the CUDA compute subset", explanation = "coax cuda accepts bool, f32, f64 and sized integers, fixed arrays of at most 4096 scalars, views of numbers, if/else, for loops, break, continue and acyclic calls. Strings, structs, enums, while loops, defer, #assert, print and #foreign calls stay in the C library. Every #export_c procedure is a kernel: it returns nothing and its first parameter is its int work item. A kernel with for thread: 0..<T loops (T a multiple of 32 up to 1024) runs T threads per item: a thread loop writes a shared array only at the elements its thread owns, code between thread loops never writes one, and shared arrays fit in 32 KiB."},
   DRE_Error.{code = "E0701", title = "CUDA module has no kernel", explanation = "coax cuda compiles the #export_c procedures of a file as kernels, with what they call. Mark at least one procedure #export_c."},
@@ -334,6 +335,9 @@ DRE_ERRORS :: [280]DRE_Error.[
   DRE_Error.{code = "E0955", title = "parallel_for worker violates disjoint-slice determinism contract", explanation = "A parallel_for statement partitions a writable slice '[] T' into provably disjoint per-worker chunks and requires its worker body to stay within #effects(computes, reads, writes, traps) under strict IEEE math. Workers cannot mutate outer variables, capture aliased or writable outer views (pass shared inputs as '[] const T'), access mutable globals, move outer @linear values, return from the enclosing procedure, or reach io, clock, foreign, unsafe, suspends, or allocates."},
   DRE_Error.{code = "E0956", title = "lock-order inversion or re-entrant deadlock along call path", explanation = "Leveled Mutex(T, $Level) acquisitions enforce a strict partial order across concrete call paths: when holding a MutexGuard at level L_held, every direct or transitive blocking lock acquisition must satisfy L_next > L_held. Acquire locks in strictly ascending $Level order or release the higher-level guard before acquiring a lower- or equal-level lock."},
   DRE_Error.{code = "E0957", title = "MutexGuard held across forbidden control-flow or effect boundary", explanation = "A @linear MutexGuard must stay lexically scoped to a bounded critical section: holding a live MutexGuard across suspends, blocking io, an unbounded while loop without #decreases, or a procedure return boundary is refused. Release the guard via unlock or 'defer unlock(m, guard)' within the critical section."},
+  DRE_Error.{code = "E0958", title = "undeclared #service capability leak along call path", explanation = "A procedure with an explicit #effects(...) or #pure bound (including #export_c, #foreign, and #authority procedures) reached a domain #service method whose capability is neither declared in its #effects(...) list nor discharged by an enclosing #provide(...) block. Inspect the reported shortest BFS call-path witness and either declare the #service capability or discharge it via #provide."},
+  DRE_Error.{code = "E0959", title = "procedure violates #budget(...) resource bound", explanation = "Write #budget(heap_allocs = 0, copies = 0, stack_bytes = N) on a procedure to bound heap allocations, implicit large aggregate copies, and target-ABI stack bytes. Reaching heap allocation or allocates under heap_allocs = 0, copying an aggregate above the by-value threshold under copies = 0, or exceeding stack_bytes = N is refused."},
+  DRE_Error.{code = "E0963", title = "invalid #service, #layer, #provide, #fails, or scalar where refinement", explanation = "Declare #service interfaces with typed procedure signatures, #layer implementations covering every service method with acyclic layer dependencies, #provide(Layer1, ...) over concrete layers, -> T #fails(ErrA | ErrB) with non-void error types, and scalar integer where refinements 'Name :: IntType where self >= LO && self <= HI;' within the underlying integer range."},
   DRE_Error.{code = "E0970", title = "persisted field does not own its value", explanation = "Saved and wire records may contain scalar values, IDs, fixed arrays and owned optional or sum payloads. Views, strings and process-local handles need an owned encoding or a stable ID."},
   DRE_Error.{code = "E0971", title = "transaction output profile is not qualified", explanation = "Undo scopes are supported by the evaluator and C output, including C-to-Wasm. Device output refuses them until its undo storage and control-flow rules are qualified."},
   DRE_Error.{code = "E0974", title = "transaction error would publish a rolled-back reference", explanation = "A failing transaction cannot return a typed ID, handle or borrowed view in its Result error. Return an enum or owned ordinary error data, and return references only on success. Optional none carries no payload."},
@@ -920,11 +924,11 @@ DRE_buf_has :: (buf: [] const u8, needle: string) -> bool #effects(reads, traps)
 }
 
 #test "explain_render_and_helpers" {
-  #assert DRE_error_count() == 280;
+  #assert DRE_error_count() == 284;
   #assert DRE_error_at(-1).code == "";
   #assert DRE_error_at(0).code == "E0101";
-  #assert DRE_error_at(279).code == "E0993";
-  #assert DRE_error_at(280).code == "";
+  #assert DRE_error_at(283).code == "E0993";
+  #assert DRE_error_at(284).code == "";
   #assert DRE_idiom_count() == 97;
   #assert DRE_idiom_at(-1).spelling == "";
   #assert DRE_idiom_at(0).spelling == "let";

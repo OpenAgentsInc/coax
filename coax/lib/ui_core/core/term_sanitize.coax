@@ -1,0 +1,708 @@
+// Zero-allocation #authority terminal hazard scanner, stateful streaming
+// ANSI/OSC-52/CSI/DCS/C1 escape neutralizer, and host-provenance SIGWINCH/focus
+// event gate (#15082).
+#authority;
+
+TermEventOrigin :: enum u8 {
+  UntrustedPty = 0;
+  StdinParser = 1;
+  HostSignal = 2;
+}
+
+TermControlKind :: enum u8 {
+  KeyInput = 0;
+  PasteChunk = 1;
+  ResizeWinch = 2;
+  FocusChange = 3;
+  SignalStop = 4;
+}
+
+TermHostEvent :: struct {
+  kind: TermControlKind;
+  origin: TermEventOrigin;
+  host_cookie: u64;
+  cols: s32;
+  rows: s32;
+  focused: bool;
+}
+
+TermSanitizeMode :: enum u8 {
+  Normal = 0;
+  Esc = 1;
+  Csi = 2;
+  StString = 3;
+  StEsc = 4;
+  C2Lead = 5;
+}
+
+TermSanitizeState :: struct {
+  mode: TermSanitizeMode;
+  utf8_rem: u8;
+}
+
+TERM_MAX_VIEWPORT_COLS :: cast(s32) 1000;
+TERM_MAX_VIEWPORT_ROWS :: cast(s32) 500;
+
+term_is_c0_hazard :: (b: u8) -> bool #effects() #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return b == 0x00 || b == 0x07 || b == 0x08 || b == 0x0d || b == 0x1b;
+}
+
+term_is_utf8_cont :: (b: u8) -> bool #effects() #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return (b & 0xc0) == 0x80;
+}
+
+term_pack_u64_le :: (text: string, off: int) -> u64 #effects(reads, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  w: u64 = 0;
+  for k: 0..<8 {
+    w = w | (cast(u64) text[off + k] << cast(u64) (k * 8));
+  }
+  return w;
+}
+
+// SWAR 8-lane printable ASCII check: true iff all 8 lanes lie in 0x20..0x7F
+// (zero high bits, and lane-isolated (w | 0x80..) - 0x20.. keeps bit 7 set in all 8 lanes).
+term_swar_clean_ascii8 :: (w: u64) -> bool #effects(traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  hi_mask: u64 = 0x8080808080808080;
+  sp_mask: u64 = 0x2020202020202020;
+  if (w & hi_mask) != 0 { return false; }
+  return (((w | hi_mask) - sp_mask) & hi_mask) == hi_mask;
+}
+
+term_swar_skip_clean_str :: (text: string, start: int) -> int #effects(reads, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  i := start;
+  while i + 8 <= text.count {
+    if !term_swar_clean_ascii8(term_pack_u64_le(text, i)) { return i; }
+    i += 8;
+  }
+  return i;
+}
+
+term_swar_skip_clean :: (bytes: [] const u8, start: int) -> int #effects(reads, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return term_swar_skip_clean_str(cast(string) bytes, start);
+}
+
+term_str_utf8_seq_len :: (text: string, i: int) -> int #effects(reads, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  b := text[i];
+  if b >= 0xc2 && b <= 0xdf && i + 1 < text.count && term_is_utf8_cont(text[i + 1]) {
+    return 2;
+  }
+  if b >= 0xe0 && b <= 0xef && i + 2 < text.count && term_is_utf8_cont(text[i + 1]) && term_is_utf8_cont(text[i + 2]) {
+    return 3;
+  }
+  if b >= 0xf0 && b <= 0xf4 && i + 3 < text.count && term_is_utf8_cont(text[i + 1]) && term_is_utf8_cont(text[i + 2]) && term_is_utf8_cont(text[i + 3]) {
+    return 4;
+  }
+  return 1;
+}
+
+term_utf8_seq_len :: (bytes: [] const u8, i: int) -> int #effects(reads, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return term_str_utf8_seq_len(cast(string) bytes, i);
+}
+
+// Zero-allocation SWAR fast path scanning untrusted text for ESC (0x1B), raw C1
+// (0x80..0x9F), UTF-8 C1 (0xC2 0x80..0x9F), BEL (0x07), BS (0x08), CR (0x0D),
+// and NUL (0x00) while advancing valid UTF-8 sequences cleanly.
+has_term_hazard_str :: (text: string) -> bool #effects(reads, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  i := term_swar_skip_clean_str(text, 0);
+  while i < text.count {
+    b := text[i];
+    if term_is_c0_hazard(b) { return true; }
+    if b < 0x80 {
+      i = term_swar_skip_clean_str(text, i + 1);
+      continue;
+    }
+    if b <= 0x9f { return true; }
+    if b == 0xc2 && i + 1 < text.count && text[i + 1] >= 0x80 && text[i + 1] <= 0x9f {
+      return true;
+    }
+    i += term_str_utf8_seq_len(text, i);
+  }
+  return false;
+}
+
+has_term_hazard_slice :: (bytes: [] const u8) -> bool #effects(reads, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return has_term_hazard_str(cast(string) bytes);
+}
+
+has_term_hazard :: (bytes: [$N] u8) -> bool #effects(reads, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return has_term_hazard_slice(bytes[..]);
+}
+
+term_is_osc_or_dcs_intro :: (b: u8) -> bool #effects() #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return b == ']' || b == 'P' || b == 'X' || b == '^' || b == '_';
+}
+
+// Stateful zero-allocation streaming escape neutralizer across arbitrary chunk
+// boundaries (OSC 52 > 508B, split ESC/CSI/DCS/APC/PM/SOS, split ESC \, and split UTF-8 C1).
+sanitize_term_str_stream :: (
+  st: [] TermSanitizeState,
+  src: string,
+  dst: [] u8,
+  flush_eof: bool
+) -> int #effects(reads, writes, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if st.count == 0 { return 0; }
+  i := 0;
+  out := 0;
+  while i < src.count {
+    b := src[i];
+    switch st[0].mode {
+      case TermSanitizeMode.Esc {
+        if b >= 0x20 && b <= 0x7e {
+          if b == '[' {
+            st[0].mode = TermSanitizeMode.Csi;
+          } else if term_is_osc_or_dcs_intro(b) {
+            st[0].mode = TermSanitizeMode.StString;
+            st[0].utf8_rem = 0;
+          } else {
+            st[0].mode = TermSanitizeMode.Normal;
+          }
+          i += 1;
+        } else {
+          st[0].mode = TermSanitizeMode.Normal;
+        }
+      }
+      case TermSanitizeMode.Csi {
+        if b >= 0x20 && b <= 0x3f {
+          i += 1;
+        } else if b >= 0x40 && b <= 0x7e {
+          st[0].mode = TermSanitizeMode.Normal;
+          i += 1;
+        } else {
+          st[0].mode = TermSanitizeMode.Normal;
+        }
+      }
+      case TermSanitizeMode.StString {
+        if st[0].utf8_rem > 0 {
+          if term_is_utf8_cont(b) {
+            st[0].utf8_rem -= 1;
+            i += 1;
+            continue;
+          }
+          st[0].utf8_rem = 0;
+        }
+        if b == 0x07 || b == 0x9c {
+          st[0].mode = TermSanitizeMode.Normal;
+        } else if b == 0x1b {
+          st[0].mode = TermSanitizeMode.StEsc;
+        } else if b >= 0xc3 && b <= 0xdf {
+          st[0].utf8_rem = 1;
+        } else if b >= 0xe0 && b <= 0xef {
+          st[0].utf8_rem = 2;
+        } else if b >= 0xf0 && b <= 0xf4 {
+          st[0].utf8_rem = 3;
+        }
+        i += 1;
+      }
+      case TermSanitizeMode.StEsc {
+        if b == '\\' {
+          st[0].mode = TermSanitizeMode.Normal;
+          i += 1;
+        } else {
+          st[0].mode = TermSanitizeMode.StString;
+        }
+      }
+      case TermSanitizeMode.C2Lead {
+        st[0].mode = TermSanitizeMode.Normal;
+        if term_is_utf8_cont(b) {
+          if b <= 0x9f {
+            if b == 0x9b {
+              st[0].mode = TermSanitizeMode.Csi;
+            } else if b == 0x9d {
+              st[0].mode = TermSanitizeMode.StString;
+              st[0].utf8_rem = 0;
+            }
+          } else if out + 2 <= dst.count {
+            dst[out] = 0xc2;
+            dst[out + 1] = b;
+            out += 2;
+          }
+          i += 1;
+        } else if out < dst.count {
+          dst[out] = 0xc2;
+          out += 1;
+        }
+      }
+      case TermSanitizeMode.Normal {
+        if b == 0x1b {
+          st[0].mode = TermSanitizeMode.Esc;
+          i += 1;
+        } else if term_is_c0_hazard(b) {
+          i += 1;
+        } else if b >= 0x80 && b <= 0x9f {
+          if b == 0x9b {
+            st[0].mode = TermSanitizeMode.Csi;
+          } else if b == 0x9d {
+            st[0].mode = TermSanitizeMode.StString;
+            st[0].utf8_rem = 0;
+          }
+          i += 1;
+        } else if b == 0xc2 {
+          st[0].mode = TermSanitizeMode.C2Lead;
+          i += 1;
+        } else {
+          seq := term_str_utf8_seq_len(src, i);
+          if out + seq <= dst.count {
+            for k: 0..<seq {
+              dst[out + k] = src[i + k];
+            }
+            out += seq;
+          }
+          i += seq;
+        }
+      }
+    }
+  }
+  if flush_eof && st[0].mode == TermSanitizeMode.C2Lead {
+    st[0].mode = TermSanitizeMode.Normal;
+    if out < dst.count {
+      dst[out] = 0xc2;
+      out += 1;
+    }
+  }
+  return out;
+}
+
+sanitize_term_bytes_stream :: (
+  st: [] TermSanitizeState,
+  src: [] const u8,
+  dst: [] u8,
+  flush_eof: bool
+) -> int #effects(reads, writes, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return sanitize_term_str_stream(st, cast(string) src, dst, flush_eof);
+}
+
+// Neutralizes CSI, OSC (including OSC 52 clipboard writes), DCS/APC/PM/SOS,
+// raw/UTF-8 C1 controls, NUL, BEL, BS, and CR into caller-owned dst.
+sanitize_term_bytes :: (src: [] const u8, dst: [] u8) -> int #effects(reads, writes, traps) #budget(heap_allocs = 0, stack_bytes = 262144) {
+  st: [1] TermSanitizeState;
+  return sanitize_term_bytes_stream(st[..], src, dst, true);
+}
+
+// Host-provenance event constructors and admission gate so child tool stdout
+// can never forge SIGWINCH resize, focus-in/out, or stop control events.
+term_tag_host_resize :: (secret_cookie: u64, cols: s32, rows: s32) -> TermHostEvent #effects() #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return TermHostEvent.{
+    kind = TermControlKind.ResizeWinch,
+    origin = TermEventOrigin.HostSignal,
+    host_cookie = secret_cookie,
+    cols = cols,
+    rows = rows,
+    focused = true,
+  };
+}
+
+term_tag_host_focus :: (secret_cookie: u64, focused: bool) -> TermHostEvent #effects() #budget(heap_allocs = 0, stack_bytes = 262144) {
+  return TermHostEvent.{
+    kind = TermControlKind.FocusChange,
+    origin = TermEventOrigin.HostSignal,
+    host_cookie = secret_cookie,
+    cols = 0,
+    rows = 0,
+    focused = focused,
+  };
+}
+
+term_admit_control_event :: (ev: TermHostEvent, expected_cookie: u64) -> bool #effects() #budget(heap_allocs = 0, stack_bytes = 262144) {
+  if expected_cookie == 0 || ev.origin == TermEventOrigin.UntrustedPty {
+    return false;
+  }
+  if ev.kind == TermControlKind.ResizeWinch {
+    return ev.origin == TermEventOrigin.HostSignal
+        && ev.host_cookie == expected_cookie
+        && ev.cols >= 1 && ev.cols <= TERM_MAX_VIEWPORT_COLS
+        && ev.rows >= 1 && ev.rows <= TERM_MAX_VIEWPORT_ROWS;
+  }
+  if ev.kind == TermControlKind.FocusChange || ev.kind == TermControlKind.SignalStop {
+    return ev.origin == TermEventOrigin.HostSignal && ev.host_cookie == expected_cookie;
+  }
+  return ev.origin == TermEventOrigin.StdinParser && ev.host_cookie == expected_cookie;
+}
+
+// ---------------------------------------------------------------- checks
+
+#test "c0, utf8, and swar lane boundaries" #budget(heap_allocs = 0, stack_bytes = 262144) {
+  #assert term_is_c0_hazard(0x00) && !term_is_c0_hazard(0x01);
+  #assert !term_is_c0_hazard(0x06) && term_is_c0_hazard(0x07) && term_is_c0_hazard(0x08);
+  #assert !term_is_c0_hazard(0x09) && !term_is_c0_hazard(0x0a) && !term_is_c0_hazard(0x0c);
+  #assert term_is_c0_hazard(0x0d) && !term_is_c0_hazard(0x0e);
+  #assert !term_is_c0_hazard(0x1a) && term_is_c0_hazard(0x1b) && !term_is_c0_hazard(0x1c);
+  #assert !term_is_c0_hazard(0x20) && !term_is_c0_hazard(0x7f);
+
+  #assert !term_is_utf8_cont(0x7f) && term_is_utf8_cont(0x80) && term_is_utf8_cont(0xbf) && !term_is_utf8_cont(0xc0);
+
+  // b8[0] == 'B' (0x42, bit 0 == 0) catches initial w=0 -> w=1 mutation
+  b8 := [8]u8.['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'];
+  w := term_pack_u64_le(cast(string) b8[..], 0);
+  #assert (w & 0xff) == 0x42 && ((w >> 56) & 0xff) == 0x49;
+  #assert term_swar_clean_ascii8(w);
+
+  sp8 := [8]u8.[0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x7f];
+  #assert term_swar_clean_ascii8(term_pack_u64_le(cast(string) sp8[..], 0));
+
+  ctrl_lane0 := [8]u8.[0x1f, 'a', 'a', 'a', 'a', 'a', 'a', 'a'];
+  ctrl_lane7 := [8]u8.['a', 'a', 'a', 'a', 'a', 'a', 'a', 0x1f];
+  hi_lane3   := [8]u8.['a', 'a', 'a', 0x80, 'a', 'a', 'a', 'a'];
+  #assert !term_swar_clean_ascii8(term_pack_u64_le(cast(string) ctrl_lane0[..], 0));
+  #assert !term_swar_clean_ascii8(term_pack_u64_le(cast(string) ctrl_lane7[..], 0));
+  #assert !term_swar_clean_ascii8(term_pack_u64_le(cast(string) hi_lane3[..], 0));
+
+  clean16 := [16]u8.['a','b','c','d','e','f','g','h','1','2','3','4','5','6','7','8'];
+  clean9  := [9]u8.['a','b','c','d','e','f','g','h','!'];
+  clean7  := [7]u8.['a','b','c','d','e','f','g'];
+  #assert term_swar_skip_clean(clean16[..], 0) == 16;
+  #assert term_swar_skip_clean(clean9[..], 0) == 8;
+  #assert term_swar_skip_clean(clean7[..], 0) == 0;
+  #assert term_swar_skip_clean(ctrl_lane7[..], 0) == 0;
+  #assert term_swar_skip_clean_str("abcdefgh12345678", 0) == 16;
+  #assert term_swar_skip_clean_str("x\nabcdefgh12345678", 2) == 18;
+
+  // UTF-8 sequence length boundaries (both slice and string variants)
+  u1 := [1]u8.['a'];
+  u2_lo := [2]u8.[0xc2, 0xa0];
+  u2_hi := [2]u8.[0xdf, 0xbf];
+  u2_bad_lead := [2]u8.[0xc1, 0x80];
+  u2_bad_lead_hi := [2]u8.[0xe0, 0x80];
+  u2_bad_cont := [2]u8.[0xc2, 0x7f];
+  u2_trunc := [1]u8.[0xc2];
+  #assert term_utf8_seq_len(u1[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u1[..], 0) == 1;
+  #assert term_utf8_seq_len(u2_lo[..], 0) == 2 && term_str_utf8_seq_len(cast(string) u2_lo[..], 0) == 2;
+  #assert term_utf8_seq_len(u2_hi[..], 0) == 2 && term_str_utf8_seq_len(cast(string) u2_hi[..], 0) == 2;
+  #assert term_utf8_seq_len(u2_bad_lead[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u2_bad_lead[..], 0) == 1;
+  #assert term_utf8_seq_len(u2_bad_lead_hi[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u2_bad_lead_hi[..], 0) == 1;
+  #assert term_utf8_seq_len(u2_bad_cont[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u2_bad_cont[..], 0) == 1;
+  #assert term_utf8_seq_len(u2_trunc[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u2_trunc[..], 0) == 1;
+
+  u3_lo := [3]u8.[0xe0, 0xa0, 0x80];
+  u3_hi := [3]u8.[0xef, 0xbf, 0xbf];
+  u3_bad1 := [3]u8.[0xe0, 0x7f, 0x80];
+  u3_bad2 := [3]u8.[0xe0, 0xa0, 0xc0];
+  u3_trunc := [2]u8.[0xe2, 0x80];
+  #assert term_utf8_seq_len(u3_lo[..], 0) == 3 && term_str_utf8_seq_len(cast(string) u3_lo[..], 0) == 3;
+  #assert term_utf8_seq_len(u3_hi[..], 0) == 3 && term_str_utf8_seq_len(cast(string) u3_hi[..], 0) == 3;
+  #assert term_utf8_seq_len(u3_bad1[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u3_bad1[..], 0) == 1;
+  #assert term_utf8_seq_len(u3_bad2[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u3_bad2[..], 0) == 1;
+  #assert term_utf8_seq_len(u3_trunc[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u3_trunc[..], 0) == 1;
+
+  u4_lo := [4]u8.[0xf0, 0x90, 0x80, 0x80];
+  u4_hi := [4]u8.[0xf4, 0x8f, 0xbf, 0xbf];
+  u4_over := [4]u8.[0xf5, 0x80, 0x80, 0x80];
+  u4_bad1 := [4]u8.[0xf0, 0x7f, 0x80, 0x80];
+  u4_bad2 := [4]u8.[0xf0, 0x90, 0x7f, 0x80];
+  u4_bad3 := [4]u8.[0xf0, 0x90, 0x80, 0xc0];
+  u4_trunc := [3]u8.[0xf0, 0x90, 0x80];
+  #assert term_utf8_seq_len(u4_lo[..], 0) == 4 && term_str_utf8_seq_len(cast(string) u4_lo[..], 0) == 4;
+  #assert term_utf8_seq_len(u4_hi[..], 0) == 4 && term_str_utf8_seq_len(cast(string) u4_hi[..], 0) == 4;
+  #assert term_utf8_seq_len(u4_over[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u4_over[..], 0) == 1;
+  #assert term_utf8_seq_len(u4_bad1[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u4_bad1[..], 0) == 1;
+  #assert term_utf8_seq_len(u4_bad2[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u4_bad2[..], 0) == 1;
+  #assert term_utf8_seq_len(u4_bad3[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u4_bad3[..], 0) == 1;
+  #assert term_utf8_seq_len(u4_trunc[..], 0) == 1 && term_str_utf8_seq_len(cast(string) u4_trunc[..], 0) == 1;
+}
+
+#test "has_term_hazard catches OSC 52, CSI, raw/UTF-8 C1, BEL, BS, CR, NUL and preserves UTF-8 prose" #budget(heap_allocs = 0, stack_bytes = 262144) {
+  clean := [6]u8.[0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x0a];
+  clean16 := [16]u8.['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'];
+  nl_esc := [2]u8.[0x0a, 0x1b];
+  nl_clean_esc := [11]u8.[0x0a, '0','1','2','3','4','5','6','7', 0x1b, 'A'];
+  osc52 := [8]u8.[0x1b, 0x5d, 0x35, 0x32, 0x3b, 0x63, 0x3b, 0x07];
+  c1_lo := [1]u8.[0x80];
+  c1_csi := [2]u8.[0x9b, 0x41];
+  c1_hi := [1]u8.[0x9f];
+  c1_above := [1]u8.[0xa0];
+  ascii_top := [1]u8.[0x7f];
+  utf8_c1_lo := [2]u8.[0xc2, 0x80];
+  utf8_c1_hi := [2]u8.[0xc2, 0x9f];
+  utf8_nbsp  := [2]u8.[0xc2, 0xa0];
+  utf8_c2_7f := [2]u8.[0xc2, 0x7f];
+  utf8_lone_c2 := [1]u8.[0xc2];
+  bel := [1]u8.[0x07];
+  bs := [1]u8.[0x08];
+  cr := [1]u8.[0x0d];
+  nul := [1]u8.[0x00];
+
+  #assert !has_term_hazard(clean);
+  #assert !has_term_hazard(clean16);
+  #assert has_term_hazard(nl_esc);
+  #assert has_term_hazard(nl_clean_esc);
+  #assert has_term_hazard(osc52);
+  #assert has_term_hazard(c1_lo);
+  #assert has_term_hazard(c1_csi);
+  #assert has_term_hazard(c1_hi);
+  #assert !has_term_hazard(c1_above);
+  #assert !has_term_hazard(ascii_top);
+  #assert has_term_hazard(utf8_c1_lo);
+  #assert has_term_hazard(utf8_c1_hi);
+  #assert !has_term_hazard(utf8_nbsp);
+  #assert !has_term_hazard(utf8_c2_7f);
+  #assert !has_term_hazard(utf8_lone_c2);
+  #assert has_term_hazard(bel);
+  #assert has_term_hazard(bs);
+  #assert has_term_hazard(cr);
+  #assert has_term_hazard(nul);
+
+  #assert !has_term_hazard_str("pnpm test:packages\tPASS — 0 failed ● À 😀\n");
+  #assert has_term_hazard_str("\n\x1b");
+  #assert has_term_hazard_str("prefix clean 1234567890\x1b]52;c;cGF3bmVk\x07");
+
+  // Multi-byte UTF-8 followed immediately by ESC so sequence-step mutations skip ESC and fail
+  u2_esc := [3]u8.[0xc3, 0x80, 0x1b];
+  u3_esc := [4]u8.[0xe2, 0x80, 0x94, 0x1b];
+  u4_esc := [5]u8.[0xf0, 0x9f, 0x98, 0x80, 0x1b];
+  #assert has_term_hazard(u2_esc) && has_term_hazard_str(cast(string) u2_esc[..]);
+  #assert has_term_hazard(u3_esc) && has_term_hazard_str(cast(string) u3_esc[..]);
+  #assert has_term_hazard(u4_esc) && has_term_hazard_str(cast(string) u4_esc[..]);
+
+  tail_haz := [17]u8.['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f', 0x1b];
+  #assert has_term_hazard(tail_haz);
+}
+
+#test "sanitize_term_bytes and stateful streaming sanitizer strip split OSC 52, CSI, DCS/APC, C1, and CR/BS/BEL/NUL" #budget(heap_allocs = 0, stack_bytes = 262144) {
+  out: [128]u8;
+  empty_st: [1] TermSanitizeState;
+  #assert sanitize_term_str_stream(empty_st[0..<0], "abc", out[..], true) == 0;
+
+  // 1. OSC 52 terminated by BEL and ST (ESC \), plus CSI color, plus CR/BS/NUL
+  b1 := [54]u8.[
+    'o','k',':', 0x1b,']','5','2',';','c',';','c','G','F','3','b','m','V','k',0x07,
+    'm','i','d', 0x1b,']','2',';','t','i','t','l','e',0x1b,'\\',
+    'e','n','d', 0x1b,'[','3','1','m','!',0x1b,'[','0','m','\r','\n',0x08,0x00,'x','y','z','.'
+  ];
+  n1 := sanitize_term_bytes(b1[..], out[..]);
+  #assert cast(string) out[0..<n1] == "ok:midend!\nxyz.";
+
+  // Feed the EXACT same 54-byte sequence 1 byte at a time through sanitize_term_bytes_stream!
+  st1: [1] TermSanitizeState;
+  out_stream: [128] u8;
+  pos_s := 0;
+  for bi: 0..<54 {
+    is_last := bi + 1 == 54;
+    pos_s += sanitize_term_bytes_stream(st1[..], b1[bi..<bi + 1], out_stream[pos_s..<128], is_last);
+  }
+  #assert cast(string) out_stream[0..<pos_s] == "ok:midend!\nxyz.";
+
+  // 2. DCS ('P'), SOS ('X'), PM ('^'), APC ('_'), C1 ST (0x9c) and UTF-8 C1 ST (0xc2 0x9c), unclosed OSC
+  #assert term_is_osc_or_dcs_intro(']') && term_is_osc_or_dcs_intro('P') && term_is_osc_or_dcs_intro('X');
+  #assert term_is_osc_or_dcs_intro('^') && term_is_osc_or_dcs_intro('_') && !term_is_osc_or_dcs_intro('[');
+
+  dcs := [15]u8.['A', 0x1b, 'P', 'q', 0x9c, 'B', 0x1b, '_', 'z', 0xc2, 0x9c, 'C', 0x1b, 'X', 'u'];
+  n2 := sanitize_term_bytes(dcs[..], out[..]);
+  #assert cast(string) out[0..<n2] == "ABC";
+
+  // 2/3/4-byte UTF-8 inside OSC containing 0x9c continuation bytes + immediate 0x9c ST close!
+  empty_osc := [4]u8.[0x1b, ']', 0x07, 'K'];
+  #assert sanitize_term_bytes(empty_osc[..], out[..]) == 1 && out[0] == 'K';
+
+  osc_u2_9c := [9]u8.[0x1b, ']', 0xc3, 0x9c, 'L', 0x9c, 'U', '2', '!'];
+  osc_u2_df := [9]u8.[0x1b, ']', 0xdf, 0x9c, 'L', 0x9c, 'D', 'F', '!'];
+  osc_u3_lo := [10]u8.[0x1b, ']', 0xe0, 0x9c, 0x9c, 'L', 0x9c, 'E', '0', '!'];
+  osc_u3_hi := [10]u8.[0x1b, ']', 0xef, 0x9c, 0x9c, 'L', 0x9c, 'E', 'F', '!'];
+  osc_u4_lo := [11]u8.[0x1b, ']', 0xf0, 0x9c, 0x9c, 0x9c, 'L', 0x9c, 'F', '0', '!'];
+  osc_u4_hi := [11]u8.[0x1b, ']', 0xf4, 0x9c, 0x9c, 0x9c, 'L', 0x9c, 'F', '4', '!'];
+  osc_u4_ov := [6]u8.[0x1b, ']', 0xf5, 0x9c, 'V', '!'];
+  osc_bad_cont_st := [7]u8.[0x1b, ']', 0xe2, 'q', 0x9c, 'W', '!'];
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u2_9c[..], out[..])] == "U2!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u2_df[..], out[..])] == "DF!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u3_lo[..], out[..])] == "E0!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u3_hi[..], out[..])] == "EF!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u4_lo[..], out[..])] == "F0!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u4_hi[..], out[..])] == "F4!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u4_ov[..], out[..])] == "V!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_bad_cont_st[..], out[..])] == "W!";
+
+  // Exact continuation count: [0xc3, 0x80, 0x9c], [0xe0, 0xa0, 0x80, 0x9c], [0xf0, 0x90, 0x80, 0x80, 0x9c]
+  osc_u2_exact := [7]u8.[0x1b, ']', 0xc3, 0x80, 0x9c, 'A', '2'];
+  osc_u3_exact := [8]u8.[0x1b, ']', 0xe0, 0xa0, 0x80, 0x9c, 'A', '3'];
+  osc_u4_exact := [9]u8.[0x1b, ']', 0xf0, 0x90, 0x80, 0x80, 0x9c, 'A', '4'];
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u2_exact[..], out[..])] == "A2";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u3_exact[..], out[..])] == "A3";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_u4_exact[..], out[..])] == "A4";
+
+  // Split 3-byte UTF-8 check mark (E2 9C 93) across chunks inside OSC 52!
+  st_u3: [1] TermSanitizeState;
+  chk1 := [3]u8.[0x1b, ']', 0xe2];
+  chk2 := [6]u8.[0x9c, 0x93, 'L', 0x07, 'O', 'K'];
+  #assert sanitize_term_bytes_stream(st_u3[..], chk1[..], out[..], false) == 0;
+  n_u3 := sanitize_term_bytes_stream(st_u3[..], chk2[..], out[..], true);
+  #assert cast(string) out[0..<n_u3] == "OK";
+
+  osc_c2_st  := [6]u8.[0x1b, ']', 0xc2, 0x9c, 'S', 'T'];
+  osc_c2_a0  := [8]u8.[0x1b, ']', 0xc2, 0xa0, 'z', 0x07, 'E', '!'];
+  osc_c2_bel := [6]u8.[0x1b, ']', 0xc2, 0x07, 'B', '!'];
+  osc_c2_9d  := [7]u8.[0x1b, ']', 0xc2, 0x9d, 0x07, 'G', '!'];
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_c2_st[..], out[..])] == "ST";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_c2_a0[..], out[..])] == "E!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_c2_bel[..], out[..])] == "B!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_c2_9d[..], out[..])] == "G!";
+
+  // StEsc edge cases: ESC + BEL inside OSC closes OSC; ESC + ESC + \ closes OSC!
+  osc_esc_bel := [6]u8.[0x1b, ']', 0x1b, 0x07, 'M', '!'];
+  osc_esc_esc := [7]u8.[0x1b, ']', 0x1b, 0x1b, '\\', 'N', '!'];
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_esc_bel[..], out[..])] == "M!";
+  #assert cast(string) out[0..<sanitize_term_bytes(osc_esc_esc[..], out[..])] == "N!";
+}
+
+#test "sanitize_term_bytes CSI, 2-byte ESC, C1/UTF-8 C2Lead, and tight dst bounds" #budget(heap_allocs = 0, stack_bytes = 262144) {
+  out: [128]u8;
+
+  // 3. CSI boundary bytes: 1-param CSI, unclosed CSI at EOF, bare ESC[ at EOF, and 0x7f after ESC[
+  csi_1p := [5]u8.[0x1b, '[', '3', 'm', 'X'];
+  #assert sanitize_term_bytes(csi_1p[..], out[..]) == 1 && out[0] == 'X';
+
+  csi_eof1 := [3]u8.[0x1b, '[', '3'];
+  csi_eof2 := [2]u8.[0x1b, '['];
+  csi_7f   := [3]u8.[0x1b, '[', 0x7f];
+  #assert sanitize_term_bytes(csi_eof1[..], out[..]) == 0;
+  #assert sanitize_term_bytes(csi_eof2[..], out[..]) == 0;
+  #assert sanitize_term_bytes(csi_7f[..], out[..]) == 1 && out[0] == 0x7f;
+
+  csi_edges := [15]u8.[0x1b, '[', 0x20, 0x3f, 0x40, 'K', 0x1b, '[', 0x7e, 'M', 0x1b, '[', 0x1f, 0x7f, 'Z'];
+  n3 := sanitize_term_bytes(csi_edges[..], out[..]);
+  #assert n3 == 5 && out[0] == 'K' && out[1] == 'M' && out[2] == 0x1f && out[3] == 0x7f && out[4] == 'Z';
+
+  // 4. 2-byte ESC (0x20..0x7e vs < 0x20 / > 0x7e), ESC + LF at EOF, and trailing lone ESC
+  esc_lf := [2]u8.[0x1b, 0x0a];
+  #assert sanitize_term_bytes(esc_lf[..], out[..]) == 1 && out[0] == 0x0a;
+
+  esc_edges := [10]u8.[0x1b, 0x20, 'A', 0x1b, 0x7e, 'B', 0x1b, 0x1f, 0x7f, 0x1b];
+  n4 := sanitize_term_bytes(esc_edges[..], out[..]);
+  #assert n4 == 4 && out[0] == 'A' && out[1] == 'B' && out[2] == 0x1f && out[3] == 0x7f;
+
+  esc_hi := [3]u8.[0x1b, 0x7f, 'Q'];
+  n4b := sanitize_term_bytes(esc_hi[..], out[..]);
+  #assert n4b == 2 && out[0] == 0x7f && out[1] == 'Q';
+
+  // 5. Raw C1 & UTF-8 C1 (including split 0xC2 across chunk boundaries and tight dst bounds!)
+  raw_a0 := [1]u8.[0xa0];
+  #assert sanitize_term_bytes(raw_a0[..], out[..]) == 1 && out[0] == 0xa0;
+
+  c1_empty_csi := [3]u8.[0x9b, 'm', 'Q'];
+  #assert sanitize_term_bytes(c1_empty_csi[..], out[..]) == 1 && out[0] == 'Q';
+
+  c1_empty_osc := [4]u8.['P', 0x9d, 0x07, 'Q'];
+  #assert sanitize_term_bytes(c1_empty_osc[..], out[..]) == 2 && out[0] == 'P' && out[1] == 'Q';
+
+  // Ensure utf8_rem is cleared on 0x9d / 0xc2 0x9d / ESC ] entry even if previous unclosed OSC ended mid-UTF8
+  st_dirty: [1] TermSanitizeState;
+  st_dirty[0] = TermSanitizeState.{mode = TermSanitizeMode.Normal, utf8_rem = 2};
+  raw_osc_9c := [4]u8.[0x9d, 0x9c, 'R', '1'];
+  #assert cast(string) out[0..<sanitize_term_bytes_stream(st_dirty[..], raw_osc_9c[..], out[..], true)] == "R1";
+  st_dirty[0] = TermSanitizeState.{mode = TermSanitizeMode.Normal, utf8_rem = 2};
+  u8_osc_9c := [5]u8.[0xc2, 0x9d, 0x9c, 'R', '2'];
+  #assert cast(string) out[0..<sanitize_term_bytes_stream(st_dirty[..], u8_osc_9c[..], out[..], true)] == "R2";
+  st_dirty[0] = TermSanitizeState.{mode = TermSanitizeMode.Normal, utf8_rem = 2};
+  esc_osc_9c := [5]u8.[0x1b, ']', 0x9c, 'R', '3'];
+  #assert cast(string) out[0..<sanitize_term_bytes_stream(st_dirty[..], esc_osc_9c[..], out[..], true)] == "R3";
+
+  utf8_c1_eof := [2]u8.[0xc2, 0x80];
+  #assert sanitize_term_bytes(utf8_c1_eof[..], out[..]) == 0;
+
+  utf8_nbsp := [3]u8.[0xc2, 0xa0, 'K'];
+  utf8_c2_bf := [2]u8.[0xc2, 0xbf];
+  utf8_c2_c0 := [2]u8.[0xc2, 0xc0];
+  utf8_c2_7f := [2]u8.[0xc2, 0x7f];
+  #assert sanitize_term_bytes(utf8_nbsp[..], out[..]) == 3 && out[0] == 0xc2 && out[1] == 0xa0 && out[2] == 'K';
+  #assert sanitize_term_bytes(utf8_c2_bf[..], out[..]) == 2 && out[0] == 0xc2 && out[1] == 0xbf;
+  #assert sanitize_term_bytes(utf8_c2_c0[..], out[..]) == 2 && out[0] == 0xc2 && out[1] == 0xc0;
+  #assert sanitize_term_bytes(utf8_c2_7f[..], out[..]) == 2 && out[0] == 0xc2 && out[1] == 0x7f;
+
+  // Tight dst bounds on C2Lead (0xc2 0xa0 needs 2 bytes; 0xc2 + 'A' or lone 0xc2 at EOF needs 1 byte)
+  tight0_b: [1]u8;
+  tight0 := tight0_b[0..<0];
+  tight1: [1]u8;
+  tight2: [2]u8;
+  #assert sanitize_term_bytes(utf8_nbsp[0..<2], tight1[..]) == 0;
+  #assert sanitize_term_bytes(utf8_nbsp[0..<2], tight2[..]) == 2 && tight2[0] == 0xc2 && tight2[1] == 0xa0;
+  #assert sanitize_term_bytes(utf8_c2_7f[..], tight0) == 0;
+  #assert sanitize_term_bytes(utf8_c2_7f[..], tight1[..]) == 1 && tight1[0] == 0xc2;
+
+  lone_c2 := [1]u8.[0xc2];
+  #assert sanitize_term_bytes(lone_c2[..], tight0) == 0;
+  out[0] = 0x55;
+  #assert sanitize_term_bytes(lone_c2[..], out[..]) == 1 && out[0] == 0xc2;
+  out[0] = 0x55;
+  st_eof: [1] TermSanitizeState;
+  #assert sanitize_term_bytes_stream(st_eof[..], lone_c2[..], out[..], true) == 1 && out[0] == 0xc2 && st_eof[0].mode == TermSanitizeMode.Normal;
+
+  // Split 0xC2 across two streaming chunks (both C1 0x9b and NBSP 0xa0)
+  st_c2: [1] TermSanitizeState;
+  tail_9b := [4]u8.[0x9b, '2', 'J', 'Z'];
+  #assert sanitize_term_bytes_stream(st_c2[..], lone_c2[..], out[..], false) == 0 && st_c2[0].mode == TermSanitizeMode.C2Lead;
+  #assert sanitize_term_bytes_stream(st_c2[..], tail_9b[..], out[..], true) == 1 && out[0] == 'Z' && st_c2[0].mode == TermSanitizeMode.Normal;
+
+  c1_mix := [22]u8.[
+    0x80, 'a', 0x9f, 'b',
+    0x9b, '3', '1', 'm', 'c',
+    0x9d, '5', '2', 0x07, 'd',
+    0xc2, 0x9b, 'A', 'e',
+    0xc2, 0x9d, 'x', 0x07
+  ];
+  n5 := sanitize_term_bytes(c1_mix[..], out[..]);
+  #assert cast(string) out[0..<n5] == "abcde";
+
+  utf8_c1_other := [6]u8.[0xc2, 0x80, 'x', 0xc2, 0x9f, 'y'];
+  n5b := sanitize_term_bytes(utf8_c1_other[..], out[..]);
+  #assert cast(string) out[0..<n5b] == "xy";
+
+  // 6. Multi-byte UTF-8 preserved and never split when dst is tight
+  em := [4]u8.['a', 0xe2, 0x80, 0x94];
+  tight3: [3]u8;
+  tight4: [4]u8;
+  #assert sanitize_term_bytes(em[..], tight3[..]) == 1 && tight3[0] == 'a';
+  #assert sanitize_term_bytes(em[..], tight4[..]) == 4 && tight4[1] == 0xe2 && tight4[3] == 0x94;
+
+  // ST edge cases: lone ESC at end of OSC, ESC followed by non-backslash, 0xc2 at end of OSC
+  st_edge1 := [5]u8.[0x1b, ']', 'a', 0x1b, 'x'];
+  st_edge2 := [3]u8.[0x1b, ']', 0x1b];
+  st_edge3 := [3]u8.[0x1b, ']', 0xc2];
+  #assert sanitize_term_bytes(st_edge1[..], out[..]) == 0;
+  #assert sanitize_term_bytes(st_edge2[..], out[..]) == 0;
+  #assert sanitize_term_bytes(st_edge3[..], out[..]) == 0;
+}
+
+#test "host-provenance SIGWINCH and focus branding rejects untrusted PTY spoofs" #budget(heap_allocs = 0, stack_bytes = 262144) {
+  secret: u64 = 0x9e3779b97f4a7c15;
+  rz := term_tag_host_resize(secret, 120, 36);
+  #assert rz.kind == TermControlKind.ResizeWinch && rz.origin == TermEventOrigin.HostSignal;
+  #assert rz.cols == 120 && rz.rows == 36 && rz.focused;
+  #assert term_admit_control_event(rz, secret);
+  #assert term_admit_control_event(term_tag_host_resize(1, 80, 24), 1);
+  #assert !term_admit_control_event(term_tag_host_resize(0, 80, 24), 0);
+  #assert !term_admit_control_event(rz, 0);
+  #assert !term_admit_control_event(rz, secret + 1);
+
+  // Viewport bounds on ResizeWinch
+  #assert term_admit_control_event(term_tag_host_resize(secret, 1, 1), secret);
+  #assert term_admit_control_event(term_tag_host_resize(secret, TERM_MAX_VIEWPORT_COLS, TERM_MAX_VIEWPORT_ROWS), secret);
+  #assert !term_admit_control_event(term_tag_host_resize(secret, 0, 36), secret);
+  #assert !term_admit_control_event(term_tag_host_resize(secret, 120, 0), secret);
+  #assert !term_admit_control_event(term_tag_host_resize(secret, TERM_MAX_VIEWPORT_COLS + 1, 36), secret);
+  #assert !term_admit_control_event(term_tag_host_resize(secret, 120, TERM_MAX_VIEWPORT_ROWS + 1), secret);
+
+  // Spoofed resize from StdinParser or UntrustedPty must fail closed
+  spoof_stdin := TermHostEvent.{ kind = TermControlKind.ResizeWinch, origin = TermEventOrigin.StdinParser, host_cookie = secret, cols = 80, rows = 24, focused = true };
+  spoof_pty   := TermHostEvent.{ kind = TermControlKind.ResizeWinch, origin = TermEventOrigin.UntrustedPty, host_cookie = secret, cols = 80, rows = 24, focused = true };
+  #assert !term_admit_control_event(spoof_stdin, secret);
+  #assert !term_admit_control_event(spoof_pty, secret);
+
+  // Focus & SignalStop require HostSignal + exact cookie
+  foc_in  := term_tag_host_focus(secret, true);
+  foc_out := term_tag_host_focus(secret, false);
+  #assert foc_in.focused && !foc_out.focused && foc_in.cols == 0 && foc_in.rows == 0;
+  #assert term_admit_control_event(foc_in, secret) && term_admit_control_event(foc_out, secret);
+  #assert !term_admit_control_event(foc_in, secret ^ 1);
+  spoof_foc := TermHostEvent.{ kind = TermControlKind.FocusChange, origin = TermEventOrigin.StdinParser, host_cookie = secret, cols = 0, rows = 0, focused = true };
+  #assert !term_admit_control_event(spoof_foc, secret);
+
+  sig_ev := TermHostEvent.{ kind = TermControlKind.SignalStop, origin = TermEventOrigin.HostSignal, host_cookie = secret, cols = 0, rows = 0, focused = false };
+  sig_bad := TermHostEvent.{ kind = TermControlKind.SignalStop, origin = TermEventOrigin.StdinParser, host_cookie = secret, cols = 0, rows = 0, focused = false };
+  #assert term_admit_control_event(sig_ev, secret) && !term_admit_control_event(sig_ev, secret + 2) && !term_admit_control_event(sig_bad, secret);
+
+  // KeyInput / PasteChunk require StdinParser + exact cookie (rejected from HostSignal or UntrustedPty)
+  key_ok := TermHostEvent.{ kind = TermControlKind.KeyInput, origin = TermEventOrigin.StdinParser, host_cookie = secret, cols = 0, rows = 0, focused = true };
+  key_pty := TermHostEvent.{ kind = TermControlKind.KeyInput, origin = TermEventOrigin.UntrustedPty, host_cookie = secret, cols = 0, rows = 0, focused = true };
+  key_host := TermHostEvent.{ kind = TermControlKind.KeyInput, origin = TermEventOrigin.HostSignal, host_cookie = secret, cols = 0, rows = 0, focused = true };
+  key_bad_ck := TermHostEvent.{ kind = TermControlKind.PasteChunk, origin = TermEventOrigin.StdinParser, host_cookie = secret + 1, cols = 0, rows = 0, focused = true };
+  paste_ok := TermHostEvent.{ kind = TermControlKind.PasteChunk, origin = TermEventOrigin.StdinParser, host_cookie = secret, cols = 0, rows = 0, focused = true };
+  #assert term_admit_control_event(key_ok, secret) && term_admit_control_event(paste_ok, secret);
+  #assert !term_admit_control_event(key_pty, secret) && !term_admit_control_event(key_host, secret) && !term_admit_control_event(key_bad_ck, secret);
+}

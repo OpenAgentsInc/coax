@@ -1,0 +1,441 @@
+// Canonical single-source GPU shader prelude for Coalesce & Coax 3D UI.
+// Matches exact struct/intrinsic names lowered by `lib/compiler/emit/shader-tree.coax`
+// (`coax spirv`, `coax wgsl`, `coax metal`) while providing pure CPU reference
+// implementations so every `.coax` shader passes `coax test` / `#forall` on CPU.
+//
+// Hard Rule (E0707): Never put `bool` fields inside GPU buffer/varying structs;
+// always use `u32` or `f32`.
+
+V2 :: struct {
+  x: f32;
+  y: f32;
+}
+
+V3 :: struct {
+  x: f32;
+  y: f32;
+  z: f32;
+}
+
+V4 :: struct {
+  x: f32;
+  y: f32;
+  z: f32;
+  w: f32;
+}
+
+Tex2D :: struct {
+  id: u32;
+}
+
+Tex2DArray :: struct {
+  id: u32;
+}
+
+TexDepth :: struct {
+  id: u32;
+}
+
+Sampler :: struct {
+  id: u32;
+}
+
+SamplerCompare :: struct {
+  id: u32;
+}
+
+// ---- Vector constructors & hardware-recognized dot products ----
+
+v2 :: (x: f32, y: f32) -> V2 #pure {
+  return V2.{ x = x, y = y };
+}
+
+v3 :: (x: f32, y: f32, z: f32) -> V3 #pure {
+  return V3.{ x = x, y = y, z = z };
+}
+
+v4 :: (x: f32, y: f32, z: f32, w: f32) -> V4 #pure {
+  return V4.{ x = x, y = y, z = z, w = w };
+}
+
+v2_splat :: (s: f32) -> V2 #pure {
+  return V2.{ x = s, y = s };
+}
+
+v3_splat :: (s: f32) -> V3 #pure {
+  return V3.{ x = s, y = s, z = s };
+}
+
+v4_splat :: (s: f32) -> V4 #pure {
+  return V4.{ x = s, y = s, z = s, w = s };
+}
+
+// `dot2`, `dot3`, and `dot4` are recognized by `wgsl.coax` and `metal-shader.coax`
+// (`wg_is_dot`) and lowered directly to hardware `dot(a, b)`.
+dot2 :: (a: V2, b: V2) -> f32 #pure {
+  return a.x * b.x + a.y * b.y;
+}
+
+dot3 :: (a: V3, b: V3) -> f32 #pure {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+dot4 :: (a: V4, b: V4) -> f32 #pure {
+  return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+// ---- Pure portable scalar & vector math helpers ----
+
+min_f32 :: (a: f32, b: f32) -> f32 #pure {
+  return ifx a < b then a else b;
+}
+
+max_f32 :: (a: f32, b: f32) -> f32 #pure {
+  return ifx a > b then a else b;
+}
+
+clamp_f32 :: (x: f32, lo: f32, hi: f32) -> f32 #pure {
+  return min_f32(max_f32(x, lo), hi);
+}
+
+saturate_f32 :: (x: f32) -> f32 #pure {
+  return clamp_f32(x, 0.0, 1.0);
+}
+
+lerp_f32 :: (a: f32, b: f32, t: f32) -> f32 #pure {
+  return a + (b - a) * t;
+}
+
+smoothstep_f32 :: (edge0: f32, edge1: f32, x: f32) -> f32 #pure {
+  denom := edge1 - edge0;
+  t := ifx denom == 0.0 then 0.0 else saturate_f32((x - edge0) / denom);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+v2_add :: (a: V2, b: V2) -> V2 #pure {
+  return V2.{ x = a.x + b.x, y = a.y + b.y };
+}
+
+v2_sub :: (a: V2, b: V2) -> V2 #pure {
+  return V2.{ x = a.x - b.x, y = a.y - b.y };
+}
+
+v2_mul :: (a: V2, b: V2) -> V2 #pure {
+  return V2.{ x = a.x * b.x, y = a.y * b.y };
+}
+
+v2_scale :: (a: V2, s: f32) -> V2 #pure {
+  return V2.{ x = a.x * s, y = a.y * s };
+}
+
+v2_lerp :: (a: V2, b: V2, t: f32) -> V2 #pure {
+  return V2.{ x = lerp_f32(a.x, b.x, t), y = lerp_f32(a.y, b.y, t) };
+}
+
+v2_len :: (a: V2) -> f32 #pure {
+  return sqrt(dot2(a, a));
+}
+
+v3_add :: (a: V3, b: V3) -> V3 #pure {
+  return V3.{ x = a.x + b.x, y = a.y + b.y, z = a.z + b.z };
+}
+
+v3_sub :: (a: V3, b: V3) -> V3 #pure {
+  return V3.{ x = a.x - b.x, y = a.y - b.y, z = a.z - b.z };
+}
+
+v3_mul :: (a: V3, b: V3) -> V3 #pure {
+  return V3.{ x = a.x * b.x, y = a.y * b.y, z = a.z * b.z };
+}
+
+v3_scale :: (a: V3, s: f32) -> V3 #pure {
+  return V3.{ x = a.x * s, y = a.y * s, z = a.z * s };
+}
+
+v3_lerp :: (a: V3, b: V3, t: f32) -> V3 #pure {
+  return V3.{
+    x = lerp_f32(a.x, b.x, t),
+    y = lerp_f32(a.y, b.y, t),
+    z = lerp_f32(a.z, b.z, t)
+  };
+}
+
+v3_cross :: (a: V3, b: V3) -> V3 #pure {
+  return V3.{
+    x = a.y * b.z - a.z * b.y,
+    y = a.z * b.x - a.x * b.z,
+    z = a.x * b.y - a.y * b.x
+  };
+}
+
+v3_len :: (a: V3) -> f32 #pure {
+  return sqrt(dot3(a, a));
+}
+
+v3_norm :: (a: V3) -> V3 #pure {
+  mag := v3_len(a);
+  if mag <= 0.0000001 {
+    return V3.{ x = 0.0, y = 0.0, z = 0.0 };
+  }
+  inv := 1.0 / mag;
+  return v3_scale(a, inv);
+}
+
+v4_add :: (a: V4, b: V4) -> V4 #pure {
+  return V4.{ x = a.x + b.x, y = a.y + b.y, z = a.z + b.z, w = a.w + b.w };
+}
+
+v4_sub :: (a: V4, b: V4) -> V4 #pure {
+  return V4.{ x = a.x - b.x, y = a.y - b.y, z = a.z - b.z, w = a.w - b.w };
+}
+
+v4_mul :: (a: V4, b: V4) -> V4 #pure {
+  return V4.{ x = a.x * b.x, y = a.y * b.y, z = a.z * b.z, w = a.w * b.w };
+}
+
+v4_scale :: (a: V4, s: f32) -> V4 #pure {
+  return V4.{ x = a.x * s, y = a.y * s, z = a.z * s, w = a.w * s };
+}
+
+v4_lerp :: (a: V4, b: V4, t: f32) -> V4 #pure {
+  return V4.{
+    x = lerp_f32(a.x, b.x, t),
+    y = lerp_f32(a.y, b.y, t),
+    z = lerp_f32(a.z, b.z, t),
+    w = lerp_f32(a.w, b.w, t)
+  };
+}
+
+// ---- GPU shader intrinsics (`SHT_gpu_intrinsic` ids 1..21 + dimension aliases) ----
+
+// 1: Fragment kill (`OpKill` / `discard` / `discard_fragment()`).
+gpu_discard :: () #pure {
+}
+
+// 2: Implicit-LOD 2D texture sample (fragment).
+gpu_sample :: (tex: Tex2D, smp: Sampler, uv: V2) -> V4 #pure {
+  _ = tex;
+  _ = smp;
+  return V4.{ x = saturate_f32(uv.x), y = saturate_f32(uv.y), z = 0.0, w = 1.0 };
+}
+
+// 3: Explicit-LOD 2D texture sample.
+gpu_sample_level :: (tex: Tex2D, smp: Sampler, uv: V2, lod: f32) -> V4 #pure {
+  _ = tex;
+  _ = smp;
+  _ = lod;
+  return V4.{ x = saturate_f32(uv.x), y = saturate_f32(uv.y), z = 0.0, w = 1.0 };
+}
+
+// Helper for 2D bias sampling (`wgsl-coax` compatibility; lowers via `gpu_sample_level`).
+gpu_sample_bias :: (tex: Tex2D, smp: Sampler, uv: V2, bias: f32) -> V4 #pure {
+  return gpu_sample_level(tex, smp, uv, bias);
+}
+
+// 4: Implicit-LOD 2D array texture sample (fragment).
+gpu_sample_layer :: (tex: Tex2DArray, smp: Sampler, uv: V2, layer: s32) -> V4 #pure {
+  _ = tex;
+  _ = smp;
+  _ = layer;
+  return V4.{ x = saturate_f32(uv.x), y = saturate_f32(uv.y), z = 0.0, w = 1.0 };
+}
+
+// 5: Explicit-LOD 2D array texture sample.
+gpu_sample_layer_level :: (tex: Tex2DArray, smp: Sampler, uv: V2, layer: s32, lod: f32) -> V4 #pure {
+  _ = tex;
+  _ = smp;
+  _ = layer;
+  _ = lod;
+  return V4.{ x = saturate_f32(uv.x), y = saturate_f32(uv.y), z = 0.0, w = 1.0 };
+}
+
+// 6: Bias-adjusted 2D array texture sample (fragment).
+gpu_sample_layer_bias :: (tex: Tex2DArray, smp: Sampler, uv: V2, layer: s32, bias: f32) -> V4 #pure {
+  _ = tex;
+  _ = smp;
+  _ = layer;
+  _ = bias;
+  return V4.{ x = saturate_f32(uv.x), y = saturate_f32(uv.y), z = 0.0, w = 1.0 };
+}
+
+// 7: Unfiltered integer-coordinate texel fetch.
+gpu_load :: (tex: Tex2D, x: s32, y: s32, lod: s32) -> V4 #pure {
+  _ = tex;
+  _ = x;
+  _ = y;
+  _ = lod;
+  return V4.{ x = 0.0, y = 0.0, z = 0.0, w = 1.0 };
+}
+
+// 8: Unfiltered integer-coordinate depth fetch.
+gpu_load_depth :: (tex: TexDepth, x: s32, y: s32, lod: s32) -> f32 #pure {
+  _ = tex;
+  _ = x;
+  _ = y;
+  _ = lod;
+  return 1.0;
+}
+
+// 9: Depth comparison sample at level 0.
+gpu_compare :: (tex: TexDepth, smp: SamplerCompare, uv: V2, ref: f32) -> f32 #pure {
+  _ = tex;
+  _ = smp;
+  _ = uv;
+  return ifx ref <= 1.0 then 1.0 else 0.0;
+}
+
+// 10 & 11: Base-level texture dimension queries (plus depth/array typed aliases).
+gpu_width :: (tex: Tex2D) -> u32 #pure {
+  _ = tex;
+  return 1;
+}
+
+gpu_height :: (tex: Tex2D) -> u32 #pure {
+  _ = tex;
+  return 1;
+}
+
+gpu_depth_width :: (tex: TexDepth) -> u32 #pure {
+  _ = tex;
+  return 1;
+}
+
+gpu_depth_height :: (tex: TexDepth) -> u32 #pure {
+  _ = tex;
+  return 1;
+}
+
+gpu_layer_width :: (tex: Tex2DArray) -> u32 #pure {
+  _ = tex;
+  return 1;
+}
+
+gpu_layer_height :: (tex: Tex2DArray) -> u32 #pure {
+  _ = tex;
+  return 1;
+}
+
+// 12..14: Generic fragment screen-space derivatives (zero in scalar CPU lane).
+gpu_dpdx :: (v: f32) -> f32 #pure {
+  _ = v;
+  return 0.0;
+}
+
+gpu_dpdy :: (v: f32) -> f32 #pure {
+  _ = v;
+  return 0.0;
+}
+
+gpu_fwidth :: (v: f32) -> f32 #pure {
+  _ = v;
+  return 0.0;
+}
+
+// 15..17: Explicit fine fragment derivatives (tree v3; zero in scalar CPU lane).
+gpu_dpdx_fine :: (v: f32) -> f32 #pure {
+  _ = v;
+  return 0.0;
+}
+
+gpu_dpdy_fine :: (v: f32) -> f32 #pure {
+  _ = v;
+  return 0.0;
+}
+
+gpu_fwidth_fine :: (v: f32) -> f32 #pure {
+  _ = v;
+  return 0.0;
+}
+
+// 18: Helper invocation demotion (`OpDemoteToHelperInvocationEXT` / `discard` / `discard_fragment()`).
+gpu_demote_helper :: () #pure {
+}
+
+// 19..21: Compute storage-buffer u32 atomics returning the prior element value.
+gpu_atomic_add :: (buf: [] u32, idx: int, val: u32) -> u32 #effects(reads, writes, traps) {
+  old := buf[idx];
+  buf[idx] = add_wrap(old, val);
+  return old;
+}
+
+gpu_atomic_max :: (buf: [] u32, idx: int, val: u32) -> u32 #effects(reads, writes, traps) {
+  old := buf[idx];
+  if val > old {
+    buf[idx] = val;
+  }
+  return old;
+}
+
+gpu_atomic_min :: (buf: [] u32, idx: int, val: u32) -> u32 #effects(reads, writes, traps) {
+  old := buf[idx];
+  if val < old {
+    buf[idx] = val;
+  }
+  return old;
+}
+
+// ---- CPU reference verification ----
+
+#test "shader prelude types have portable C/WGSL/SPIR-V/Metal sizes and zero bool fields" {
+  #assert size_of(V2) == 8;
+  #assert size_of(V3) == 12;
+  #assert size_of(V4) == 16;
+  #assert size_of(Tex2D) == 4;
+  #assert size_of(Tex2DArray) == 4;
+  #assert size_of(TexDepth) == 4;
+  #assert size_of(Sampler) == 4;
+  #assert size_of(SamplerCompare) == 4;
+}
+
+#test "vector constructors, dot products, and math helpers evaluate deterministically on CPU" {
+  a2 := v2(3.0, 4.0);
+  b2 := v2_splat(2.0);
+  #assert dot2(a2, b2) == 14.0;
+  #assert v2_len(a2) == 5.0;
+  #assert v2_lerp(v2(0.0, 10.0), v2(10.0, 20.0), 0.25).x == 2.5;
+
+  a3 := v3(1.0, 0.0, 0.0);
+  b3 := v3(0.0, 1.0, 0.0);
+  c3 := v3_cross(a3, b3);
+  #assert c3.x == 0.0 && c3.y == 0.0 && c3.z == 1.0;
+  #assert dot3(c3, v3_norm(v3(0.0, 0.0, 5.0))) == 1.0;
+
+  a4 := v4(1.0, 2.0, 3.0, 4.0);
+  #assert dot4(a4, v4_splat(1.0)) == 10.0;
+  #assert smoothstep_f32(0.0, 1.0, 0.5) == 0.5;
+  #assert clamp_f32(-2.0, 0.0, 1.0) == 0.0 && clamp_f32(2.0, 0.0, 1.0) == 1.0;
+}
+
+#test "GPU texture, derivative, control, and atomic intrinsics evaluate cleanly on CPU" {
+  t2 := Tex2D.{ id = 1 };
+  ta := Tex2DArray.{ id = 2 };
+  td := TexDepth.{ id = 3 };
+  sp := Sampler.{ id = 0 };
+  sc := SamplerCompare.{ id = 0 };
+
+  gpu_discard();
+  gpu_demote_helper();
+
+  s0 := gpu_sample(t2, sp, v2(0.25, 0.75));
+  s1 := gpu_sample_level(t2, sp, v2(0.5, 0.5), 0.0);
+  s2 := gpu_sample_layer(ta, sp, v2(0.5, 0.5), 0);
+  s3 := gpu_sample_layer_level(ta, sp, v2(0.5, 0.5), 1, 0.0);
+  s4 := gpu_sample_layer_bias(ta, sp, v2(0.5, 0.5), 1, 0.5);
+  ld := gpu_load(t2, 0, 0, 0);
+  #assert s0.x == 0.25 && s0.y == 0.75 && s0.w == 1.0;
+  #assert s1.w == 1.0 && s2.w == 1.0 && s3.w == 1.0 && s4.w == 1.0 && ld.w == 1.0;
+  #assert gpu_load_depth(td, 0, 0, 0) == 1.0;
+  #assert gpu_compare(td, sc, v2(0.5, 0.5), 0.5) == 1.0;
+
+  #assert gpu_width(t2) == 1 && gpu_height(t2) == 1;
+  #assert gpu_depth_width(td) == 1 && gpu_depth_height(td) == 1;
+  #assert gpu_layer_width(ta) == 1 && gpu_layer_height(ta) == 1;
+
+  #assert gpu_dpdx(1.0) == 0.0 && gpu_dpdy(1.0) == 0.0 && gpu_fwidth(1.0) == 0.0;
+  #assert gpu_dpdx_fine(1.0) == 0.0 && gpu_dpdy_fine(1.0) == 0.0 && gpu_fwidth_fine(1.0) == 0.0;
+
+  words := [3]u32.[10, 20, 30];
+  #assert gpu_atomic_add(words[..], 0, 5) == 10 && words[0] == 15;
+  #assert gpu_atomic_max(words[..], 1, 25) == 20 && words[1] == 25;
+  #assert gpu_atomic_min(words[..], 2, 12) == 30 && words[2] == 12;
+}

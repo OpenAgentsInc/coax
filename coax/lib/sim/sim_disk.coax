@@ -1,0 +1,462 @@
+// Deterministic sector/frame torn-write & power-cut crash simulator (#15078).
+// Proves that sealed .coax-store "CXST01" packfiles + untrusted .idx hints detect
+// every partial 64-byte sector, truncated trailing frame, or torn payload byte
+// without admitting unverified cache hits.
+#module "coax.sim.disk";
+#load "../compiler/cache/store.coax";
+#authority;
+
+SIM_DISK_SECTOR_BYTES :: 64;
+SIM_DISK_SECTORS      :: 32;
+SIM_DISK_BYTES        :: 2048; // 32 * 64
+SIM_FRAME_HEADER_BYTES :: 12;  // [magic: u32, payload_len: u32, fnv1a32: u32]
+SIM_FRAME_MAGIC       :: cast(u32) 0x54535843; // "CXST" little-endian
+
+SimDiskStatus :: enum u8 {
+  ok = 0;
+  bad_arg = 1;
+  out_of_space = 2;
+  corrupt_magic = 3;
+  truncated_frame = 4;
+  checksum_mismatch = 5;
+}
+
+SimDisk :: struct {
+  initialized: bool;
+  durable_len: int;
+  staged_len: int;
+  dirty_mask: u32;
+  fsync_count: u32;
+  crash_count: u32;
+  durable: [SIM_DISK_BYTES] u8;
+  staged: [SIM_DISK_BYTES] u8;
+}
+
+SimScanReport :: struct {
+  status: SimDiskStatus;
+  valid_frames: int;
+  valid_bytes: int;
+  had_torn_tail: bool;
+}
+
+sim_fnv1a32 :: (bytes: [] const u8) -> u32 #effects(reads, traps) {
+  h: u32 = 2166136261;
+  for i: 0..<bytes.count {
+    prod := cast(u64) (h ^ cast(u32) bytes[i]) * 16777619;
+    h = cast,trunc(u32) prod;
+  }
+  return h;
+}
+
+sim_put_u32_le :: (dst: [] u8, off: int, val: u32) #effects(writes, traps) {
+  dst[off]     = cast,trunc(u8) val;
+  dst[off + 1] = cast,trunc(u8) (val >> 8);
+  dst[off + 2] = cast,trunc(u8) (val >> 16);
+  dst[off + 3] = cast,trunc(u8) (val >> 24);
+}
+
+sim_get_u32_le :: (src: [] const u8, off: int) -> u32 #effects(reads, traps) {
+  return cast(u32) src[off]
+       | (cast(u32) src[off + 1] << 8)
+       | (cast(u32) src[off + 2] << 16)
+       | (cast(u32) src[off + 3] << 24);
+}
+
+sim_disk_valid :: (disk: [] const SimDisk) -> bool #effects(reads, traps) {
+  return disk.count == 1 && disk[0].initialized;
+}
+
+sim_disk_init :: (disk: [] SimDisk) -> SimDiskStatus #effects(writes, traps) {
+  if disk.count != 1 { return SimDiskStatus.bad_arg; }
+  disk[0] = SimDisk.{initialized = true};
+  return SimDiskStatus.ok;
+}
+
+// Appends one framed CXST record into volatile OS page cache (`staged`) and marks
+// touched 64-byte sectors in `dirty_mask`. Not crash-durable until `sim_disk_fsync`.
+sim_disk_append_frame :: (disk: [] SimDisk, payload: [] const u8) -> SimDiskStatus #effects(reads, writes, traps) {
+  if !sim_disk_valid(disk) { return SimDiskStatus.bad_arg; }
+  need := SIM_FRAME_HEADER_BYTES + payload.count;
+  start := disk[0].staged_len;
+  if need > SIM_DISK_BYTES - start { return SimDiskStatus.out_of_space; }
+
+  digest := sim_fnv1a32(payload);
+  sim_put_u32_le(disk[0].staged[..], start, SIM_FRAME_MAGIC);
+  sim_put_u32_le(disk[0].staged[..], start + 4, cast(u32) payload.count);
+  sim_put_u32_le(disk[0].staged[..], start + 8, digest);
+  for i: 0..<payload.count {
+    disk[0].staged[start + SIM_FRAME_HEADER_BYTES + i] = payload[i];
+  }
+  end_pos := start + need;
+  disk[0].staged_len = end_pos;
+
+  first_sec := start / SIM_DISK_SECTOR_BYTES;
+  last_sec := (end_pos - 1) / SIM_DISK_SECTOR_BYTES;
+  for sec: first_sec..<last_sec + 1 {
+    disk[0].dirty_mask |= (cast(u32) 1 << cast(u32) sec);
+  }
+  return SimDiskStatus.ok;
+}
+
+// Stages a full packfile image (e.g. sealed "CXST01" pack.cxst) into the OS page cache
+// (`staged`), marking every modified 64-byte sector in `dirty_mask`.
+sim_disk_stage_image :: (disk: [] SimDisk, image: [] const u8) -> SimDiskStatus #effects(reads, writes, traps) {
+  if !sim_disk_valid(disk) { return SimDiskStatus.bad_arg; }
+  if image.count > SIM_DISK_BYTES { return SimDiskStatus.out_of_space; }
+  prev_len := disk[0].durable_len;
+  for i: 0..<image.count {
+    sec := i / SIM_DISK_SECTOR_BYTES;
+    if i >= prev_len || disk[0].durable[i] != image[i] {
+      disk[0].dirty_mask |= (cast(u32) 1 << cast(u32) sec);
+    }
+    disk[0].staged[i] = image[i];
+  }
+  disk[0].staged_len = image.count;
+  return SimDiskStatus.ok;
+}
+
+sim_disk_fsync :: (disk: [] SimDisk) -> SimDiskStatus #effects(reads, writes, traps) {
+  if !sim_disk_valid(disk) { return SimDiskStatus.bad_arg; }
+  n := disk[0].staged_len;
+  for i: 0..<n { disk[0].durable[i] = disk[0].staged[i]; }
+  disk[0].durable_len = n;
+  disk[0].dirty_mask = 0;
+  disk[0].fsync_count = add_sat(disk[0].fsync_count, cast(u32) 1);
+  return SimDiskStatus.ok;
+}
+
+// Deterministic power-cut crash simulator:
+// - Flushes the first `flush_dirty_sectors` dirty sectors completely to `durable`,
+// - Writes `tear_bytes` (`0..<SIM_DISK_SECTOR_BYTES`) of the very next dirty sector
+//   (leaving the rest of that sector with old/zero media bytes -> genuine torn sector!),
+// - Discards all remaining unfsynced staged writes and restores `staged = durable`.
+sim_disk_power_cut :: (disk: [] SimDisk, flush_dirty_sectors: int, tear_bytes: int) -> SimDiskStatus #effects(reads, writes, traps) {
+  if !sim_disk_valid(disk) || flush_dirty_sectors < 0 || tear_bytes < 0 || tear_bytes >= SIM_DISK_SECTOR_BYTES {
+    return SimDiskStatus.bad_arg;
+  }
+  old_durable := disk[0].durable_len;
+  seen_dirty := 0;
+  new_len := old_durable;
+
+  for sec: 0..<SIM_DISK_SECTORS {
+    bit := cast(u32) 1 << cast(u32) sec;
+    if (disk[0].dirty_mask & bit) == 0 { continue; }
+    sec_start := sec * SIM_DISK_SECTOR_BYTES;
+    sec_avail := disk[0].staged_len - sec_start;
+    sec_valid := ifx sec_avail < SIM_DISK_SECTOR_BYTES then sec_avail else SIM_DISK_SECTOR_BYTES; // mutant: equivalent (at sec_avail == 64 both branches yield 64)
+
+    if seen_dirty < flush_dirty_sectors {
+      for b: 0..<sec_valid {
+        disk[0].durable[sec_start + b] = disk[0].staged[sec_start + b];
+      }
+      if sec_start + sec_valid > new_len { new_len = sec_start + sec_valid; } // mutant: equivalent (at equal lengths assigning new_len is an identity)
+    } else if seen_dirty == flush_dirty_sectors && tear_bytes > 0 {
+      // Torn sector write: bytes already durable (< old_durable) remain intact on media;
+      // up to `tear_bytes` of newly staged bytes in this sector reach media and the rest tear to 0.
+      unflushed_off := ifx old_durable > sec_start then old_durable - sec_start else 0; // mutant: equivalent (at old_durable == sec_start, old_durable - sec_start == 0)
+      unflushed_end := ifx unflushed_off + tear_bytes < sec_valid then unflushed_off + tear_bytes else sec_valid; // mutant: equivalent (at exact end both branches yield sec_valid)
+      for b: unflushed_off..<unflushed_end {
+        disk[0].durable[sec_start + b] = disk[0].staged[sec_start + b];
+      }
+      for b: unflushed_end..<sec_valid {
+        disk[0].durable[sec_start + b] = 0;
+      }
+      if sec_start + sec_valid > new_len { new_len = sec_start + sec_valid; } // mutant: equivalent (at equal lengths assigning new_len is an identity)
+    }
+    seen_dirty += 1;
+  }
+
+  disk[0].durable_len = new_len;
+  disk[0].staged_len = new_len;
+  for i: 0..<new_len { disk[0].staged[i] = disk[0].durable[i]; }
+  disk[0].dirty_mask = 0;
+  disk[0].crash_count = add_sat(disk[0].crash_count, cast(u32) 1);
+  return SimDiskStatus.ok;
+}
+
+sim_disk_verify_durable :: (disk: [] const SimDisk) -> SimScanReport #effects(reads, traps) {
+  if !sim_disk_valid(disk) {
+    return SimScanReport.{status = SimDiskStatus.bad_arg};
+  }
+  return sim_disk_verify_frames(disk[0].durable[0..<disk[0].durable_len]);
+}
+
+// Scans a durable byte slice and verifies every CXST frame header + FNV-1a digest.
+// Stops at the first torn/corrupted trailing frame and returns the verified prefix.
+sim_disk_verify_frames :: (raw: [] const u8) -> SimScanReport #effects(reads, traps) {
+  pos := 0;
+  frames := 0;
+  while pos < raw.count {
+    if raw.count - pos < SIM_FRAME_HEADER_BYTES {
+      return SimScanReport.{
+        status = SimDiskStatus.truncated_frame,
+        valid_frames = frames,
+        valid_bytes = pos,
+        had_torn_tail = true,
+      };
+    }
+    magic := sim_get_u32_le(raw, pos);
+    if magic != SIM_FRAME_MAGIC {
+      return SimScanReport.{
+        status = SimDiskStatus.corrupt_magic,
+        valid_frames = frames,
+        valid_bytes = pos,
+        had_torn_tail = true,
+      };
+    }
+    plen_u32 := sim_get_u32_le(raw, pos + 4);
+    want_hash := sim_get_u32_le(raw, pos + 8);
+    rem_after_hdr := raw.count - pos - SIM_FRAME_HEADER_BYTES;
+    if plen_u32 > cast(u32) rem_after_hdr {
+      return SimScanReport.{
+        status = SimDiskStatus.truncated_frame,
+        valid_frames = frames,
+        valid_bytes = pos,
+        had_torn_tail = true,
+      };
+    }
+    plen := cast(int) plen_u32;
+    p_start := pos + SIM_FRAME_HEADER_BYTES;
+    got_hash := sim_fnv1a32(raw[p_start..<p_start + plen]);
+    if got_hash != want_hash {
+      return SimScanReport.{
+        status = SimDiskStatus.checksum_mismatch,
+        valid_frames = frames,
+        valid_bytes = pos,
+        had_torn_tail = true,
+      };
+    }
+    pos = p_start + plen;
+    frames += 1;
+  }
+  return SimScanReport.{
+    status = SimDiskStatus.ok,
+    valid_frames = frames,
+    valid_bytes = pos,
+    had_torn_tail = false,
+  };
+}
+
+// ---- checks
+
+#forall "every fsynced prefix survives power cuts and any torn trailing sector is caught cleanly" plen_k: 0..<6, flush_s: 0..<3, tear_k: 0..<4 {
+  plen := 8 + plen_k * 16;
+  tear_b := tear_k * 16;
+  d: [1] SimDisk;
+  #assert sim_disk_init(d[..]) == SimDiskStatus.ok;
+  base_payload := [8] u8.['s', 'e', 'a', 'l', '-', '0', '0', '1'];
+  #assert sim_disk_append_frame(d[..], base_payload[..]) == SimDiskStatus.ok;
+  #assert sim_disk_fsync(d[..]) == SimDiskStatus.ok;
+  durable_base := d[0].durable_len;
+  #assert durable_base == 20;
+
+  // Stage a second non-zero payload without fsync, then inject power cut
+  p2: [96] u8;
+  for i: 0..<plen { p2[i] = cast(u8) (0x31 + (i % 47)); }
+  #assert sim_disk_append_frame(d[..], p2[0..<plen]) == SimDiskStatus.ok;
+  total_if_complete := d[0].staged_len;
+  #assert sim_disk_power_cut(d[..], flush_s, tear_b) == SimDiskStatus.ok;
+
+  rep := sim_disk_verify_durable(d[..]);
+  // Previously fsynced frame #1 MUST ALWAYS remain intact!
+  #assert rep.valid_frames >= 1 && rep.valid_bytes >= durable_base;
+  if rep.valid_frames == 2 {
+    // Only admissible if every byte of frame #2 reached durable media intact!
+    #assert !rep.had_torn_tail && rep.status == SimDiskStatus.ok && rep.valid_bytes == total_if_complete;
+    for i: 0..<plen {
+      #assert d[0].durable[durable_base + SIM_FRAME_HEADER_BYTES + i] == p2[i];
+    }
+  } else {
+    #assert rep.valid_frames == 1 && rep.valid_bytes == durable_base;
+    if d[0].durable_len > durable_base {
+      #assert rep.had_torn_tail && rep.status != SimDiskStatus.ok;
+    } else {
+      #assert !rep.had_torn_tail && rep.status == SimDiskStatus.ok;
+    }
+  }
+}
+
+#test "sim_disk verifies multi-byte LE fields, space limits, bad args, and corrupt magic/length/digest" {
+  empty_b: [1] SimDisk;
+  empty_d := empty_b[0..<0];
+  two_d: [2] SimDisk;
+  pay := [4] u8.['c', 'o', 'a', 'x'];
+  #assert sim_disk_init(empty_d) == SimDiskStatus.bad_arg && sim_disk_init(two_d[..]) == SimDiskStatus.bad_arg;
+  #assert sim_disk_append_frame(empty_d, pay[..]) == SimDiskStatus.bad_arg;
+  #assert sim_disk_fsync(empty_d) == SimDiskStatus.bad_arg;
+  #assert sim_disk_power_cut(empty_d, 0, 0) == SimDiskStatus.bad_arg;
+  #assert sim_disk_verify_durable(empty_d).status == SimDiskStatus.bad_arg;
+
+  // Verify FNV-1a 32-bit exact basis & prime + 32-bit LE round-trip across all 4 byte lanes
+  empty_u8: [1] u8;
+  one_zero := [1] u8.[0];
+  #assert sim_fnv1a32(empty_u8[0..<0]) == 2166136261 && sim_fnv1a32(one_zero[..]) == 84696351;
+  le_buf: [4] u8;
+  sim_put_u32_le(le_buf[..], 0, 0xA1B2C3D4);
+  #assert le_buf[0] == 0xD4 && le_buf[1] == 0xC3 && le_buf[2] == 0xB2 && le_buf[3] == 0xA1;
+  #assert sim_get_u32_le(le_buf[..], 0) == 0xA1B2C3D4;
+
+  d: [1] SimDisk;
+  #assert sim_disk_append_frame(d[..], pay[..]) == SimDiskStatus.bad_arg;
+  #assert sim_disk_init(d[..]) == SimDiskStatus.ok;
+  #assert sim_disk_power_cut(d[..], -1, 0) == SimDiskStatus.bad_arg;
+  #assert sim_disk_power_cut(d[..], 0, -1) == SimDiskStatus.bad_arg;
+  #assert sim_disk_power_cut(d[..], 0, SIM_DISK_SECTOR_BYTES) == SimDiskStatus.bad_arg;
+
+  // Empty 0-byte payload frame (12B) vs 11B truncated header & second-frame 11B tail
+  #assert sim_disk_append_frame(d[..], empty_u8[0..<0]) == SimDiskStatus.ok && d[0].staged_len == 12 && d[0].dirty_mask == 1;
+  #assert sim_disk_fsync(d[..]) == SimDiskStatus.ok;
+  r_empty := sim_disk_verify_frames(d[0].durable[0..<12]);
+  #assert r_empty.status == SimDiskStatus.ok && r_empty.valid_frames == 1 && !r_empty.had_torn_tail;
+  r_t11 := sim_disk_verify_frames(d[0].durable[0..<11]);
+  #assert r_t11.status == SimDiskStatus.truncated_frame && r_t11.had_torn_tail;
+  two_hdr: [23] u8;
+  for i: 0..<12 { two_hdr[i] = d[0].durable[i]; }
+  r_t23 := sim_disk_verify_frames(two_hdr[..]);
+  #assert r_t23.status == SimDiskStatus.truncated_frame && r_t23.valid_frames == 1 && r_t23.valid_bytes == 12 && r_t23.had_torn_tail;
+
+  // Exact sector boundary (64B = 12B hdr + 52B payload -> dirty_mask == 1; 53B -> dirty_mask == 3)
+  p53: [53] u8;
+  for i: 0..<53 { p53[i] = cast(u8) ('A' + (i % 26)); }
+  #assert sim_disk_init(d[..]) == SimDiskStatus.ok;
+  #assert sim_disk_append_frame(d[..], p53[0..<52]) == SimDiskStatus.ok && d[0].dirty_mask == 1;
+  // Remaining space check when start == 64: 2048 - 64 - 12 == 1972
+  big_pay: [2037] u8;
+  #assert sim_disk_append_frame(d[..], big_pay[0..<1973]) == SimDiskStatus.out_of_space;
+  #assert sim_disk_init(d[..]) == SimDiskStatus.ok;
+  #assert sim_disk_append_frame(d[..], p53[..]) == SimDiskStatus.ok && d[0].dirty_mask == 3;
+
+  // Multi-sector power-cut flush & tear deterministic oracle:
+  // Sector 0 fsynced (Frame 1 = 64B), then Sector 1 (Frame 2 = 64B) & Sector 2 (Frame 3 = 64B) staged!
+  #assert sim_disk_init(d[..]) == SimDiskStatus.ok;
+  #assert sim_disk_append_frame(d[..], p53[0..<52]) == SimDiskStatus.ok;
+  #assert sim_disk_fsync(d[..]) == SimDiskStatus.ok && d[0].durable_len == 64 && d[0].dirty_mask == 0;
+  #assert sim_disk_append_frame(d[..], p53[0..<52]) == SimDiskStatus.ok && d[0].dirty_mask == 2;
+  #assert sim_disk_append_frame(d[..], p53[0..<52]) == SimDiskStatus.ok && d[0].dirty_mask == 6;
+
+  // Case A: flush 0 dirty sectors, tear 0 bytes -> rolls back staged cleanly to durable_len == 64
+  ca := d;
+  ca[0].staged[0] = 0xFF; // dirty byte in clean sector 0 must be restored from durable[0]!
+  #assert sim_disk_power_cut(ca[..], 0, 0) == SimDiskStatus.ok;
+  #assert ca[0].durable_len == 64 && ca[0].staged_len == 64 && ca[0].dirty_mask == 0 && ca[0].crash_count == 1;
+  #assert ca[0].staged[0] == ca[0].durable[0] && sim_disk_verify_durable(ca[..]).valid_frames == 1;
+
+  // Case B: flush 1 dirty sector (Sector 1), tear 0 bytes of Sector 2 -> Frame 1 & Frame 2 durable!
+  cb := d;
+  #assert sim_disk_power_cut(cb[..], 1, 0) == SimDiskStatus.ok;
+  rep_b := sim_disk_verify_durable(cb[..]);
+  #assert cb[0].durable_len == 128 && cb[0].staged_len == 128 && rep_b.status == SimDiskStatus.ok && rep_b.valid_frames == 2;
+
+  // Case C: flush 1 dirty sector (Sector 1), tear 1 byte of Sector 2 -> magic torn in Sector 2!
+  cc := d;
+  cc[0].durable[130] = 0xEE; // stale media byte beyond tear_bytes must be zeroed!
+  #assert sim_disk_power_cut(cc[..], 1, 1) == SimDiskStatus.ok;
+  rep_c := sim_disk_verify_durable(cc[..]);
+  #assert cc[0].durable_len == 192 && cc[0].durable[128] == 'C' && cc[0].durable[129] == 0 && cc[0].durable[130] == 0;
+  #assert rep_c.status == SimDiskStatus.corrupt_magic && rep_c.valid_frames == 2 && rep_c.had_torn_tail;
+
+  // Case D: Sector 0 itself dirty (unfsynced Frame 1) + flush 1 -> tests sec == 0 dirty bit!
+  cd: [1] SimDisk;
+  #assert sim_disk_init(cd[..]) == SimDiskStatus.ok;
+  #assert sim_disk_append_frame(cd[..], p53[0..<52]) == SimDiskStatus.ok;
+  #assert sim_disk_power_cut(cd[..], 1, 0) == SimDiskStatus.ok;
+  #assert cd[0].durable_len == 64 && sim_disk_verify_durable(cd[..]).valid_frames == 1;
+
+  // Exact space boundary: SIM_DISK_BYTES - SIM_FRAME_HEADER_BYTES == 2036
+  #assert sim_disk_init(d[..]) == SimDiskStatus.ok;
+  #assert sim_disk_append_frame(d[..], big_pay[..]) == SimDiskStatus.out_of_space && d[0].staged_len == 0;
+  #assert sim_disk_append_frame(d[..], big_pay[0..<2036]) == SimDiskStatus.ok && d[0].staged_len == SIM_DISK_BYTES;
+  #assert sim_disk_fsync(d[..]) == SimDiskStatus.ok && d[0].fsync_count == 1 && d[0].dirty_mask == 0;
+  full_rep := sim_disk_verify_frames(d[0].durable[0..<d[0].durable_len]);
+  #assert full_rep.status == SimDiskStatus.ok && full_rep.valid_frames == 1 && full_rep.valid_bytes == SIM_DISK_BYTES;
+
+  // Truncated header (< 12B), corrupt magic, truncated payload, and single-bit payload corruption
+  #assert sim_disk_init(d[..]) == SimDiskStatus.ok;
+  #assert sim_disk_append_frame(d[..], pay[..]) == SimDiskStatus.ok;
+  #assert sim_disk_fsync(d[..]) == SimDiskStatus.ok;
+  #assert sim_disk_verify_frames(d[0].durable[0..<11]).status == SimDiskStatus.truncated_frame;
+  #assert sim_disk_verify_frames(d[0].durable[0..<15]).status == SimDiskStatus.truncated_frame;
+  d[0].durable[12] ^= 1;
+  bad_ck := sim_disk_verify_frames(d[0].durable[0..<16]);
+  #assert bad_ck.status == SimDiskStatus.checksum_mismatch && bad_ck.valid_frames == 0 && bad_ck.had_torn_tail;
+  d[0].durable[0] = 0;
+  bad_mg := sim_disk_verify_frames(d[0].durable[0..<16]);
+  #assert bad_mg.status == SimDiskStatus.corrupt_magic && bad_mg.valid_frames == 0 && bad_mg.had_torn_tail;
+
+  // Stage-image bad_arg, out_of_space, and exact 64B sector dirty_mask boundary checks
+  over_img: [SIM_DISK_BYTES + 1] u8;
+  #assert sim_disk_stage_image(empty_d, pay[..]) == SimDiskStatus.bad_arg;
+  #assert sim_disk_stage_image(d[..], over_img[..]) == SimDiskStatus.out_of_space;
+  #assert sim_disk_init(d[..]) == SimDiskStatus.ok;
+  #assert sim_disk_stage_image(d[..], over_img[0..<64]) == SimDiskStatus.ok && d[0].dirty_mask == 1;
+  #assert sim_disk_fsync(d[..]) == SimDiskStatus.ok && d[0].dirty_mask == 0;
+  // Unchanged first 64B + 1 zero byte at index 64 (i == prev_len == 64, even though durable[64] == 0 == over_img[64]!) -> dirty_mask == 2!
+  #assert sim_disk_stage_image(d[..], over_img[0..<65]) == SimDiskStatus.ok && d[0].dirty_mask == 2;
+  #assert sim_disk_fsync(d[..]) == SimDiskStatus.ok && d[0].durable_len == 65;
+  // Mutate byte 0 (< prev_len) while byte 64 is unchanged -> dirty_mask == 1!
+  over_img[0] = 9;
+  #assert sim_disk_stage_image(d[..], over_img[0..<65]) == SimDiskStatus.ok && d[0].dirty_mask == 1;
+  #assert sim_disk_stage_image(d[..], over_img[0..<SIM_DISK_BYTES]) == SimDiskStatus.ok && d[0].staged_len == SIM_DISK_BYTES;
+}
+
+#forall "CXST01 pack.cxst + pack.idx staged through SimDisk 64B torn-sector power cuts never admit unverified hits and always recover fsynced frames" vlen_k: 0..<4, flush_s: 0..<5, tear_k: 0..<4 {
+  vlen := 4 + vlen_k * 20;
+  tear_b := tear_k * 17;
+  pack_img: [512] u8;
+  idx_img: [256] u8;
+
+  // 1. Write & fsync sealed "CXST01" Frame 1 ("pure:sim_base") onto SimDisk
+  n1 := CXST_append_frame(pack_img[..], 0, "pure:sim_base", "verdict=pass\ncases=1\n");
+  #assert n1 > 64;
+  d: [1] SimDisk;
+  #assert sim_disk_init(d[..]) == SimDiskStatus.ok;
+  #assert sim_disk_stage_image(d[..], pack_img[0..<n1]) == SimDiskStatus.ok;
+  #assert sim_disk_fsync(d[..]) == SimDiskStatus.ok;
+
+  // 2. Append sealed "CXST01" Frame 2 ("pure:sim_cand") and build 2-row pack.idx,
+  //    stage pack.cxst into volatile page cache WITHOUT fsync, then inject power cut!
+  val2_b: [80] u8;
+  for i: 0..<vlen { val2_b[i] = cast(u8) ('a' + (i % 26)); }
+  val2_s := cast(string) val2_b[0..<vlen];
+  n2 := CXST_append_frame(pack_img[..], n1, "pure:sim_cand", val2_s);
+  #assert n2 > n1;
+  ilen := CXST_build_idx(cast(string) pack_img[0..<n2], idx_img[..]);
+  #assert ilen == 88 + 2 * 24;
+  idx_s := cast(string) idx_img[0..<ilen];
+
+  #assert sim_disk_stage_image(d[..], pack_img[0..<n2]) == SimDiskStatus.ok;
+  #assert sim_disk_power_cut(d[..], flush_s, tear_b) == SimDiskStatus.ok;
+
+  // 3. Direct lookup before recovery against durable media + ahead-of-pack pack.idx:
+  //    MUST NEVER admit a corrupted Frame 2; seal_ok is true IFF all n2 bytes match pack_img[0..<n2]!
+  dur_raw := cast(string) d[0].durable[0..<d[0].durable_len];
+  all_intact := d[0].durable_len == n2 && dur_raw == cast(string) pack_img[0..<n2];
+  lk_pre := CXST_lookup(dur_raw, idx_s, "pure:sim_cand");
+  if all_intact {
+    #assert lk_pre.seal_ok && lk_pre.found && lk_pre.used_idx && !lk_pre.idx_stale;
+    #assert dur_raw[lk_pre.val_off ..< lk_pre.val_off + lk_pre.val_len] == val2_s;
+  } else {
+    #assert !lk_pre.found;
+  }
+
+  // 4. CXST_open_or_recover over the 64B-sector-torn durable buffer (which has trailing 0x00 bytes
+  //    up to sector boundary!) MUST recover Frame 1 ("pure:sim_base") 100% of the time, and
+  //    admit Frame 2 IFF Frame 2's full SHA-256 digest reached media intact!
+  rec_buf: [512] u8;
+  for i: 0..<d[0].durable_len { rec_buf[i] = d[0].durable[i]; }
+  op := CXST_open_or_recover(rec_buf[..], d[0].durable_len);
+  #assert op.ok && op.frame_count >= 1 && op.frame_count <= 2;
+  rec_raw := cast(string) rec_buf[0..<op.total_len];
+
+  // Stale 2-row idx_s against 1-frame recovered pack MUST fall back cleanly with idx_stale=true!
+  lk_base := CXST_lookup(rec_raw, idx_s, "pure:sim_base");
+  #assert lk_base.found && lk_base.seal_ok;
+  #assert rec_raw[lk_base.val_off ..< lk_base.val_off + lk_base.val_len] == "verdict=pass\ncases=1\n";
+
+  lk_cand := CXST_lookup(rec_raw, idx_s, "pure:sim_cand");
+  if op.frame_count == 2 {
+    #assert lk_cand.found && rec_raw[lk_cand.val_off ..< lk_cand.val_off + lk_cand.val_len] == val2_s;
+  } else {
+    #assert !lk_cand.found && lk_base.idx_stale && !lk_base.used_idx;
+  }
+}

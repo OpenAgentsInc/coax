@@ -124,6 +124,7 @@ AG_F_COLLIDES         :: cast(u64)4194304;
 AG_F_HAS_REL_TOL      :: cast(u64)8388608;
 AG_F_HAS_SEED         :: cast(u64)16777216;
 AG_F_FRAME_DECL       :: cast(u64)33554432;
+AG_F_NO_HEAP_ALLOCS   :: cast(u64)67108864;
 
 AG_Loc :: struct {
   line: int;
@@ -291,6 +292,8 @@ AG_is_type_tag :: (k: u32) -> bool #pure {
   #assert AG_has_flag(f3, AG_F_FLAG) && !AG_has_flag(f3, AG_F_NO_TRAPS) && AG_has_flag(f3, AG_F_PROVE_DECL);
   f4 := AG_with_flag(f3, AG_F_FLAG, false);
   #assert !AG_has_flag(f4, AG_F_FLAG) && AG_has_flag(f4, AG_F_PROVE_DECL);
+  f5 := AG_with_flag(f4, AG_F_NO_HEAP_ALLOCS, true);
+  #assert AG_has_flag(f5, AG_F_NO_HEAP_ALLOCS);
 
   ts: [12]AG_Type;
   ts[0] = AG_Type.{kind = AG_KIND_INVALID, carrier = 1};

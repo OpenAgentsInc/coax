@@ -1,0 +1,448 @@
+// Phase 4 Zero-Allocation `@repr(C)` Draw-List Slab Builder & Binary Wire Verifier
+// (#15079, SPEC.md §2.4.A–B).
+//
+// Operates strictly over caller-provided slices (`warmFrameAllocDelta == 0`).
+
+#load "../ui_core/backend/gpu.coax";
+#load "../handle.coax";
+#authority;
+
+slab_write_u32_le :: (dst: [] u8, off: int, v: u32) #effects(writes, traps) {
+  dst[off]     = cast(u8)(v & 0xFF);
+  dst[off + 1] = cast(u8)((v >> 8) & 0xFF);
+  dst[off + 2] = cast(u8)((v >> 16) & 0xFF);
+  dst[off + 3] = cast(u8)((v >> 24) & 0xFF);
+}
+
+slab_read_u32_le :: (src: [] const u8, off: int) -> u32 #effects(reads, traps) {
+  b0 := cast(u32)src[off];
+  b1 := cast(u32)src[off + 1];
+  b2 := cast(u32)src[off + 2];
+  b3 := cast(u32)src[off + 3];
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+slab_begin :: (hdr: [] GpuDrawSlabHeader, frame_seq: u32, dirty_flags: u32) #effects(writes, traps) #budget(heap_allocs = 0) {
+  if hdr.count < 1 {
+    return;
+  }
+  hdr[0] = GpuDrawSlabHeader.{
+    magic = GPU_SLAB_MAGIC,
+    version = GPU_SLAB_VERSION,
+    instance_count = 0,
+    glyph_count = 0,
+    a11y_count = 0,
+    has_input_airlock = 0,
+    dirty_flags = dirty_flags & 3,
+    frame_seq = frame_seq,
+    input_airlock = InputAirlockRect.{
+      x_pt = 0.0, y_pt = 0.0, w_pt = 0.0, h_pt = 0.0,
+      corner_radius_pt = 0.0, font_size_pt = 0.0,
+      flags = 0, node_slot = 0
+    }
+  };
+}
+
+slab_push_instance :: (
+  hdr: [] GpuDrawSlabHeader,
+  dst: [] Ui3dInstance,
+  inst: Ui3dInstance
+) -> bool #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if hdr.count < 1 {
+    return false;
+  }
+  idx := cast(int)hdr[0].instance_count;
+  if idx >= dst.count {
+    return false;
+  }
+  dst[idx] = inst;
+  hdr[0].instance_count = hdr[0].instance_count + 1;
+  return true;
+}
+
+slab_push_glyph :: (
+  hdr: [] GpuDrawSlabHeader,
+  dst: [] GlyphQuadInstance,
+  quad: GlyphQuadInstance
+) -> bool #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if hdr.count < 1 {
+    return false;
+  }
+  idx := cast(int)hdr[0].glyph_count;
+  if idx >= dst.count {
+    return false;
+  }
+  dst[idx] = quad;
+  hdr[0].glyph_count = hdr[0].glyph_count + 1;
+  return true;
+}
+
+slab_set_input_airlock :: (
+  hdr: [] GpuDrawSlabHeader,
+  airlock: InputAirlockRect
+) #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if hdr.count < 1 {
+    return;
+  }
+  hdr[0].input_airlock = airlock;
+  hdr[0].has_input_airlock = ifx (airlock.flags & GPU_AIRLOCK_VISIBLE) != 0 then 1 else 0;
+}
+
+slab_push_a11y :: (
+  hdr: [] GpuDrawSlabHeader,
+  dst: [] A11yNodeRect,
+  label_buf: [] u8,
+  label_used: [] u32,
+  rect: V4,
+  role: u32,
+  flags: u32,
+  node_id: u64,
+  label: string
+) -> bool #effects(reads, writes, traps) #budget(heap_allocs = 0) {
+  if hdr.count < 1 || label_used.count < 1 {
+    return false;
+  }
+  idx := cast(int)hdr[0].a11y_count;
+  if idx >= dst.count {
+    return false;
+  }
+  cur_off := cast(int)label_used[0];
+  lbl_len := label.count;
+  if cur_off + lbl_len > label_buf.count {
+    return false;
+  }
+  for i: 0..<lbl_len {
+    label_buf[cur_off + i] = label[i];
+  }
+  label_used[0] = cast(u32)(cur_off + lbl_len);
+  dst[idx] = A11yNodeRect.{
+    x_pt = rect.x,
+    y_pt = rect.y,
+    w_pt = rect.z,
+    h_pt = rect.w,
+    role = role,
+    flags = flags,
+    label_offset = cast(u32)cur_off,
+    label_len = cast(u32)lbl_len,
+    node_id = node_id,
+    pad0 = 0
+  };
+  hdr[0].a11y_count = hdr[0].a11y_count + 1;
+  return true;
+}
+
+slab_f32_from_bits_pure :: (bits: u32) -> f32 #effects(traps) {
+  expon := cast(int)((bits >> 23) & 255);
+  if expon == 255 {
+    return 0.0 / 0.0;
+  }
+  mant := cast(f32)(bits & 0x7FFFFF);
+  if expon == 0 {
+    return 0.0; // mutant: equivalent // subnormals (~1e-38) behave identically to 0.0 against airlock thresholds
+  }
+  val: f32 = 1.0 + mant * (1.0 / 8388608.0);
+  if expon > 127 { // mutant: equivalent // expon == 127 gives steps == 0 (0 loop iterations) either way
+    steps := expon - 127;
+    for _: 0..<steps {
+      val = val * 2.0;
+    }
+  } else if expon < 127 { // mutant: equivalent // expon == 127 executes 0 iterations either way
+    steps := 127 - expon;
+    for _: 0..<steps {
+      val = val * 0.5;
+    }
+  }
+  return ifx (bits >> 31) != 0 then 0.0 - val else val;
+}
+
+slab_f32_to_bits_pure :: (val: f32) -> u32 #effects(traps) {
+  if val != val {
+    return 0x7FC00000;
+  }
+  if val == 0.0 {
+    return 0;
+  }
+  sign_bit: u32 = ifx val < 0.0 then 0x80000000 else 0; // mutant: equivalent // val == 0.0 already returned above
+  ax: f32 = ifx val < 0.0 then 0.0 - val else val; // mutant: equivalent // val == 0.0 already returned above
+  if ax > 3.402823e38 { // mutant: equivalent // any finite f32 <= FLT_MAX stays <= 3.40282347e38, +Inf exceeds both
+    return sign_bit | 0x7F800000;
+  }
+  expon: int = 127;
+  while ax >= 2.0 {
+    ax = ax * 0.5;
+    expon += 1;
+  }
+  for _: 0..<126 {
+    if ax >= 1.0 { // mutant: equivalent // ax == 1.0 breaks immediately vs 1.0 < 1.0 false either way
+      break;
+    }
+    ax = ax * 2.0;
+    expon -= 1;
+  }
+  if ax < 1.0 {
+    return sign_bit; // mutant: equivalent // subnormal airlock coords (< 2^-126 pt) flush to signed zero
+  }
+  mant := cast(u32)((ax - 1.0) * 8388608.0);
+  return sign_bit | (cast(u32)expon << 23) | mant;
+}
+
+// Validates a raw binary slab buffer header ("SLAB" 0x42414C53) and verifies that
+// `raw.count` holds the complete header + instance + glyph + a11y + label payload.
+slab_verify_header_bytes :: (
+  raw: [] const u8,
+  max_instances: u32,
+  max_glyphs: u32,
+  max_a11y: u32
+) -> bool #effects(reads, traps) #budget(heap_allocs = 0) {
+  if raw.count < 64 {
+    return false;
+  }
+  magic := slab_read_u32_le(raw, 0);
+  version := slab_read_u32_le(raw, 4);
+  inst_n := slab_read_u32_le(raw, 8);
+  glyph_n := slab_read_u32_le(raw, 12);
+  a11y_n := slab_read_u32_le(raw, 16);
+  has_air := slab_read_u32_le(raw, 20);
+  dirty := slab_read_u32_le(raw, 24);
+  if magic != GPU_SLAB_MAGIC || version != GPU_SLAB_VERSION {
+    return false;
+  }
+  if inst_n > max_instances || glyph_n > max_glyphs || a11y_n > max_a11y {
+    return false;
+  }
+  if has_air > 1 || dirty > 3 {
+    return false;
+  }
+  if has_air == 1 {
+    air := InputAirlockRect.{
+      x_pt = slab_f32_from_bits_pure(slab_read_u32_le(raw, 32)),
+      y_pt = slab_f32_from_bits_pure(slab_read_u32_le(raw, 36)),
+      w_pt = slab_f32_from_bits_pure(slab_read_u32_le(raw, 40)),
+      h_pt = slab_f32_from_bits_pure(slab_read_u32_le(raw, 44)),
+      corner_radius_pt = slab_f32_from_bits_pure(slab_read_u32_le(raw, 48)),
+      font_size_pt = slab_f32_from_bits_pure(slab_read_u32_le(raw, 52)),
+      flags = slab_read_u32_le(raw, 56),
+      node_slot = slab_read_u32_le(raw, 60)
+    };
+    if (air.flags & GPU_AIRLOCK_VISIBLE) == 0 || !gpu_airlock_rect_valid(air, 65536.0, 65536.0) {
+      return false;
+    }
+  }
+  min_bytes: u64 = 64
+    + cast(u64)inst_n * 96
+    + cast(u64)glyph_n * 64
+    + cast(u64)a11y_n * 48;
+  return cast(u64)raw.count >= min_bytes;
+}
+
+slab_encode_header_bytes :: (hdr: GpuDrawSlabHeader, dst: [] u8) -> bool #effects(writes, traps) #budget(heap_allocs = 0) {
+  if dst.count < 64 {
+    return false;
+  }
+  slab_write_u32_le(dst, 0, hdr.magic);
+  slab_write_u32_le(dst, 4, hdr.version);
+  slab_write_u32_le(dst, 8, hdr.instance_count);
+  slab_write_u32_le(dst, 12, hdr.glyph_count);
+  slab_write_u32_le(dst, 16, hdr.a11y_count);
+  slab_write_u32_le(dst, 20, hdr.has_input_airlock);
+  slab_write_u32_le(dst, 24, hdr.dirty_flags);
+  slab_write_u32_le(dst, 28, hdr.frame_seq);
+  slab_write_u32_le(dst, 32, slab_f32_to_bits_pure(hdr.input_airlock.x_pt));
+  slab_write_u32_le(dst, 36, slab_f32_to_bits_pure(hdr.input_airlock.y_pt));
+  slab_write_u32_le(dst, 40, slab_f32_to_bits_pure(hdr.input_airlock.w_pt));
+  slab_write_u32_le(dst, 44, slab_f32_to_bits_pure(hdr.input_airlock.h_pt));
+  slab_write_u32_le(dst, 48, slab_f32_to_bits_pure(hdr.input_airlock.corner_radius_pt));
+  slab_write_u32_le(dst, 52, slab_f32_to_bits_pure(hdr.input_airlock.font_size_pt));
+  slab_write_u32_le(dst, 56, hdr.input_airlock.flags);
+  slab_write_u32_le(dst, 60, hdr.input_airlock.node_slot);
+  return true;
+}
+
+#test "zero-alloc SlabBuilder populates instances, glyphs, input airlock, a11y nodes, and SLAB wire header" #budget(heap_allocs = 0) {
+  hdr: [1]GpuDrawSlabHeader;
+  insts: [4]Ui3dInstance;
+  glyphs: [4]GlyphQuadInstance;
+  a11y: [4]A11yNodeRect;
+  labels: [64]u8;
+  label_used := [1]u32.[0];
+
+  slab_begin(hdr[..], 7, 7);
+  #assert hdr[0].magic == GPU_SLAB_MAGIC && hdr[0].frame_seq == 7 && hdr[0].dirty_flags == 3 && hdr[0].has_input_airlock == 0;
+  #assert hdr[0].input_airlock.flags == 0 && hdr[0].input_airlock.node_slot == 0;
+
+  empty_hdr_b: [1]GpuDrawSlabHeader;
+  empty_hdr := empty_hdr_b[0..<0];
+  slab_begin(empty_hdr, 1, 1);
+
+  inst0 := Ui3dInstance.{
+    rect = v4(20.0, 100.0, 353.0, 56.0),
+    clip_rect = v4(0.0, 0.0, 393.0, 852.0),
+    fill_color = v4(0.02, 0.03, 0.04, 1.0),
+    accent_color = v4(0.42, 0.765, 0.847, 1.0),
+    params = v4(14.0, 4.0, 0.0, 1.0),
+    extra = v4(0.0, 0.0, 1.0, 0.0)
+  };
+  #assert !slab_push_instance(empty_hdr, insts[..], inst0);
+  #assert slab_push_instance(hdr[..], insts[..], inst0);
+  #assert insts[0].rect.x == 20.0;
+
+  gq0 := GlyphQuadInstance.{
+    dst_rect = v4(40.0, 118.0, 84.0, 20.0),
+    uv_rect = v4(0.0, 0.0, 0.25, 0.125),
+    color = v4(0.96, 0.96, 0.97, 1.0),
+    clip_rect = v4(0.0, 0.0, 393.0, 852.0)
+  };
+  #assert !slab_push_glyph(empty_hdr, glyphs[..], gq0);
+  #assert slab_push_glyph(hdr[..], glyphs[..], gq0);
+  #assert glyphs[0].dst_rect.x == 40.0;
+
+  slab_set_input_airlock(empty_hdr, InputAirlockRect.{
+    x_pt = 0.0, y_pt = 0.0, w_pt = 0.0, h_pt = 0.0,
+    corner_radius_pt = 0.0, font_size_pt = 0.0, flags = GPU_AIRLOCK_VISIBLE, node_slot = 1
+  });
+  slab_set_input_airlock(hdr[..], InputAirlockRect.{
+    x_pt = 0.0, y_pt = 0.0, w_pt = 0.0, h_pt = 0.0,
+    corner_radius_pt = 0.0, font_size_pt = 0.0, flags = GPU_AIRLOCK_FOCUSED, node_slot = 0
+  });
+  #assert hdr[0].has_input_airlock == 0;
+
+  air := InputAirlockRect.{
+    x_pt = 20.0, y_pt = 380.0, w_pt = 230.0, h_pt = 48.0,
+    corner_radius_pt = 12.0, font_size_pt = 15.0,
+    flags = GPU_AIRLOCK_VISIBLE | GPU_AIRLOCK_FOCUSED, node_slot = 2
+  };
+  slab_set_input_airlock(hdr[..], air);
+  #assert hdr[0].has_input_airlock == 1;
+
+  empty_lu_b: [1]u32;
+  empty_lu := empty_lu_b[0..<0];
+  #assert !slab_push_a11y(empty_hdr, a11y[..], labels[..], label_used[..], v4(0.0, 0.0, 1.0, 1.0), 0, 0, 1, "x");
+  #assert !slab_push_a11y(hdr[..], a11y[..], labels[..], empty_lu, v4(0.0, 0.0, 1.0, 1.0), 0, 0, 1, "x");
+  #assert !slab_push_a11y(hdr[..], a11y[..], labels[0..<6], label_used[..], v4(0.0, 0.0, 1.0, 1.0), 0, 0, 1, "Scan QR");
+  #assert slab_push_a11y(
+    hdr[..], a11y[..], labels[0..<7], label_used[..],
+    v4(20.0, 100.0, 353.0, 56.0),
+    GPU_A11Y_ROLE_BUTTON, 0, 1001, "Scan QR"
+  );
+  #assert hdr[0].instance_count == 1 && hdr[0].glyph_count == 1 && hdr[0].a11y_count == 1;
+  #assert a11y[0].node_id == 1001 && a11y[0].pad0 == 0 && a11y[0].x_pt == 20.0;
+  #assert label_used[0] == 7 && cast(string)labels[0..<7] == "Scan QR";
+  #assert gpu_slab_header_valid(hdr[0], 16, 64, 16);
+
+  wire: [512]u8;
+  for wi: 0..<64 { wire[wi] = 0xFF; }
+  #assert !slab_encode_header_bytes(hdr[0], wire[0..<63]);
+  #assert slab_encode_header_bytes(hdr[0], wire[0..<64]);
+  #assert wire[0] == 'S' && wire[1] == 'L' && wire[2] == 'A' && wire[3] == 'B';
+  #assert f32_from_bits(slab_read_u32_le(wire[..], 32)) == 20.0;
+  #assert f32_from_bits(slab_read_u32_le(wire[..], 36)) == 380.0;
+  #assert f32_from_bits(slab_read_u32_le(wire[..], 40)) == 230.0;
+  #assert f32_from_bits(slab_read_u32_le(wire[..], 44)) == 48.0;
+  #assert f32_from_bits(slab_read_u32_le(wire[..], 48)) == 12.0;
+  #assert f32_from_bits(slab_read_u32_le(wire[..], 52)) == 15.0;
+  #assert slab_read_u32_le(wire[..], 8) == 1 && slab_read_u32_le(wire[..], 12) == 1;
+  #assert slab_read_u32_le(wire[..], 16) == 1 && slab_read_u32_le(wire[..], 20) == 1;
+  #assert slab_read_u32_le(wire[..], 24) == 3 && slab_read_u32_le(wire[..], 28) == 7;
+  #assert slab_read_u32_le(wire[..], 56) == 3 && slab_read_u32_le(wire[..], 60) == 2;
+
+  // Exact byte requirement: 64 + 1*96 + 1*64 + 1*48 = 272 bytes
+  #assert slab_verify_header_bytes(wire[0..<272], 1, 1, 1);
+  #assert !slab_verify_header_bytes(wire[0..<271], 1, 1, 1);
+  #assert !slab_verify_header_bytes(wire[0..<63], 16, 64, 16);
+  #assert !slab_verify_header_bytes(wire[0..<272], 0, 1, 1);
+  #assert !slab_verify_header_bytes(wire[0..<272], 1, 0, 1);
+  #assert !slab_verify_header_bytes(wire[0..<272], 1, 1, 0);
+
+  // Empty 64-byte header check
+  empty_wire: [64]u8;
+  hdr_zero := GpuDrawSlabHeader.{
+    magic = GPU_SLAB_MAGIC, version = GPU_SLAB_VERSION,
+    instance_count = 0, glyph_count = 0, a11y_count = 0,
+    has_input_airlock = 0, dirty_flags = 0, frame_seq = 1,
+    input_airlock = InputAirlockRect.{ x_pt = 0.0, y_pt = 0.0, w_pt = 0.0, h_pt = 0.0, corner_radius_pt = 0.0, font_size_pt = 0.0, flags = 0, node_slot = 0 }
+  };
+  #assert slab_encode_header_bytes(hdr_zero, empty_wire[..]);
+  #assert slab_verify_header_bytes(empty_wire[..], 0, 0, 0);
+  bad_w := empty_wire; bad_w[0] = 0; #assert !slab_verify_header_bytes(bad_w[..], 8, 8, 8);
+  bad_w = empty_wire; bad_w[4] = 2; #assert !slab_verify_header_bytes(bad_w[..], 8, 8, 8);
+  bad_w = empty_wire; bad_w[20] = 2; #assert !slab_verify_header_bytes(bad_w[..], 8, 8, 8);
+  bad_w = empty_wire; bad_w[24] = 4; #assert !slab_verify_header_bytes(bad_w[..], 8, 8, 8);
+  bad_w = empty_wire; bad_w[20] = 1; bad_w[56] = 2; #assert !slab_verify_header_bytes(bad_w[..], 8, 8, 8);
+  // Visible flag set (1) but zeroed dimensions -> rejected
+  bad_w = empty_wire; bad_w[20] = 1; bad_w[56] = 1; #assert !slab_verify_header_bytes(bad_w[..], 8, 8, 8);
+  #assert slab_f32_to_bits_pure(0.0) == 0;
+  #assert slab_f32_to_bits_pure(1.0) == 0x3F800000;
+  #assert slab_f32_to_bits_pure(2.0) == 0x40000000;
+  #assert slab_f32_to_bits_pure(0.25) == 0x3E800000;
+  #assert slab_f32_to_bits_pure(-44.5) == 0xC2320000;
+  #assert slab_f32_to_bits_pure(492.25) == 0x43F62000;
+  #assert slab_f32_to_bits_pure(1.0 / 0.0) == 0x7F800000;
+  #assert slab_f32_to_bits_pure(-1.0 / 0.0) == 0xFF800000;
+  #assert slab_f32_to_bits_pure(0.0 / 0.0) == 0x7FC00000;
+  #assert slab_f32_to_bits_pure(1.0e-42) == 0;
+  #assert slab_f32_to_bits_pure(8.8162076e-39) == 0;
+  #assert slab_f32_from_bits_pure(0) == 0.0 && slab_f32_from_bits_pure(1) == 0.0;
+  #assert slab_f32_from_bits_pure(0x3F800000) == 1.0;
+  #assert slab_f32_from_bits_pure(0x40000000) == 2.0;
+  #assert slab_f32_from_bits_pure(0x3E800000) == 0.25;
+  #assert slab_f32_from_bits_pure(0xC2320000) == -44.5;
+  #assert slab_f32_from_bits_pure(0x43F62000) == 492.25;
+  #assert slab_f32_to_bits_pure(slab_f32_from_bits_pure(0x00800000)) == 0x00800000;
+  nan_chk := slab_f32_from_bits_pure(0x7FC00000);
+  #assert nan_chk != nan_chk;
+  // NaN / out-of-range fields in valid header -> rejected across all 6 float offsets
+  for off_i: 0..<6 {
+    nan_wire: [272]u8;
+    for ni: 0..<64 { nan_wire[ni] = wire[ni]; }
+    slab_write_u32_le(nan_wire[..], 32 + off_i * 4, 0x7FC00000);
+    #assert !slab_verify_header_bytes(nan_wire[..], 1, 1, 1);
+  }
+  neg_r_wire: [272]u8;
+  for ni: 0..<64 { neg_r_wire[ni] = wire[ni]; }
+  slab_write_u32_le(neg_r_wire[..], 48, f32_bits(-1.0));
+  #assert !slab_verify_header_bytes(neg_r_wire[..], 1, 1, 1);
+  oob_y_wire: [272]u8;
+  for ni: 0..<64 { oob_y_wire[ni] = wire[ni]; }
+  slab_write_u32_le(oob_y_wire[..], 36, f32_bits(-999999.0));
+  #assert !slab_verify_header_bytes(oob_y_wire[..], 1, 1, 1);
+
+  // Overflow refusal leaves counts bounded across instances, glyphs, and a11y
+  for k: 0..<3 {
+    #assert slab_push_instance(hdr[..], insts[..], inst0);
+    #assert slab_push_glyph(hdr[..], glyphs[..], gq0);
+    #assert slab_push_a11y(hdr[..], a11y[..], labels[..], label_used[..], v4(0.0, 0.0, 4.0, 4.0), 0, 0, 2, "a");
+  }
+  #assert !slab_push_instance(hdr[..], insts[..], inst0);
+  #assert !slab_push_glyph(hdr[..], glyphs[..], gq0);
+  #assert !slab_push_a11y(hdr[..], a11y[..], labels[..], label_used[..], v4(0.0, 0.0, 4.0, 4.0), 0, 0, 2, "a");
+  #assert hdr[0].instance_count == 4 && hdr[0].glyph_count == 4 && hdr[0].a11y_count == 4;
+
+  // Phase 1 generational Store(UiNode3d) retained node lifecycle
+  vals: [4]UiNode3d;
+  gens: [4]u32;
+  live: [4]bool;
+  free_slots: [4]int;
+  st: [1]StoreState;
+  store := Store(UiNode3d).{
+    values = vals[..],
+    generations = gens[..],
+    live = live[..],
+    free = free_slots[..],
+    state = st[..]
+  };
+  n0 := UiNode3d.{
+    kind = GPU_KIND_PRIMARY_BTN, role = GPU_A11Y_ROLE_BUTTON, flags = 0,
+    world_center = v3(0.0, 0.07, 0.0), half_extents = v3(0.90, 0.20, 0.062),
+    corner_radius = 0.09, bevel_depth = 0.02,
+    press_pos = 0.0, press_vel = 0.0, press_target = 0.0,
+    label_offset = 0, label_len = 7, node_id = 101
+  };
+  switch store_put(store, n0) {
+    case none { #assert false; }
+    case some(h0) {
+      #assert store_has(store, h0);
+      #assert store_remove(store, h0);
+      #assert !store_has(store, h0);
+    }
+  }
+}

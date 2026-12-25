@@ -1,0 +1,152 @@
+// Deterministic virtual-time simulation clock extending @coax/clock.coax Instant(Sim) (#15078).
+// Zero wall-clock or OS timer calls: time advances strictly via explicit monotonic steps.
+#module "coax.sim.clock";
+#authority;
+#load "@coax/clock.coax";
+
+SIM_CLOCK_MS_NS  :: 1000000;
+SIM_CLOCK_SEC_NS :: 1000000000;
+SIM_CLOCK_MAX_NS :: 9223372036854775807;
+
+SimClockStatus :: enum u8 {
+  ok = 0;
+  bad_state = 1;
+  negative_delta = 2;
+  overflow = 3;
+}
+
+SimClockState :: struct {
+  ns: s64;
+  ticks: u64;
+  initialized: bool;
+}
+
+sim_clock_valid :: (state: [] const SimClockState) -> bool #effects(reads, traps) {
+  return state.count == 1 && state[0].initialized && state[0].ns >= 0;
+}
+
+sim_clock_init :: (state: [] SimClockState, start_ns: s64) -> SimClockStatus #effects(writes, traps) {
+  if state.count != 1 { return SimClockStatus.bad_state; }
+  if start_ns < 0 { return SimClockStatus.negative_delta; }
+  state[0] = SimClockState.{ns = start_ns, ticks = 0, initialized = true};
+  return SimClockStatus.ok;
+}
+
+sim_clock_now :: (state: [] const SimClockState) -> Instant(Sim) #effects(reads, traps) {
+  if !sim_clock_valid(state) { return sim_at(0); }
+  return sim_at(state[0].ns);
+}
+
+sim_clock_now_ns :: (state: [] const SimClockState) -> s64 #effects(reads, traps) {
+  if !sim_clock_valid(state) { return -1; }
+  return state[0].ns;
+}
+
+sim_clock_now_ms :: (state: [] const SimClockState) -> s64 #effects(reads, traps) {
+  if !sim_clock_valid(state) { return -1; }
+  return state[0].ns / SIM_CLOCK_MS_NS;
+}
+
+sim_clock_advance_ns :: (state: [] SimClockState, delta_ns: s64) -> SimClockStatus #effects(reads, writes, traps) {
+  if !sim_clock_valid(state) { return SimClockStatus.bad_state; }
+  if delta_ns < 0 { return SimClockStatus.negative_delta; }
+  if delta_ns > SIM_CLOCK_MAX_NS - state[0].ns { return SimClockStatus.overflow; }
+  state[0].ns += delta_ns;
+  if delta_ns > 0 {
+    state[0].ticks = add_sat(state[0].ticks, cast(u64) 1);
+  }
+  return SimClockStatus.ok;
+}
+
+sim_clock_advance_ms :: (state: [] SimClockState, delta_ms: s64) -> SimClockStatus #effects(reads, writes, traps) {
+  if !sim_clock_valid(state) { return SimClockStatus.bad_state; }
+  if delta_ms < 0 { return SimClockStatus.negative_delta; }
+  if delta_ms > SIM_CLOCK_MAX_NS / SIM_CLOCK_MS_NS { return SimClockStatus.overflow; }
+  return sim_clock_advance_ns(state, delta_ms * SIM_CLOCK_MS_NS);
+}
+
+sim_clock_advance_to :: (state: [] SimClockState, target: Instant(Sim)) -> SimClockStatus #effects(reads, writes, traps) {
+  if !sim_clock_valid(state) { return SimClockStatus.bad_state; }
+  if target.ns < state[0].ns { return SimClockStatus.negative_delta; }
+  return sim_clock_advance_ns(state, target.ns - state[0].ns);
+}
+
+sim_clock_deadline_reached :: (state: [] const SimClockState, deadline: Instant(Sim)) -> bool #effects(reads, traps) {
+  if !sim_clock_valid(state) { return false; }
+  return state[0].ns >= deadline.ns;
+}
+
+sim_clock_remaining_ns :: (state: [] const SimClockState, deadline: Instant(Sim)) -> s64 #effects(reads, traps) {
+  if !sim_clock_valid(state) { return -1; }
+  if state[0].ns >= deadline.ns { return 0; } // mutant: equivalent (at ns == deadline.ns, deadline.ns - ns == 0)
+  return deadline.ns - state[0].ns;
+}
+
+// ---- checks
+
+#forall "monotonic virtual steps preserve Instant(Sim) elapsed and deadline invariants" s0: 0..<5, d1: 0..<6, d2: 0..<6 {
+  st: [1] SimClockState;
+  start_ns := s0 * SIM_CLOCK_MS_NS;
+  #assert sim_clock_init(st[..], start_ns) == SimClockStatus.ok;
+  t0 := sim_clock_now(st[..]);
+  #assert sim_clock_advance_ns(st[..], d1 * 500000) == SimClockStatus.ok;
+  #assert sim_clock_advance_ms(st[..], d2) == SimClockStatus.ok;
+  t1 := sim_clock_now(st[..]);
+  expected_delta := d1 * 500000 + d2 * SIM_CLOCK_MS_NS;
+  #assert elapsed(t1, t0) == expected_delta;
+  #assert sim_clock_now_ns(st[..]) == start_ns + expected_delta;
+  #assert sim_clock_now_ms(st[..]) == (start_ns + expected_delta) / SIM_CLOCK_MS_NS;
+  expected_ticks: u64 = (ifx d1 > 0 then cast(u64) 1 else cast(u64) 0) + (ifx d2 > 0 then cast(u64) 1 else cast(u64) 0);
+  #assert st[0].ticks == expected_ticks;
+  dl := advance(t0, expected_delta);
+  #assert sim_clock_deadline_reached(st[..], dl) && sim_clock_remaining_ns(st[..], dl) == 0;
+  later_dl := advance(dl, 1);
+  #assert !sim_clock_deadline_reached(st[..], later_dl) && sim_clock_remaining_ns(st[..], later_dl) == 1;
+}
+
+#test "sim_clock refuses uninitialized, multi-slot, negative, backward, and overflowing steps" {
+  empty_b: [1] SimClockState;
+  empty_s := empty_b[0..<0];
+  two_s: [2] SimClockState;
+  #assert sim_clock_init(empty_s, 0) == SimClockStatus.bad_state;
+  #assert sim_clock_init(two_s[..], 0) == SimClockStatus.bad_state;
+  #assert sim_clock_now_ns(empty_s) == -1 && sim_clock_now_ms(empty_s) == -1 && sim_clock_now(empty_s).ns == 0;
+  #assert sim_clock_now_ns(two_s[..]) == -1 && !sim_clock_deadline_reached(empty_s, sim_at(0)) && sim_clock_remaining_ns(empty_s, sim_at(0)) == -1;
+  #assert sim_clock_advance_ns(empty_s, 1) == SimClockStatus.bad_state;
+  #assert sim_clock_advance_ms(empty_s, 1) == SimClockStatus.bad_state;
+  #assert sim_clock_advance_to(empty_s, sim_at(1)) == SimClockStatus.bad_state;
+
+  st: [1] SimClockState;
+  // Uninitialized single-slot state is refused
+  #assert sim_clock_now_ns(st[..]) == -1 && sim_clock_advance_ns(st[..], 1) == SimClockStatus.bad_state;
+  #assert sim_clock_init(st[..], -1) == SimClockStatus.negative_delta && !st[0].initialized;
+  #assert sim_clock_init(st[..], 0) == SimClockStatus.ok && st[0].initialized && st[0].ns == 0;
+
+  // Corrupted negative ns in state is rejected by sim_clock_valid
+  st[0].ns = -5;
+  #assert !sim_clock_valid(st[..]) && sim_clock_now_ns(st[..]) == -1;
+  #assert sim_clock_init(st[..], 1000) == SimClockStatus.ok;
+
+  // Negative deltas & backward targets leave state untouched
+  #assert sim_clock_advance_ns(st[..], -1) == SimClockStatus.negative_delta && st[0].ns == 1000 && st[0].ticks == 0;
+  #assert sim_clock_advance_ms(st[..], -1) == SimClockStatus.negative_delta && st[0].ns == 1000 && st[0].ticks == 0;
+  #assert sim_clock_advance_to(st[..], sim_at(999)) == SimClockStatus.negative_delta && st[0].ns == 1000;
+  #assert sim_clock_advance_to(st[..], sim_at(1000)) == SimClockStatus.ok && st[0].ns == 1000 && st[0].ticks == 0;
+  #assert sim_clock_advance_to(st[..], sim_at(2500)) == SimClockStatus.ok && st[0].ns == 2500 && st[0].ticks == 1;
+  #assert sim_clock_advance_ns(st[..], 1) == SimClockStatus.ok && st[0].ns == 2501 && st[0].ticks == 2;
+  #assert sim_clock_remaining_ns(st[..], sim_at(2000)) == 0 && sim_clock_remaining_ns(st[..], sim_at(2506)) == 5;
+  #assert sim_clock_deadline_reached(st[..], sim_at(2501)) && sim_clock_deadline_reached(st[..], sim_at(2500)) && !sim_clock_deadline_reached(st[..], sim_at(2502));
+
+  // Overflow guards at SIM_CLOCK_MAX_NS
+  #assert sim_clock_init(st[..], 800000) == SimClockStatus.ok;
+  #assert sim_clock_advance_ms(st[..], SIM_CLOCK_MAX_NS / SIM_CLOCK_MS_NS + 1) == SimClockStatus.overflow && st[0].ns == 800000;
+  #assert sim_clock_advance_ms(st[..], SIM_CLOCK_MAX_NS / SIM_CLOCK_MS_NS) == SimClockStatus.overflow && st[0].ns == 800000;
+  #assert sim_clock_init(st[..], 0) == SimClockStatus.ok;
+  max_whole_ms := SIM_CLOCK_MAX_NS / SIM_CLOCK_MS_NS;
+  #assert sim_clock_advance_ms(st[..], max_whole_ms) == SimClockStatus.ok && st[0].ns == max_whole_ms * SIM_CLOCK_MS_NS;
+  rem_to_max := SIM_CLOCK_MAX_NS - st[0].ns;
+  #assert sim_clock_advance_ns(st[..], rem_to_max + 1) == SimClockStatus.overflow;
+  #assert sim_clock_advance_ns(st[..], rem_to_max) == SimClockStatus.ok && st[0].ns == SIM_CLOCK_MAX_NS;
+  #assert sim_clock_advance_ns(st[..], 1) == SimClockStatus.overflow && st[0].ns == SIM_CLOCK_MAX_NS;
+  #assert sim_clock_advance_ns(st[..], 0) == SimClockStatus.ok && st[0].ns == SIM_CLOCK_MAX_NS;
+}
